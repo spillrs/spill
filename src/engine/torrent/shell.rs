@@ -537,9 +537,12 @@ impl Shell {
                     remote: Some(remote),
                     observed,
                     local_ip: match socket {
-                        crate::engine::peer_io::Stream::Tcp(s) => {
-                            Some(s.local_addr()?.ip().to_canonical())
-                        }
+                        crate::engine::peer_io::Stream::Tcp(s) => Some(
+                            s.local_addr()
+                                .map_err(crate::engine::peer_io::fault::socket_failure)?
+                                .ip()
+                                .to_canonical(),
+                        ),
                         crate::engine::peer_io::Stream::Utp(_) => Some(self.local_address),
                     },
                     inbound,

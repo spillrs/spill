@@ -24,7 +24,7 @@ use tokio::{
 use tracing::Instrument;
 
 pub(in crate::engine) mod encryption;
-mod fault;
+pub(in crate::engine) mod fault;
 mod transport;
 use transport::*;
 
@@ -109,7 +109,7 @@ pub(in crate::engine) enum Stream {
 impl Stream {
     pub(in crate::engine) fn peer_addr(&self) -> io::Result<std::net::SocketAddr> {
         match self {
-            Self::Tcp(s) => s.peer_addr(),
+            Self::Tcp(s) => s.peer_addr().map_err(socket_failure),
             Self::Utp(s) => Ok(s.peer_addr()),
         }
     }

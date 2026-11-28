@@ -8,31 +8,34 @@ use std::{
     collections::{HashMap, VecDeque},
     io,
     net::SocketAddr,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{net::TcpStream, sync::Notify, task::JoinSet, time::Instant};
 use tracing::Instrument;
 
-// Reuse the payload bucket's 16 KiB minimum burst: eight 2 KiB dial credits,
-// replenished at four credits/second. Completed attempts retain pending permits.
+// Reuse the payload bucket's 16 KiB minimum burst: dial credits replenished
+// proportional to the pending dial cap. Completed attempts retain pending permits.
 const COST: u32 = 2048;
 const PUNCH_LIFETIME: Duration = Duration::from_secs(3);
 #[derive(Clone)]
-pub(in crate::engine) struct Queue(Arc<Mutex<State>>);
+pub(in crate::engine) struct Queue {
+    state: Arc<Mutex<State>>,
+    queued_entries: Arc<AtomicUsize>,
+}
 struct State {
     allow_local_network: bool,
     encryption: super::PeerEncryption,
     utp: Option<Arc<Mutex<super::utp::Mux>>>,
-    next: u64,
-    entries: VecDeque<Entry>,
     bucket: Bucket,
     pending: usize,
     cap: usize,
     waiting: VecDeque<Weak<Notify>>,
 }
 pub(in crate::engine) struct Entry {
-    owner: u64,
     pub(in crate::engine) address: SocketAddr,
     due: Instant,
     punch_until: Option<Instant>,
@@ -58,33 +61,38 @@ impl Queue {
         encryption: super::PeerEncryption,
     ) -> Self {
         assert!(cap > 0);
-        Self(Arc::new(Mutex::new(State {
-            allow_local_network,
-            encryption,
-            utp: None,
-            next: 0,
-            entries: VecDeque::new(),
-            bucket: Bucket::new(u64::from(COST) * 4, Instant::now().into_std()),
-            pending: 0,
-            cap,
-            waiting: VecDeque::new(),
-        })))
+        let rate = u64::from(COST) * cap.clamp(4, 32) as u64;
+        Self {
+            state: Arc::new(Mutex::new(State {
+                allow_local_network,
+                encryption,
+                utp: None,
+                bucket: Bucket::new(rate, Instant::now().into_std()),
+                pending: 0,
+                cap,
+                waiting: VecDeque::new(),
+            })),
+            queued_entries: Arc::new(AtomicUsize::new(0)),
+        }
     }
     pub(super) fn snapshot(&self) -> (usize, usize, usize) {
-        let state = self.0.lock().unwrap();
-        (state.pending, state.cap, state.entries.len())
+        let state = self.state.lock().unwrap();
+        (
+            state.pending,
+            state.cap,
+            self.queued_entries.load(Ordering::Relaxed),
+        )
     }
     pub(super) fn set_utp(&self, mux: Option<Arc<Mutex<super::utp::Mux>>>) {
-        self.0.lock().unwrap().utp = mux;
+        self.state.lock().unwrap().utp = mux;
     }
     pub(in crate::engine) fn client(&self, profile: Profile) -> (Contacts, Client) {
-        let mut state = self.0.lock().unwrap();
-        state.next += 1;
+        let state = self.state.lock().unwrap();
         let contacts = Contacts {
             queue: self.clone(),
-            owner: state.next,
             allow_local_network: state.allow_local_network,
             encryption: state.encryption,
+            entries: VecDeque::new(),
             known: HashMap::new(),
             punches_queued: 0,
             punches_expired: 0,
@@ -92,6 +100,7 @@ impl Queue {
         let turn = Turn {
             queue: self.clone(),
             identity: Arc::new(Notify::new()),
+            queued: Arc::new(AtomicBool::new(false)),
         };
         (
             contacts,
@@ -110,6 +119,7 @@ impl Queue {
 pub(in crate::engine) struct Turn {
     queue: Queue,
     identity: Arc<Notify>,
+    queued: Arc<AtomicBool>,
 }
 impl Turn {
     fn ready_in(&self, state: &mut State) -> bool {
@@ -117,28 +127,33 @@ impl Turn {
         let identity = Arc::downgrade(&self.identity);
         if !state.waiting.iter().any(|w| w.ptr_eq(&identity)) {
             state.waiting.push_back(identity.clone());
+            self.queued.store(true, Ordering::Release);
         }
         state.pending < state.cap
             && state.bucket.delay(COST) == 0
             && state.waiting.front().is_some_and(|w| w.ptr_eq(&identity))
     }
     fn ready(&self) -> bool {
-        self.ready_in(&mut self.queue.0.lock().unwrap())
+        self.ready_in(&mut self.queue.state.lock().unwrap())
     }
     fn acquire(&self) -> Option<Permit> {
-        let mut state = self.queue.0.lock().unwrap();
+        let mut state = self.queue.state.lock().unwrap();
         if !self.ready_in(&mut state) {
             return None;
         }
         state.waiting.pop_front();
+        self.queued.store(false, Ordering::Release);
         state.bucket.debit(COST);
         state.pending += 1;
         state.notify();
         Some(Permit(self.queue.clone()))
     }
     fn withdraw(&self) {
+        if !self.queued.swap(false, Ordering::AcqRel) {
+            return;
+        }
         let identity = Arc::downgrade(&self.identity);
-        let mut state = self.queue.0.lock().unwrap();
+        let mut state = self.queue.state.lock().unwrap();
         let front = state.waiting.front().is_some_and(|w| w.ptr_eq(&identity));
         state.waiting.retain(|w| !w.ptr_eq(&identity));
         if front {
@@ -148,7 +163,7 @@ impl Turn {
     }
     pub(in crate::engine) async fn changed(&self) {
         let due = {
-            let mut state = self.queue.0.lock().unwrap();
+            let mut state = self.queue.state.lock().unwrap();
             state.refresh();
             let identity = Arc::downgrade(&self.identity);
             (state.pending < state.cap
@@ -165,7 +180,7 @@ impl Turn {
 struct Permit(Queue);
 impl Drop for Permit {
     fn drop(&mut self) {
-        let mut state = self.0.0.lock().unwrap();
+        let mut state = self.0.state.lock().unwrap();
         state.pending -= 1;
         state.refresh();
         state.notify();
@@ -173,9 +188,9 @@ impl Drop for Permit {
 }
 pub(in crate::engine) struct Contacts {
     queue: Queue,
-    owner: u64,
     allow_local_network: bool,
     encryption: super::PeerEncryption,
+    entries: VecDeque<Entry>,
     known: HashMap<SocketAddr, Known>,
     pub(in crate::engine) punches_queued: u64,
     pub(in crate::engine) punches_expired: u64,
@@ -205,13 +220,21 @@ struct Known {
     transport: Option<Transport>,
 }
 impl Contacts {
+    fn push_entry(&mut self, entry: Entry) {
+        self.entries.push_back(entry);
+        self.queue.queued_entries.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(in crate::engine) fn has_entries(&self) -> bool {
+        !self.entries.is_empty()
+    }
     pub(in crate::engine) fn clear(&mut self) {
-        self.queue
-            .0
-            .lock()
-            .unwrap()
-            .entries
-            .retain(|entry| entry.owner != self.owner);
+        let removed = self.entries.len();
+        self.entries.clear();
+        if removed > 0 {
+            self.queue
+                .queued_entries
+                .fetch_sub(removed, Ordering::Relaxed);
+        }
         self.known.clear();
     }
     pub(in crate::engine) fn try_utp(&self, address: SocketAddr) -> bool {
@@ -239,7 +262,6 @@ impl Contacts {
         peers: &[SocketAddr],
         source: &'static str,
     ) -> io::Result<()> {
-        let mut state = self.queue.0.lock().unwrap();
         let punch = source == "holepunch";
         for &address in peers {
             if !crate::engine::network::peer(address, self.allow_local_network) {
@@ -250,11 +272,7 @@ impl Contacts {
                 && known.state != ContactState::Idle
             {
                 if punch && !known.punch && known.state == ContactState::Queued {
-                    if let Some(entry) = state
-                        .entries
-                        .iter_mut()
-                        .find(|e| e.owner == self.owner && e.address == address)
-                    {
+                    if let Some(entry) = self.entries.iter_mut().find(|e| e.address == address) {
                         entry.restore = Some(entry.source);
                         entry.source = "holepunch";
                         entry.punch_until = Some(Instant::now() + PUNCH_LIFETIME);
@@ -295,14 +313,14 @@ impl Contacts {
             known.encrypted = self.encryption != super::PeerEncryption::Allowed;
             known.retried = false;
             known.transport = None;
-            state.entries.push_back(Entry {
-                owner: self.owner,
+            let known_hash = known.hash;
+            self.push_entry(Entry {
                 address,
                 due: Instant::now(),
                 punch_until: punch.then(|| Instant::now() + PUNCH_LIFETIME),
                 restore: None,
                 source,
-                hash: known.hash,
+                hash: known_hash,
             });
         }
         Ok(())
@@ -354,12 +372,9 @@ impl Contacts {
         if !self.known.values().any(|known| known.punch) {
             return false;
         }
-        let mut state = self.queue.0.lock().unwrap();
+        let before = self.entries.len();
         let mut due = false;
-        state.entries.retain_mut(|entry| {
-            if entry.owner != self.owner {
-                return true;
-            }
+        self.entries.retain_mut(|entry| {
             let Some(until) = entry.punch_until else {
                 return true;
             };
@@ -385,6 +400,12 @@ impl Contacts {
             }
             false
         });
+        let removed = before - self.entries.len();
+        if removed > 0 {
+            self.queue
+                .queued_entries
+                .fetch_sub(removed, Ordering::Relaxed);
+        }
         due
     }
     pub(in crate::engine) fn has_due_punch(&mut self) -> bool {
@@ -395,17 +416,18 @@ impl Contacts {
         rejects: impl Fn(SocketAddr, &'static str) -> bool,
         priority: impl Fn(SocketAddr) -> Option<u32>,
     ) -> Option<Entry> {
+        if self.entries.is_empty() {
+            return None;
+        }
         let now = Instant::now();
         self.expire_punches(now);
-        let mut state = self.queue.0.lock().unwrap();
         for punch in [true, false] {
-            if let Some((i, _)) = state
+            if let Some((i, _)) = self
                 .entries
                 .iter()
                 .enumerate()
                 .filter(|(_, entry)| {
-                    entry.owner == self.owner
-                        && (punch || entry.due <= now)
+                    (punch || entry.due <= now)
                         && (entry.source == "holepunch") == punch
                         && !rejects(entry.address, entry.source)
                 })
@@ -420,7 +442,9 @@ impl Contacts {
                     )
                 })
             {
-                return Some(state.entries.remove(i).expect("selected dial entry"));
+                let entry = self.entries.remove(i).expect("selected dial entry");
+                self.queue.queued_entries.fetch_sub(1, Ordering::Relaxed);
+                return Some(entry);
             }
         }
         None
@@ -452,15 +476,15 @@ impl Contacts {
         if matches!(outcome, NegotiationOutcome::Deferred) && known.source != "holepunch" {
             known.state = ContactState::Queued;
             known.transport = None;
-            self.queue.0.lock().unwrap().entries.push_back(Entry {
-                owner: self.owner,
+            let (source, hash) = (known.source, known.hash);
+            self.push_entry(Entry {
                 address,
                 // Give any pending peer replacement time to finish before reconnecting.
                 due: Instant::now() + Duration::from_millis(250),
                 punch_until: None,
                 restore: None,
-                source: known.source,
-                hash: known.hash,
+                source,
+                hash,
             });
         } else if matches!(outcome, NegotiationOutcome::Closed)
             && !known.retried
@@ -469,14 +493,14 @@ impl Contacts {
             known.retried = true;
             known.encrypted = !known.encrypted;
             known.state = ContactState::Queued;
-            self.queue.0.lock().unwrap().entries.push_back(Entry {
-                owner: self.owner,
+            let (source, hash) = (known.source, known.hash);
+            self.push_entry(Entry {
                 address,
                 due: Instant::now(),
                 punch_until: None,
                 restore: None,
-                source: known.source,
-                hash: known.hash,
+                source,
+                hash,
             });
         } else {
             self.retire(address);
@@ -489,14 +513,14 @@ impl Contacts {
             known.encrypted = self.encryption != super::PeerEncryption::Allowed;
             known.retried = false;
             known.transport = None;
-            self.queue.0.lock().unwrap().entries.push_back(Entry {
-                owner: self.owner,
+            let hash = known.hash;
+            self.push_entry(Entry {
                 address,
                 due: Instant::now() + Duration::from_secs(30),
                 punch_until: None,
                 restore: None,
                 source: "direct",
-                hash: known.hash,
+                hash,
             });
         } else if known.utp_failed {
             known.state = ContactState::Idle;
@@ -513,12 +537,12 @@ impl Contacts {
 }
 impl Drop for Contacts {
     fn drop(&mut self) {
-        self.queue
-            .0
-            .lock()
-            .unwrap()
-            .entries
-            .retain(|e| e.owner != self.owner);
+        let removed = self.entries.len();
+        if removed > 0 {
+            self.queue
+                .queued_entries
+                .fetch_sub(removed, Ordering::Relaxed);
+        }
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

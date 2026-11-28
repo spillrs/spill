@@ -88,8 +88,13 @@ impl Observer {
         self.endpoints.retain(|id, _| transfer.has_peer(*id));
     }
     pub(super) fn publish_peers(&self, status: &Status) {
-        status.send_modify(|s| {
-            s.progress.active_peers = self.endpoints.len();
+        let active = self.endpoints.len();
+        status.send_if_modified(|s| {
+            if s.progress.active_peers == active {
+                return false;
+            }
+            s.progress.active_peers = active;
+            true
         });
     }
     pub(super) fn remember(&mut self, id: ConnectionId, peer: Peer) {
@@ -215,9 +220,7 @@ impl Observer {
         discovery: &Discovery,
         status: &Status,
     ) -> io::Result<()> {
-        if let Some(since) = self.seeding_since {
-            status.send_modify(|s| s.progress.seeding_duration = since.elapsed());
-        }
+        let seeding_duration = self.seeding_since.map(|since| since.elapsed());
         let p = transfer.progress()?;
         let uploaded = transfer.uploaded_bytes();
         let elapsed = self.sampled.elapsed().as_secs_f64().max(0.001);
@@ -308,6 +311,9 @@ impl Observer {
         };
         self.publish_map(transfer, status);
         status.send_modify(|s| {
+            if let Some(duration) = seeding_duration {
+                s.progress.seeding_duration = duration;
+            }
             s.diagnostics = diagnostics;
             apply_progress(&p, &mut s.progress);
             s.progress.total_bytes = p.total_bytes;

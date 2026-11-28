@@ -46,6 +46,7 @@ pub(in crate::engine) enum Storage {
 // metainfo's admitted piece size determine each job's allocation.
 const MAX_BUFFERED_HASH_BYTES: usize = 4 * 1024 * 1024;
 pub(in crate::engine) const RECHECK_CONCURRENCY: usize = 4;
+pub(in crate::engine) const UPLOAD_READ_CONCURRENCY: usize = 128;
 
 enum ReadResult {
     Block {
@@ -152,6 +153,7 @@ pub(in crate::engine) struct Writer {
     s3_stats: Option<Arc<StdMutex<crate::engine::torrent::telemetry::S3Status>>>,
 }
 impl Writer {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::engine) fn spawn(
         storage: Storage,
         mut meta: OwnedMetainfo,
@@ -160,6 +162,7 @@ impl Writer {
         initial_resume: Option<Vec<u8>>,
         persistence: Persistence,
         rechecks: Arc<Semaphore>,
+        upload_reads: Arc<Semaphore>,
     ) -> Self {
         let capacity = profile.write_queue_bytes / crate::engine::profile::BLOCK_LEN as usize;
         let (commands, mut incoming) = mpsc::channel(capacity);
@@ -228,6 +231,28 @@ impl Writer {
                     // remain subject to the previous fingerprint on the next run.
                     return Ok(());
                 };
+                let mut files = FileProgress::new(&meta, &verified);
+                if !storage.is_read_only() {
+                    let complete = files.complete();
+                    if !complete.is_empty() {
+                        let destination = storage.clone();
+                        let stop = canceled.clone();
+                        operation(&observed, "finish_file");
+                        crate::engine::run_blocking(&mut jobs.inline, move || {
+                            for index in complete {
+                                if stop.load(Ordering::Relaxed) {
+                                    return Ok(());
+                                }
+                                destination.finish_file(index)?;
+                            }
+                            Ok(())
+                        })
+                        .await?;
+                        if canceled.load(Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                    }
+                }
                 if storage.has_seed_pool()
                     && verified.iter().map(|b| b.count_ones()).sum::<u32>() == meta.layout().piece_count()
                 {
@@ -238,15 +263,9 @@ impl Writer {
                         Ok(seed)
                     }).await?);
                 }
-                let Jobs { inline, fingerprint, hashes, reads, layers, .. } = &mut *jobs;
+                let Jobs { inline, fingerprint, hashes, reads, layers, seed_storage, .. } = &mut *jobs;
                 let mut live = live::Live::new(&meta);
-                let mut files = FileProgress::new(&meta, &verified);
-                for index in files.complete() {
-                    if canceled.load(Ordering::Relaxed) { return Ok(()); }
-                    let storage = storage.clone();
-                    operation(&observed, "finish_file");
-                    crate::engine::run_blocking(inline, move || storage.finish_file(index)).await?;
-                }
+                let mut pool_pending = false;
                 let _ = ready_tx.send(Ok(verified.clone()));
                 let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + crate::engine::profile::RESUME_INTERVAL, crate::engine::profile::RESUME_INTERVAL);
                 timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -262,6 +281,24 @@ impl Writer {
                     }
                     operation(&observed, if layers.is_some() { "layers" } else if !hashes.is_empty() { "hash" } else if !reads.is_empty() { "read" } else { "idle" });
                     if closing && hashes.is_empty() && reads.is_empty() { break; }
+                    if pool_pending
+                        && storage.has_seed_pool()
+                        && hashes.is_empty()
+                        && reads.is_empty()
+                        && layers.is_none()
+                        && Arc::strong_count(&storage) == 1
+                    {
+                        pool_pending = false;
+                        let mut seed = Arc::into_inner(storage).expect("unique completed storage");
+                        operation(&observed, "seed_file_pool");
+                        storage = Arc::new(
+                            crate::engine::run_blocking(seed_storage, move || {
+                                seed.pool_seed_files()?;
+                                Ok(seed)
+                            })
+                            .await?,
+                        );
+                    }
                     let command = tokio::select! {
                         biased;
                         result = async { layers.as_mut().expect("layer job").await }, if layers.is_some() => {
@@ -395,9 +432,24 @@ impl Writer {
                                 length != 0 && u64::from(offset) + u64::from(length) <= r.end - r.start
                             }) && has(&verified, index) {
                                 let storage = storage.clone();
-                                reads.spawn_blocking(move || {
-                                    let bytes = storage.read(index, offset, length as usize);
-                                    ReadResult::Block { index, offset, length, bytes }
+                                let upload_reads = upload_reads.clone();
+                                reads.spawn(async move {
+                                    let _permit = upload_reads
+                                        .acquire_owned()
+                                        .await
+                                        .expect("open upload read budget");
+                                    let bytes = tokio::task::spawn_blocking(move || {
+                                        storage.read(index, offset, length as usize)
+                                    })
+                                    .await
+                                    .map_err(io::Error::other)
+                                    .and_then(|r| r);
+                                    ReadResult::Block {
+                                        index,
+                                        offset,
+                                        length,
+                                        bytes,
+                                    }
                                 });
                                 continue;
                             }
@@ -413,18 +465,41 @@ impl Writer {
                             assert!(has(&verified, piece), "verified leaf read");
                             let source = storage.clone();
                             let metainfo = meta.clone();
-                            reads.spawn_blocking(move || {
-                                let leaves = (|| {
-                                    let length = metainfo.layout().piece_data_end(piece).expect("leaf piece data") as usize;
+                            let upload_reads = upload_reads.clone();
+                            reads.spawn(async move {
+                                let _permit = upload_reads
+                                    .acquire_owned()
+                                    .await
+                                    .expect("open upload read budget");
+                                let leaves = tokio::task::spawn_blocking(move || {
+                                    let length = metainfo
+                                        .layout()
+                                        .piece_data_end(piece)
+                                        .expect("leaf piece data")
+                                        as usize;
                                     let mut leaves = Vec::new();
-                                    for offset in (0..length).step_by(crate::engine::profile::HASH_CHUNK_LEN) {
-                                        let count = crate::engine::profile::HASH_CHUNK_LEN.min(length - offset);
+                                    for offset in
+                                        (0..length).step_by(crate::engine::profile::HASH_CHUNK_LEN)
+                                    {
+                                        let count = crate::engine::profile::HASH_CHUNK_LEN
+                                            .min(length - offset);
                                         let bytes = source.read(piece, offset as u32, count)?;
-                                        leaves.extend(bytes.chunks(crate::protocol::merkle::BLOCK_LENGTH).map(crate::protocol::merkle::block_hash));
+                                        leaves.extend(
+                                            bytes
+                                                .chunks(crate::protocol::merkle::BLOCK_LENGTH)
+                                                .map(crate::protocol::merkle::block_hash),
+                                        );
                                     }
                                     Ok(validate_leaves(&metainfo, piece, leaves))
-                                })();
-                                ReadResult::Leaves { id, request, leaves }
+                                })
+                                .await
+                                .map_err(io::Error::other)
+                                .and_then(|r| r);
+                                ReadResult::Leaves {
+                                    id,
+                                    request,
+                                    leaves,
+                                }
                             });
                             None
                         }
@@ -440,6 +515,12 @@ impl Writer {
                             save(&storage, &meta, &verified, &checkpoint, fingerprint, inline, &observed).await?;
                             dirty = false;
                             start_layers(&storage, &meta, &verified, layers, &rechecks, &canceled, &cancel_rx);
+                            if storage.has_seed_pool()
+                                && verified.iter().map(|b| b.count_ones()).sum::<u32>()
+                                    == meta.layout().piece_count()
+                            {
+                                pool_pending = true;
+                            }
                             Some(Output::Flushed)
                         }
                     };

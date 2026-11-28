@@ -83,10 +83,10 @@ when the connection closes or disables PEX.
 - **Memory**: each running torrent reserves `write_queue_bytes` (16 MiB by default)
   for queued writes. Uploads rely on the OS file cache. In-flight blocks and peer
   buffers are additional; the reservation is not a process memory limit.
-- **Open files**: fully verified, adopted seeds share a pool of up to 64 open
+- **Open files**: fully verified, completed seeds share a pool of up to 512 open
   payload files per session, plus a directory handle per seed. Initial verification
-  and recovery still open the payload files together, and writable torrents keep
-  their files open. These paths can use about 100,000 descriptors for a torrent
+  and recovery still open the payload files together, and active downloads keep
+  their files open until complete. These paths can use about 100,000 descriptors for a torrent
   with 100,000 files. The daemon raises its soft descriptor limit at startup on
   Linux to the hard limit. On macOS it uses the smaller of the hard limit and
   `kern.maxfilesperproc`; see [Troubleshooting](troubleshooting.md#macos-file-descriptor-limit).

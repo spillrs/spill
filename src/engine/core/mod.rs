@@ -629,7 +629,9 @@ impl Torrent {
         self.expire_requests()?;
         self.turn_over_peers()?;
         self.expire_holepunches();
-        if self.choker_dirty || self.choker.due(self.now, self.wanted_complete()) {
+        if self.choker_dirty
+            || (!self.remotes.is_empty() && self.choker.due(self.now, self.wanted_complete()))
+        {
             let candidates: Vec<_> = self
                 .remotes
                 .iter()

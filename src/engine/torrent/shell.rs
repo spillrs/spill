@@ -361,12 +361,13 @@ impl Shell {
         self.peers.pause_reads(full);
         let at = self.wake_at;
         let storage_capacity = self.writer.as_ref().map(Writer::capacity_changed);
+        let watch_assembly = self.assembly_changes.is_some() && !self.core.wanted_complete();
         let assembly_changed = async {
             match &mut self.assembly_changes {
-                Some(changes) => {
+                Some(changes) if watch_assembly => {
                     let _ = changes.changed().await;
                 }
-                None => std::future::pending().await,
+                _ => std::future::pending().await,
             }
         };
         tokio::select! {

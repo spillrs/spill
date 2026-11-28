@@ -12,7 +12,7 @@ use spill::{
     protocol::identity::{InfoHashV1, InfoHashV2, TorrentIdentity},
 };
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -37,16 +37,25 @@ type Result<T> = std::result::Result<T, Error>;
 pub struct Catalog(Arc<Mutex<State>>);
 struct State {
     connection: Connection,
-    rows: Vec<Arc<Row>>,
-    positions: HashMap<String, usize>,
+    rows: BTreeMap<u64, Arc<Row>>,
+    next_seq: u64,
+    by_id: HashMap<String, u64>,
+    by_hash: HashMap<String, u64>,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Checkpoint {
-    pub resume: Vec<u8>,
+    pub resume: Arc<[u8]>,
     pub counters: Counters,
     pub completed_at: Option<u64>,
     pub complete: bool,
     pub completed_announces: Vec<([u8; 20], bool)>,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProgressSummary {
+    pub data_bytes: u64,
+    pub verified_bytes: u64,
+    pub wanted_bytes: u64,
+    pub wanted_verified_bytes: u64,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Counters {
@@ -97,7 +106,6 @@ impl FromSql for Intent {
 pub struct Row {
     pub id: String,
     pub identity: TorrentIdentity,
-    pub metainfo: Option<Vec<u8>>,
     pub parsed: Option<Arc<spill::protocol::metainfo::OwnedMetainfo>>,
     pub magnet: Option<String>,
     pub output_dir: PathBuf,
@@ -105,7 +113,8 @@ pub struct Row {
     pub intent: Intent,
     pub settings: Settings,
     pub checkpoint: Checkpoint,
-    pub created_files: Option<DestinationBinding>,
+    pub progress: ProgressSummary,
+    pub created_files: Option<Arc<DestinationBinding>>,
     pub last_error: Option<String>,
     pub retry_count: u32,
     pub retry_at: u64,
@@ -127,6 +136,48 @@ impl Row {
                 "metainfo is missing or invalid",
             )
         })
+    }
+    pub(crate) fn refresh_progress(&mut self, remote_verified: Option<&[u8]>) {
+        let Some(meta) = self.parsed.as_deref() else {
+            self.progress = ProgressSummary::default();
+            return;
+        };
+        let layout = meta.layout();
+        let data_bytes = layout
+            .files()
+            .iter()
+            .filter(|f| f.kind() == spill::protocol::metainfo::FileKind::Data)
+            .map(|f| f.length())
+            .sum();
+        let selection = spill::engine::selection::FileSelection::from_priorities(
+            layout,
+            &self.settings.file_priorities,
+        )
+        .expect("validated file priorities");
+        let wanted_bytes = selection.wanted_bytes();
+        let (verified_bytes, wanted_verified_bytes) = if let Some(bits) = remote_verified {
+            (
+                spill::engine::selection::FileSelection::all(layout).verified_bytes(layout, bits),
+                selection.verified_bytes(layout, bits),
+            )
+        } else if !self.remote && !self.checkpoint.resume.is_empty() {
+            match spill::protocol::resume::decode(meta, &self.checkpoint.resume) {
+                Ok(resume) => (
+                    spill::engine::selection::FileSelection::all(layout)
+                        .verified_bytes(layout, &resume.verified),
+                    selection.verified_bytes(layout, &resume.verified),
+                ),
+                Err(_) => (0, 0),
+            }
+        } else {
+            (0, 0)
+        };
+        self.progress = ProgressSummary {
+            data_bytes,
+            verified_bytes,
+            wanted_bytes,
+            wanted_verified_bytes,
+        };
     }
 }
 // Append migrations; published entries must stay unchanged.
@@ -227,7 +278,7 @@ impl Catalog {
         let mut c = Connection::open(path)?;
         c.busy_timeout(std::time::Duration::from_secs(5))?;
         c.execute_batch(
-            "PRAGMA synchronous=NORMAL; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;",
+            "PRAGMA synchronous=NORMAL; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-65536; PRAGMA temp_store=MEMORY;",
         )?;
         // Keep the WAL on close; normal auto-checkpointing bounds its growth.
         // NORMAL preserves database integrity across power loss, but the latest
@@ -238,16 +289,26 @@ impl Catalog {
         )?;
         migrate(&mut c)?;
         c.prepare("SELECT settings, resume, uploaded, seed_seconds, complete, created_files, retry_at FROM torrents LIMIT 0")?;
-        let rows: Vec<_> = Self::read_rows(&c)?.into_iter().map(Arc::new).collect();
-        let positions = rows
-            .iter()
-            .enumerate()
-            .map(|(i, row)| (row.id.clone(), i))
-            .collect();
+        let raw_rows = Self::read_rows(&c)?;
+        let mut rows = BTreeMap::new();
+        let mut by_id = HashMap::with_capacity(raw_rows.len());
+        let mut by_hash = HashMap::with_capacity(raw_rows.len() * 2);
+        let mut next_seq = 0u64;
+        for row in raw_rows {
+            let seq = next_seq;
+            next_seq += 1;
+            by_id.insert(row.id.clone(), seq);
+            for hash in row.hashes() {
+                by_hash.insert(hash, seq);
+            }
+            rows.insert(seq, Arc::new(row));
+        }
         Ok(Self(Arc::new(Mutex::new(State {
             connection: c,
             rows,
-            positions,
+            next_seq,
+            by_id,
+            by_hash,
         }))))
     }
     pub fn remote_commit(
@@ -259,10 +320,16 @@ impl Catalog {
     ) -> Result<()> {
         let mut state = self.0.lock().unwrap();
         let tx = state.connection.transaction()?;
-        tx.execute("INSERT INTO remote_checkpoint(torrent_id,binding,verified) VALUES(?1,?2,?3) ON CONFLICT(torrent_id) DO UPDATE SET binding=excluded.binding,verified=excluded.verified",
-            params![id, serde_json::to_string(&header.binding)?, header.verified])?;
         {
-            let mut write = tx.prepare("INSERT INTO remote_piece(torrent_id,piece_index,guard,temporary_root) VALUES(?1,?2,?3,?4) ON CONFLICT(torrent_id,piece_index) DO UPDATE SET guard=excluded.guard,temporary_root=excluded.temporary_root")?;
+            let mut stmt = tx.prepare_cached("INSERT INTO remote_checkpoint(torrent_id,binding,verified) VALUES(?1,?2,?3) ON CONFLICT(torrent_id) DO UPDATE SET binding=excluded.binding,verified=excluded.verified")?;
+            stmt.execute(params![
+                id,
+                serde_json::to_string(&header.binding)?,
+                &header.verified
+            ])?;
+        }
+        {
+            let mut write = tx.prepare_cached("INSERT INTO remote_piece(torrent_id,piece_index,guard,temporary_root) VALUES(?1,?2,?3,?4) ON CONFLICT(torrent_id,piece_index) DO UPDATE SET guard=excluded.guard,temporary_root=excluded.temporary_root")?;
             for (piece, record) in records {
                 write.execute(params![
                     id,
@@ -273,9 +340,15 @@ impl Catalog {
             }
         }
         if !retain_piece_roots {
-            tx.execute("UPDATE remote_piece SET temporary_root=NULL WHERE torrent_id=?1 AND temporary_root IS NOT NULL", [id])?;
+            let mut clear = tx.prepare_cached("UPDATE remote_piece SET temporary_root=NULL WHERE torrent_id=?1 AND temporary_root IS NOT NULL")?;
+            clear.execute([id])?;
         }
         tx.commit()?;
+        if let Some(&seq) = state.by_id.get(id) {
+            let mut row = state.rows[&seq].as_ref().clone();
+            row.refresh_progress(Some(&header.verified));
+            state.rows.insert(seq, Arc::new(row));
+        }
         Ok(())
     }
 
@@ -284,13 +357,11 @@ impl Catalog {
         id: &str,
     ) -> Result<Option<spill::engine::storage::remote::RemoteHeader>> {
         let state = self.0.lock().unwrap();
-        let row = state
+        let mut stmt = state
             .connection
-            .query_row(
-                "SELECT binding,verified FROM remote_checkpoint WHERE torrent_id=?1",
-                [id],
-                |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
-            )
+            .prepare_cached("SELECT binding,verified FROM remote_checkpoint WHERE torrent_id=?1")?;
+        let row = stmt
+            .query_row([id], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))
             .optional()?;
         row.map(|(binding, verified)| {
             Ok(spill::engine::storage::remote::RemoteHeader {
@@ -307,13 +378,13 @@ impl Catalog {
         piece: u32,
     ) -> Result<Option<spill::engine::storage::remote::RemotePiece>> {
         let state = self.0.lock().unwrap();
-        let guard = state
-            .connection
-            .query_row(
-                "SELECT guard,temporary_root FROM remote_piece WHERE torrent_id=?1 AND piece_index=?2",
-                params![id, piece],
-                |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
-            )
+        let mut stmt = state.connection.prepare_cached(
+            "SELECT guard,temporary_root FROM remote_piece WHERE torrent_id=?1 AND piece_index=?2",
+        )?;
+        let guard = stmt
+            .query_row(params![id, piece], |row| {
+                Ok((row.get::<_, String>(0)?, row.get(1)?))
+            })
             .optional()?;
         guard
             .map(|(guard, temporary_root)| {
@@ -325,9 +396,20 @@ impl Catalog {
             .transpose()
     }
     pub fn rows(&self) -> Result<Vec<Arc<Row>>> {
-        Ok(self.0.lock().unwrap().rows.clone())
+        Ok(self.0.lock().unwrap().rows.values().cloned().collect())
     }
     fn read_rows(c: &Connection) -> Result<Vec<Row>> {
+        let mut remote_bits = HashMap::new();
+        {
+            let mut q = c.prepare("SELECT torrent_id, verified FROM remote_checkpoint")?;
+            let rows = q.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?;
+            for entry in rows {
+                let (id, bits) = entry?;
+                remote_bits.insert(id, bits);
+            }
+        }
         let mut query = c.prepare("SELECT id,metainfo,magnet,output_dir,intent,settings,resume,created_files,last_error,retry_count,retry_at,uploaded,seed_seconds,complete,completed_announces,downloaded,added_at,completed_at,last_download_at,last_upload_at,hash_failed_bytes,hash_failed_pieces,v1,v2,remote FROM torrents ORDER BY rowid")?;
         let raw = query.query_map([], |r| {
             Ok((
@@ -393,7 +475,8 @@ impl Catalog {
                 .map(Arc::new);
             let created_files = created_files
                 .map(|text| serde_json::from_str(&text))
-                .transpose()?;
+                .transpose()?
+                .map(Arc::new);
             let v1 = v1
                 .as_deref()
                 .map(encoding::decode_key)
@@ -410,10 +493,9 @@ impl Catalog {
                 (None, Some(v2)) => TorrentIdentity::V2(v2),
                 (None, None) => unreachable!("catalog identity"),
             };
-            Ok(Row {
+            let mut row = Row {
                 id,
                 identity,
-                metainfo,
                 parsed,
                 magnet,
                 output_dir: output_dir.into(),
@@ -421,7 +503,7 @@ impl Catalog {
                 intent,
                 settings: serde_json::from_str(&settings)?,
                 checkpoint: Checkpoint {
-                    resume,
+                    resume: Arc::from(resume),
                     counters: Counters {
                         downloaded,
                         hash_failed_bytes,
@@ -435,42 +517,45 @@ impl Catalog {
                     complete,
                     completed_announces: encoding::decode_records(&completed_announces)?,
                 },
+                progress: ProgressSummary::default(),
                 created_files,
                 last_error,
                 retry_count,
                 retry_at,
                 added_at,
-            })
+            };
+            let bits = remote_bits.get(&row.id).map(Vec::as_slice);
+            row.refresh_progress(bits);
+            Ok(row)
         })
         .collect()
     }
     pub fn row(&self, id: &str) -> Result<Option<Arc<Row>>> {
         let state = self.0.lock().unwrap();
         Ok(state
-            .positions
+            .by_id
             .get(id)
-            .map(|&index| state.rows[index].clone())
-            .or_else(|| {
-                state
-                    .rows
-                    .iter()
-                    .find(|row| row.hashes().any(|hash| hash == id))
-                    .cloned()
-            }))
+            .or_else(|| state.by_hash.get(id))
+            .map(|seq| state.rows[seq].clone()))
     }
     pub fn insert(&self, row: &Row) -> Result<()> {
         let mut state = self.0.lock().unwrap();
+        let metainfo = row.parsed.as_deref().map(|meta| meta.source_bytes());
         state.connection.execute("INSERT INTO torrents(id,metainfo,magnet,output_dir,intent,settings,resume,uploaded,seed_seconds,complete,completed_announces,downloaded,added_at,completed_at,last_download_at,last_upload_at,hash_failed_bytes,hash_failed_pieces,v1,v2,remote) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
-            params![row.id,row.metainfo,row.magnet,row.output_dir.to_string_lossy(),row.intent,
-                serde_json::to_string(&row.settings)?,row.checkpoint.resume,row.checkpoint.counters.uploaded,
+            params![row.id,metainfo,row.magnet,row.output_dir.to_string_lossy(),row.intent,
+                serde_json::to_string(&row.settings)?,&*row.checkpoint.resume,row.checkpoint.counters.uploaded,
                 row.checkpoint.counters.seed_seconds,row.checkpoint.complete,encoding::encode_records(&row.checkpoint.completed_announces)?,
                 row.checkpoint.counters.downloaded,row.added_at,row.checkpoint.completed_at,
                 row.checkpoint.counters.last_download_at,row.checkpoint.counters.last_upload_at,
                 row.checkpoint.counters.hash_failed_bytes,row.checkpoint.counters.hash_failed_pieces,
                 row.identity.v1().map(|hash| hash.to_string()),row.identity.v2().map(|hash| hash.to_string()),row.remote])?;
-        let index = state.rows.len();
-        state.positions.insert(row.id.clone(), index);
-        state.rows.push(Arc::new(row.clone()));
+        let seq = state.next_seq;
+        state.next_seq += 1;
+        state.by_id.insert(row.id.clone(), seq);
+        for hash in row.hashes() {
+            state.by_hash.insert(hash, seq);
+        }
+        state.rows.insert(seq, Arc::new(row.clone()));
         Ok(())
     }
     // Mutate a copy and publish only after the SQL write succeeds. All catalog
@@ -481,13 +566,19 @@ impl Catalog {
         change: impl FnOnce(&Connection, &mut Row) -> Result<()>,
     ) -> Result<()> {
         let mut state = self.0.lock().unwrap();
-        let index = *state
-            .positions
+        let seq = *state
+            .by_id
             .get(id)
             .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-        let mut row = state.rows[index].as_ref().clone();
+        let mut row = state.rows[&seq].as_ref().clone();
+        let previous_identity = row.identity;
         change(&state.connection, &mut row)?;
-        state.rows[index] = Arc::new(row);
+        if row.identity != previous_identity {
+            for hash in row.hashes() {
+                state.by_hash.insert(hash, seq);
+            }
+        }
+        state.rows.insert(seq, Arc::new(row));
         Ok(())
     }
     pub fn intent(&self, id: &str, intent: Intent) -> Result<()> {
@@ -525,7 +616,8 @@ impl Catalog {
     }
     pub fn settings(&self, id: &str, settings: &Settings) -> Result<()> {
         self.update(id, |c, row| {
-            if row.settings.file_priorities != settings.file_priorities {
+            let priorities_changed = row.settings.file_priorities != settings.file_priorities;
+            if priorities_changed {
                 row.checkpoint.complete = false;
             }
             c.execute("UPDATE torrents SET settings=?2,last_error=NULL,retry_count=0,retry_at=0,complete=?3 WHERE id=?1",
@@ -534,6 +626,10 @@ impl Catalog {
             row.last_error = None;
             row.retry_count = 0;
             row.retry_at = 0;
+            if priorities_changed {
+                let remote_bits = remote_verified_bits(c, id, row.remote)?;
+                row.refresh_progress(remote_bits.as_deref());
+            }
             Ok(())
         })
     }
@@ -547,6 +643,8 @@ impl Catalog {
             row.retry_at = 0;
             c.execute("UPDATE torrents SET settings=?2,magnet=?3,complete=0,last_error=NULL,retry_count=0,retry_at=0 WHERE id=?1",
                 params![id, serde_json::to_string(&row.settings)?, row.magnet])?;
+            let remote_bits = remote_verified_bits(c, id, row.remote)?;
+            row.refresh_progress(remote_bits.as_deref());
             Ok(())
         })
     }
@@ -567,7 +665,7 @@ impl Catalog {
     }
     pub fn resolved(&self, id: &str, meta: spill::protocol::metainfo::OwnedMetainfo) -> Result<()> {
         self.update(id, |c, row| {
-            if row.metainfo.is_none()
+            if row.parsed.is_none()
                 && row.settings.file_priorities.is_empty()
                 && let Some(uri) = &row.magnet
             {
@@ -588,19 +686,20 @@ impl Catalog {
                 params![id, bytes, serde_json::to_string(&row.settings)?],
             )?;
             tx.commit()?;
-            row.metainfo = Some(bytes.to_vec());
             row.parsed = Some(Arc::new(meta));
+            let remote_bits = remote_verified_bits(c, id, row.remote)?;
+            row.refresh_progress(remote_bits.as_deref());
             Ok(())
         })
     }
     pub fn bind(&self, id: &str, binding: &DestinationBinding) -> Result<()> {
         self.update(id, |c, row| {
-            if row.created_files.as_ref() != Some(binding) {
+            if row.created_files.as_deref() != Some(binding) {
                 c.execute(
                     "UPDATE torrents SET created_files=?2 WHERE id=?1",
                     params![id, serde_json::to_string(binding)?],
                 )?;
-                row.created_files = Some(binding.clone());
+                row.created_files = Some(Arc::new(binding.clone()));
             }
             Ok(())
         })
@@ -613,44 +712,112 @@ impl Catalog {
                 row.checkpoint.completed_at = Some(now());
             }
             if row.checkpoint != previous {
+                let resume_changed = row.checkpoint.resume != previous.resume;
                 let tx = c.unchecked_transaction()?;
                 if row.checkpoint.completed_announces != previous.completed_announces {
-                    tx.execute(
+                    let mut stmt = tx.prepare_cached(
                         "UPDATE torrents SET completed_announces=?2 WHERE id=?1",
-                        params![id, encoding::encode_records(&row.checkpoint.completed_announces)?],
                     )?;
+                    stmt.execute(params![
+                        id,
+                        encoding::encode_records(&row.checkpoint.completed_announces)?
+                    ])?;
                 }
                 // Accounting-only updates must not bind or serialize the resume blob.
-                if row.checkpoint.resume != previous.resume {
-                    tx.execute(
-                        "UPDATE torrents SET resume=?2 WHERE id=?1",
-                        params![id, row.checkpoint.resume],
-                    )?;
+                if resume_changed {
+                    let mut stmt = tx.prepare_cached("UPDATE torrents SET resume=?2 WHERE id=?1")?;
+                    stmt.execute(params![id, &*row.checkpoint.resume])?;
                 }
                 if row.checkpoint.counters != previous.counters
                     || row.checkpoint.completed_at != previous.completed_at
                     || row.checkpoint.complete != previous.complete
                 {
-                    tx.execute(
+                    let mut stmt = tx.prepare_cached(
                         "UPDATE torrents SET uploaded=?2,seed_seconds=?3,complete=?4,downloaded=?5,completed_at=?6,last_download_at=?7,last_upload_at=?8,hash_failed_bytes=?9,hash_failed_pieces=?10 WHERE id=?1",
-                        params![
-                            id,
-                            row.checkpoint.counters.uploaded,
-                            row.checkpoint.counters.seed_seconds,
-                            row.checkpoint.complete,
-                            row.checkpoint.counters.downloaded,
-                            row.checkpoint.completed_at,
-                            row.checkpoint.counters.last_download_at,
-                            row.checkpoint.counters.last_upload_at,
-                            row.checkpoint.counters.hash_failed_bytes,
-                            row.checkpoint.counters.hash_failed_pieces
-                        ],
                     )?;
+                    stmt.execute(params![
+                        id,
+                        row.checkpoint.counters.uploaded,
+                        row.checkpoint.counters.seed_seconds,
+                        row.checkpoint.complete,
+                        row.checkpoint.counters.downloaded,
+                        row.checkpoint.completed_at,
+                        row.checkpoint.counters.last_download_at,
+                        row.checkpoint.counters.last_upload_at,
+                        row.checkpoint.counters.hash_failed_bytes,
+                        row.checkpoint.counters.hash_failed_pieces
+                    ])?;
                 }
                 tx.commit()?;
+                if resume_changed {
+                    row.refresh_progress(None);
+                }
             }
             Ok(())
         })
+    }
+    pub fn checkpoint_batch(&self, updates: &[(String, Counters, Option<bool>)]) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.0.lock().unwrap();
+        let mut staged = Vec::new();
+        for (id, counters, complete) in updates {
+            let Some(&seq) = state.by_id.get(id) else {
+                continue;
+            };
+            let current = &state.rows[&seq];
+            let next_complete = complete.unwrap_or(current.checkpoint.complete);
+            let next_completed_at = if next_complete && !current.checkpoint.complete {
+                Some(now())
+            } else {
+                current.checkpoint.completed_at
+            };
+            if current.checkpoint.counters != *counters
+                || current.checkpoint.complete != next_complete
+                || current.checkpoint.completed_at != next_completed_at
+            {
+                staged.push((
+                    seq,
+                    id.as_str(),
+                    *counters,
+                    next_complete,
+                    next_completed_at,
+                ));
+            }
+        }
+        if staged.is_empty() {
+            return Ok(());
+        }
+        let tx = state.connection.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE torrents SET uploaded=?2,seed_seconds=?3,complete=?4,downloaded=?5,completed_at=?6,last_download_at=?7,last_upload_at=?8,hash_failed_bytes=?9,hash_failed_pieces=?10 WHERE id=?1",
+            )?;
+            for &(_, id, counters, complete, completed_at) in &staged {
+                stmt.execute(params![
+                    id,
+                    counters.uploaded,
+                    counters.seed_seconds,
+                    complete,
+                    counters.downloaded,
+                    completed_at,
+                    counters.last_download_at,
+                    counters.last_upload_at,
+                    counters.hash_failed_bytes,
+                    counters.hash_failed_pieces
+                ])?;
+            }
+        }
+        tx.commit()?;
+        for (seq, _, counters, complete, completed_at) in staged {
+            let mut row = state.rows[&seq].as_ref().clone();
+            row.checkpoint.counters = counters;
+            row.checkpoint.complete = complete;
+            row.checkpoint.completed_at = completed_at;
+            state.rows.insert(seq, Arc::new(row));
+        }
+        Ok(())
     }
     pub fn failure(&self, id: &str, error: &std::io::Error) -> Result<()> {
         self.update(id, |c, row| {
@@ -692,13 +859,11 @@ impl Catalog {
         state
             .connection
             .execute("DELETE FROM torrents WHERE id=?1", [id])?;
-        if let Some(index) = state.positions.remove(id) {
-            state.rows.remove(index);
-            let State {
-                rows, positions, ..
-            } = &mut *state;
-            for (offset, row) in rows[index..].iter().enumerate() {
-                *positions.get_mut(&row.id).expect("indexed catalog row") = index + offset;
+        if let Some(seq) = state.by_id.remove(id)
+            && let Some(row) = state.rows.remove(&seq)
+        {
+            for hash in row.hashes() {
+                state.by_hash.remove(&hash);
             }
         }
         Ok(())
@@ -740,6 +905,15 @@ impl Catalog {
         Ok(())
     }
 }
+fn remote_verified_bits(c: &Connection, id: &str, remote: bool) -> Result<Option<Vec<u8>>> {
+    if !remote {
+        return Ok(None);
+    }
+    let mut stmt =
+        c.prepare_cached("SELECT verified FROM remote_checkpoint WHERE torrent_id=?1")?;
+    Ok(stmt.query_row([id], |row| row.get(0)).optional()?)
+}
+
 fn learn_identity(c: &Connection, row: &mut Row, identity: TorrentIdentity) -> Result<()> {
     let v1 = identity.v1().map(|hash| hash.to_string());
     let v2 = identity.v2().map(|hash| hash.to_string());

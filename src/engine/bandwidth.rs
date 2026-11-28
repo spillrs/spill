@@ -2,7 +2,10 @@
 //! clock to take(); transports wait on the same budgets without an adapter layer.
 use serde::{Deserialize, Serialize};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
@@ -103,6 +106,8 @@ impl State {
 }
 struct Inner {
     state: Mutex<State>,
+    down_rate: AtomicU64,
+    up_rate: AtomicU64,
     changed: watch::Sender<()>,
 }
 #[derive(Clone)]
@@ -120,14 +125,15 @@ impl Budget {
                 down: Bucket::new(limits.down, now),
                 up: Bucket::new(limits.up, now),
             }),
+            down_rate: AtomicU64::new(limits.down),
+            up_rate: AtomicU64::new(limits.up),
             changed: watch::channel(()).0,
         }))
     }
     pub(in crate::engine) fn limits(&self) -> Limits {
-        let state = self.0.state.lock().unwrap();
         Limits {
-            down: state.down.rate,
-            up: state.up.rate,
+            down: self.0.down_rate.load(Ordering::Relaxed),
+            up: self.0.up_rate.load(Ordering::Relaxed),
         }
     }
     pub(in crate::engine) fn set(&self, now: Instant, limits: Limits) {
@@ -137,6 +143,8 @@ impl Budget {
         }
         state.down.set(limits.down, now);
         state.up.set(limits.up, now);
+        self.0.down_rate.store(limits.down, Ordering::Relaxed);
+        self.0.up_rate.store(limits.up, Ordering::Relaxed);
         drop(state);
         self.0.changed.send_replace(());
     }
@@ -152,8 +160,11 @@ impl Throttle {
         Self { global, local }
     }
     pub(in crate::engine) fn limited(&self, direction: Direction) -> bool {
-        self.global.0.state.lock().unwrap().bucket(direction).rate != 0
-            || self.local.0.state.lock().unwrap().bucket(direction).rate != 0
+        let rate = |budget: &Budget| match direction {
+            Direction::Down => budget.0.down_rate.load(Ordering::Relaxed),
+            Direction::Up => budget.0.up_rate.load(Ordering::Relaxed),
+        };
+        rate(&self.global) != 0 || rate(&self.local) != 0
     }
     pub(in crate::engine) fn take(
         &self,

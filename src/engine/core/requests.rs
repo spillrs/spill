@@ -29,12 +29,6 @@ impl<'a> IntoIterator for &'a Asked {
     }
 }
 impl Asked {
-    pub(in crate::engine) fn with_capacity(n: usize) -> Self {
-        Self {
-            items: Vec::with_capacity(n),
-            positions: HashMap::with_capacity(n),
-        }
-    }
     pub(in crate::engine) fn contains(&self, r: &BlockRequest) -> bool {
         self.positions.contains_key(&key(r))
     }
@@ -86,12 +80,6 @@ pub(in crate::engine) struct Uploads {
     last: Option<Key>,
 }
 impl Uploads {
-    pub(in crate::engine) fn with_capacity(n: usize) -> Self {
-        Self {
-            nodes: HashMap::with_capacity(n),
-            ..Self::default()
-        }
-    }
     pub(in crate::engine) fn len(&self) -> usize {
         self.nodes.len()
     }

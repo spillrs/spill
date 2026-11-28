@@ -189,7 +189,10 @@ impl Torrent {
                     } else {
                         remote.pieces.as_slice()
                     };
-                    let Some(index) = self.picker.select_piece([available], &self.verified) else {
+                    let Some(index) =
+                        self.picker
+                            .select_piece([available], &self.verified, self.verified_count)
+                    else {
                         break;
                     };
                     if !self.picker.start(index)? {

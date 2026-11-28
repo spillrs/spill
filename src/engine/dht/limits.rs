@@ -18,11 +18,11 @@ pub(super) struct Limits {
 impl Limits {
     pub(in crate::engine) const DEFAULT: Self = Self {
         max_buckets: 161,
-        max_pending: 64,
-        max_lookups: 8,
+        max_pending: 256,
+        max_lookups: 32,
         max_lookup_queries: 64,
-        command_queue: 64,
-        max_torrents: 2000,
+        command_queue: 256,
+        max_torrents: 20_000,
         max_peers_per_torrent: 500,
         max_peers_reply: 40,
         max_rate_sources: 512,

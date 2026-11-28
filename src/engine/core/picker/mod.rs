@@ -237,12 +237,13 @@ impl Picker {
         &self,
         available: I,
         verified: &[u8],
+        verified_count: u32,
     ) -> Option<u32>
     where
         I: IntoIterator<Item = &'a [u8]>,
         I::IntoIter: Clone,
     {
-        self.select_prioritized_piece(available, verified, &self.priorities)
+        self.select_prioritized_piece(available, verified, verified_count, &self.priorities)
     }
 
     /// File selection precedes rarity, including during initial random picking.
@@ -251,6 +252,7 @@ impl Picker {
         &self,
         available: I,
         verified: &[u8],
+        verified_count: u32,
         priorities: &[FilePriority],
     ) -> Option<u32>
     where
@@ -262,7 +264,7 @@ impl Picker {
             return None;
         }
         let available = available.into_iter();
-        let initial = verified.iter().map(|b| b.count_ones()).sum::<u32>() < 4;
+        let initial = verified_count < 4;
         let mut best = None;
         let mut rarity = u32::MAX;
         let mut priority = FilePriority::Skip;

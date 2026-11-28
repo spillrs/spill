@@ -40,18 +40,39 @@ pub use self::torrent::{
 };
 
 pub(in crate::engine) async fn next_ready<F: std::future::Future>(
-    futures: impl Iterator<Item = F>,
+    mut futures: impl Iterator<Item = F>,
 ) -> F::Output {
-    use std::{future::poll_fn, task::Poll};
+    use std::{future::poll_fn, pin::pin, task::Poll};
 
-    let mut futures: Vec<_> = futures.map(Box::pin).collect();
-    poll_fn(|cx| {
-        for future in &mut futures {
-            if let Poll::Ready(result) = future.as_mut().poll(cx) {
-                return Poll::Ready(result);
+    let Some(first) = futures.next() else {
+        return std::future::pending().await;
+    };
+    let Some(second) = futures.next() else {
+        return first.await;
+    };
+    if let Some(third) = futures.next() {
+        let mut boxed: Vec<_> = [first, second, third]
+            .into_iter()
+            .chain(futures)
+            .map(Box::pin)
+            .collect();
+        return poll_fn(|cx| {
+            for future in &mut boxed {
+                if let Poll::Ready(result) = future.as_mut().poll(cx) {
+                    return Poll::Ready(result);
+                }
             }
+            Poll::Pending
+        })
+        .await;
+    }
+    let mut first = pin!(first);
+    let mut second = pin!(second);
+    poll_fn(|cx| {
+        if let Poll::Ready(result) = first.as_mut().poll(cx) {
+            return Poll::Ready(result);
         }
-        Poll::Pending
+        second.as_mut().poll(cx)
     })
     .await
 }

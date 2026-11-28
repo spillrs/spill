@@ -1,6 +1,6 @@
 use spill::protocol::s3::{
     EMPTY_SHA256_HEX, SigningKey, build_request_target, format_amz_date, parse_retry_after,
-    sha256_base64, sha256_hex, sign_v4, uri_encode,
+    sha256_hex_and_base64, sign_v4, uri_encode,
 };
 use std::time::Duration;
 use url::Url;
@@ -58,14 +58,17 @@ fn aws_sigv4_put_object_golden_vector() {
         build_request_target(&endpoint, "examplebucket", "test$file.text", false, None).unwrap();
     assert_eq!(target.canonical_uri, "/test%24file.text");
     let body = b"Welcome to Amazon S3.";
-    let payload_hex = sha256_hex(body);
+    let (payload_hex, _) = sha256_hex_and_base64(body);
     assert_eq!(
         payload_hex,
         "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072"
     );
     assert_eq!(
-        sha256_base64(b""),
-        "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+        sha256_hex_and_base64(b""),
+        (
+            EMPTY_SHA256_HEX.to_owned(),
+            "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=".to_owned()
+        )
     );
     let auth = sign_v4(
         "PUT",

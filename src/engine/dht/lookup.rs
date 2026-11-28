@@ -106,10 +106,12 @@ impl Handle {
         port: Option<tokio::sync::watch::Receiver<u16>>,
         peer_stream: Option<tokio::sync::mpsc::Sender<SocketAddr>>,
     ) -> io::Result<Lookup> {
-        let _permit = self
-            .lookups
-            .try_acquire_many(self.families.iter().filter(|&&enabled| enabled).count() as u32)
-            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "DHT lookup limit"))?;
+        let needed = self.families.iter().filter(|&&enabled| enabled).count() as u32;
+        let _permit =
+            tokio::time::timeout(Duration::from_secs(10), self.lookups.acquire_many(needed))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "DHT lookup limit"))?
+                .map_err(|_| io::Error::new(io::ErrorKind::NotConnected, "DHT closed"))?;
         let run = |ipv6| {
             let handle = self.clone();
             let port = port.clone();
@@ -286,17 +288,25 @@ impl Handle {
             ));
         }
         let mut announced = 0;
-        for candidate in closest.into_iter().filter(|c| c.token.is_some()).take(K) {
-            if let (Some(port), Some(token)) = (port.as_ref().map(|p| *p.borrow()), candidate.token)
-                && self
-                    .request_wait(
-                        candidate.node.address,
-                        Query::AnnouncePeer { hash, port, token },
-                    )
-                    .await
-                    .is_ok()
-            {
-                announced += 1;
+        if let Some(port) = port.as_ref().map(|p| *p.borrow()) {
+            let mut announces = tokio::task::JoinSet::new();
+            for candidate in closest.into_iter().filter(|c| c.token.is_some()).take(K) {
+                let Some(token) = candidate.token else {
+                    continue;
+                };
+                let handle = self.clone();
+                let addr = candidate.node.address;
+                announces.spawn(async move {
+                    handle
+                        .request_wait(addr, Query::AnnouncePeer { hash, port, token })
+                        .await
+                        .is_ok()
+                });
+            }
+            while let Some(ok) = announces.join_next().await {
+                if ok.unwrap_or(false) {
+                    announced += 1;
+                }
             }
         }
         Ok(Lookup {

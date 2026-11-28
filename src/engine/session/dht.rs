@@ -201,7 +201,7 @@ impl Dht {
                     options.saved,
                     options.routers,
                 )?;
-                let mut registry = registry.lock().unwrap();
+                let registry = registry.lock().unwrap();
                 if registry.is_closed() || *stop.borrow() {
                     return Err(io::Error::new(
                         io::ErrorKind::Interrupted,

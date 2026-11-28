@@ -5,7 +5,7 @@ use crate::{
     engine::torrent::telemetry::S3Status,
     protocol::s3::{
         EMPTY_SHA256_HEX, SigningKey, build_request_target, format_amz_date, parse_retry_after,
-        sha256_base64, sha256_hex, sign_v4,
+        sha256_hex_and_base64, sign_v4,
     },
 };
 use reqwest::{
@@ -15,6 +15,7 @@ use reqwest::{
     },
 };
 use std::{
+    collections::{HashMap, VecDeque},
     fmt, io,
     ops::Range,
     sync::{Arc, Mutex, RwLock},
@@ -26,6 +27,33 @@ const MAX_ATTEMPTS: u32 = 3;
 const PUT_TIMEOUT: Duration = Duration::from_secs(60);
 const GET_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const GUARD_CACHE_CAPACITY: usize = 65_536;
+
+#[derive(Default)]
+struct GuardCache {
+    entries: HashMap<String, ReadGuard>,
+    order: VecDeque<String>,
+}
+
+impl GuardCache {
+    fn get(&self, key: &str) -> Option<ReadGuard> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, guard: ReadGuard) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = guard;
+            return;
+        }
+        if self.entries.len() >= GUARD_CACHE_CAPACITY
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.entries.remove(&evicted);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, guard);
+    }
+}
 
 /// Static or refreshable S3 credentials. Secrets are redacted from `Debug`.
 #[derive(Clone, PartialEq, Eq)]
@@ -95,6 +123,8 @@ struct Inner {
     mode: GuardMode,
     read_window: usize,
     get_slots: tokio::sync::Semaphore,
+    put_slots: tokio::sync::Semaphore,
+    guards: Mutex<GuardCache>,
 }
 
 impl fmt::Debug for ObjectStorage {
@@ -185,8 +215,18 @@ impl ObjectStorage {
                 mode,
                 read_window: crate::engine::profile::MAX_UPLOAD_READS,
                 get_slots: tokio::sync::Semaphore::new(64),
+                put_slots: tokio::sync::Semaphore::new(64),
+                guards: Mutex::default(),
             }),
         })
+    }
+
+    pub(super) fn cached_guard(&self, key: &str) -> Option<ReadGuard> {
+        self.inner.guards.lock().unwrap().get(key)
+    }
+
+    pub(super) fn cache_guard(&self, key: String, guard: ReadGuard) {
+        self.inner.guards.lock().unwrap().insert(key, guard);
     }
 
     /// Replace credentials for subsequent requests across all clones of this client.
@@ -246,14 +286,24 @@ impl ObjectStorage {
             self.inner.path_style,
             None,
         )?;
-        let payload_hex = sha256_hex(&body);
-        let checksum = sha256_base64(&body);
         let bytes = body.len() as u64;
+        let (body, payload_hex, checksum) = tokio::task::spawn_blocking(move || {
+            let (hex, b64) = sha256_hex_and_base64(&body);
+            (body, hex, b64)
+        })
+        .await
+        .map_err(io::Error::other)?;
 
         tokio::time::timeout(PUT_TIMEOUT, async move {
             let mut body = Some(body);
             let mut attempt = 1u32;
             loop {
+                let permit = self
+                    .inner
+                    .put_slots
+                    .acquire()
+                    .await
+                    .expect("open S3 PUT budget");
                 let creds = self.inner.credentials.read().unwrap().clone();
                 let now = unix_now();
                 let (_, amz_date) = format_amz_date(now);
@@ -342,6 +392,7 @@ impl ObjectStorage {
                     }
                 };
                 drop(measurement);
+                drop(permit);
                 tokio::time::sleep(delay).await;
                 attempt += 1;
             }
@@ -393,14 +444,14 @@ impl ObjectStorage {
         let range_header = format!("bytes={offset}-{last}");
 
         tokio::time::timeout(GET_TIMEOUT, async {
-            let _permit = self
-                .inner
-                .get_slots
-                .acquire()
-                .await
-                .expect("open S3 GET budget");
             let mut attempt = 1u32;
             loop {
+                let permit = self
+                    .inner
+                    .get_slots
+                    .acquire()
+                    .await
+                    .expect("open S3 GET budget");
                 let creds = self.inner.credentials.read().unwrap().clone();
                 let now = unix_now();
                 let (_, amz_date) = format_amz_date(now);
@@ -484,6 +535,7 @@ impl ObjectStorage {
                     }
                 };
                 drop(measurement);
+                drop(permit);
                 tokio::time::sleep(retry_after).await;
                 attempt += 1;
             }

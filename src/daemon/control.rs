@@ -315,10 +315,9 @@ impl Control {
                     _ => unreachable!("add source validated before dispatch"),
                 };
                 let id = identity.to_string();
-                let row = Row {
+                let mut row = Row {
                     id: id.clone(),
                     identity,
-                    metainfo,
                     parsed,
                     magnet,
                     output_dir,
@@ -326,6 +325,7 @@ impl Control {
                     intent: if paused { Intent::Paused } else { Intent::Run },
                     settings,
                     checkpoint: Checkpoint::default(),
+                    progress: crate::catalog::ProgressSummary::default(),
                     created_files: None,
                     last_error: None,
                     retry_count: 0,
@@ -372,6 +372,7 @@ impl Control {
                     return Ok(json!({"id":existing.id}));
                 }
                 validate_settings(&row, &row.settings)?;
+                row.refresh_progress(None);
                 if remote {
                     let destination = supervisor.remote_destination(&row)?;
                     if let (spill::engine::torrent::Destination::Remote(destination), Some(meta)) =
@@ -437,11 +438,10 @@ impl Control {
             }
             Request::Files { id } => {
                 let row = find(&supervisor.db, &id)?;
-                let _ = row
-                    .metainfo
+                let meta = row
+                    .parsed
                     .as_deref()
                     .ok_or_else(|| Error::Invalid("metadata is not available".into()))?;
-                let meta = row.meta()?;
                 let priorities =
                     FileSelection::from_priorities(meta.layout(), &row.settings.file_priorities)?;
                 let mut destination = json!({"kind":"local","directory":row.output_dir});
@@ -516,11 +516,10 @@ impl Control {
 }
 fn patch_row_settings(row: &Row, mut values: Map<String, Value>) -> Result<Settings, Error> {
     if let Some(Value::Object(sparse)) = values.get("file_priorities") {
-        let _ = row
-            .metainfo
+        let meta = row
+            .parsed
             .as_deref()
             .ok_or_else(|| Error::Invalid("wait for metadata before selecting files".into()))?;
-        let meta = row.meta()?;
         let mut priorities =
             FileSelection::from_priorities(meta.layout(), &row.settings.file_priorities)?
                 .file_priorities()
@@ -609,11 +608,10 @@ fn validate_settings(row: &Row, settings: &Settings) -> Result<(), Error> {
         ));
     }
     if !settings.file_priorities.is_empty() {
-        let _ = row
-            .metainfo
+        let meta = row
+            .parsed
             .as_deref()
             .ok_or_else(|| Error::Invalid("wait for metadata before selecting files".into()))?;
-        let meta = row.meta()?;
         FileSelection::new(meta.layout(), &settings.file_priorities)?;
     }
     Ok(())

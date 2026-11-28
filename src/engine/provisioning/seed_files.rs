@@ -11,8 +11,8 @@ use std::{
     },
 };
 
-const SHARDS: usize = 16;
-const FILES_PER_SHARD: usize = 4;
+const SHARDS: usize = 32;
+const FILES_PER_SHARD: usize = 16;
 
 #[derive(Default)]
 pub(in crate::engine) struct Pool {
@@ -21,7 +21,7 @@ pub(in crate::engine) struct Pool {
 }
 struct Entry {
     key: (u64, usize),
-    file: File,
+    file: Arc<File>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,12 +87,15 @@ impl SeedFiles {
             if Identity::from_metadata(&file.metadata()?) != identity {
                 return Err(io::Error::other("seed payload changed; recheck required"));
             }
-            Entry { key, file }
+            Entry {
+                key,
+                file: Arc::new(file),
+            }
         };
-        // Keep the shard locked through pread so in-flight handles count too.
-        let result = entry.file.read_exact_at(bytes, offset);
+        let file = entry.file.clone();
         shard.push_back(entry);
-        result
+        drop(shard);
+        file.read_exact_at(bytes, offset)
     }
 }
 impl Drop for SeedFiles {

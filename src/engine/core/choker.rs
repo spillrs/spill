@@ -55,6 +55,15 @@ impl<K: Copy + Eq> Choker<K> {
         slots: usize,
         peers: &[Candidate<K>],
     ) {
+        if peers.is_empty() {
+            self.grants.clear();
+            self.samples.clear();
+            self.optimistic = None;
+            self.optimistic_at = None;
+            self.last = None;
+            self.seeding = seeding;
+            return;
+        }
         // Fill newly available slots promptly; otherwise rates change grants only
         // at rechoke boundaries. Lost interest/closed peers cannot retain slots.
         let eligible = peers.iter().filter(|p| p.eligible).count();

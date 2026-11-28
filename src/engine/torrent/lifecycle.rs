@@ -35,6 +35,7 @@ pub(super) struct Context {
     pub bandwidth: crate::engine::bandwidth::Throttle,
     pub networking: Networking,
     pub rechecks: Arc<Semaphore>,
+    pub upload_reads: Arc<Semaphore>,
     pub requests: watch::Receiver<()>,
     pub stop: watch::Receiver<bool>,
     pub status: watch::Sender<TorrentStatus>,
@@ -196,6 +197,7 @@ pub(super) async fn run(
                     ..Default::default()
                 },
                 context.rechecks.clone(),
+                context.upload_reads.clone(),
             ));
             (None, completed)
         }
@@ -309,6 +311,7 @@ pub(super) async fn run(
                 ..Default::default()
             },
             context.rechecks,
+            context.upload_reads,
         ));
         completed_announces
     } else {

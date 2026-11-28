@@ -102,8 +102,8 @@ impl Torrent {
         let allowed_fast = vec![0; self.verified.len()];
         let announced = vec![0; self.verified.len()];
         let pending_have = first_difference(&self.verified, &announced, 0);
-        let asked = requests::Asked::with_capacity(peer::MAX_REQUESTS);
-        let uploads = requests::Uploads::with_capacity(crate::engine::profile::MAX_UPLOAD_REQUESTS);
+        let asked = requests::Asked::default();
+        let uploads = requests::Uploads::default();
         self.clear_wait_stall();
         self.remote_slots.insert(id, self.remotes.len());
         self.remotes.push(PeerState {
@@ -351,10 +351,10 @@ impl Torrent {
             }));
         };
         let result: io::Result<()> = Ok(());
-        let departed = self.remotes.remove(position);
+        let departed = self.remotes.swap_remove(position);
         self.remote_slots.remove(&connection);
-        for (slot, remote) in self.remotes.iter().enumerate().skip(position) {
-            self.remote_slots.insert(remote.connection, slot);
+        if let Some(moved) = self.remotes.get(position) {
+            self.remote_slots.insert(moved.connection, position);
         }
         self.mark_all_dirty();
         self.choker_dirty = true;

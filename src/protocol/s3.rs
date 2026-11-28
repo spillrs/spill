@@ -26,8 +26,9 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex(&Sha256::digest(data))
 }
 
-pub fn sha256_base64(data: &[u8]) -> String {
-    STANDARD.encode(Sha256::digest(data))
+pub fn sha256_hex_and_base64(data: &[u8]) -> (String, String) {
+    let digest = Sha256::digest(data);
+    (hex(&digest), STANDARD.encode(digest))
 }
 
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {

@@ -121,7 +121,9 @@ impl Supervisor {
                 }
                 return result;
             }
-            Self::sample(&self.db, id, &mut running, true)?;
+            let mut batch = Vec::new();
+            Self::sample_into(&self.db, id, &mut running, true, &mut batch)?;
+            self.db.checkpoint_batch(&batch).map_err(io_error)?;
             if running.recheck && outcome.recheck_finished {
                 self.db
                     .checkpoint(id, |c| c.complete = outcome.wanted_complete)
@@ -136,7 +138,13 @@ impl Supervisor {
         }
         Ok(())
     }
-    fn sample(db: &Catalog, id: &str, running: &mut Running, stopping: bool) -> io::Result<()> {
+    fn sample_into(
+        db: &Catalog,
+        id: &str,
+        running: &mut Running,
+        stopping: bool,
+        batch: &mut Vec<(String, catalog::Counters, Option<bool>)>,
+    ) -> io::Result<()> {
         let p = running.handle.snapshot().progress;
         let complete = inferred_completion(&p);
         if p.ready && !running.previous.ready {
@@ -164,13 +172,7 @@ impl Supervisor {
             || complete.is_some_and(|complete| complete != running.complete)
         {
             // Resume data and announce delivery belong to engine callbacks.
-            db.checkpoint(id, |saved| {
-                saved.counters = *c;
-                if let Some(complete) = complete {
-                    saved.complete = complete;
-                }
-            })
-            .map_err(io_error)?;
+            batch.push((id.to_owned(), *c, complete));
             running.saved = Instant::now();
             if let Some(complete) = complete {
                 running.complete = complete;
@@ -205,16 +207,17 @@ impl Supervisor {
     }
     pub fn view(&self, row: &Row) -> Value {
         let running = self.running.get(&row.id);
-        let (phase, status) = running
-            .map(|r| {
-                let snapshot = r.handle.snapshot();
+        let snapshot = running.map(|r| (r.handle.snapshot(), r.recheck));
+        let (phase, status) = snapshot
+            .as_ref()
+            .map(|(snap, recheck)| {
                 (
-                    crate::observation::phase(&snapshot, r.recheck),
+                    crate::observation::phase(snap, *recheck),
                     (!matches!(
-                        snapshot.progress.phase,
+                        snap.progress.phase,
                         TorrentPhase::Starting | TorrentPhase::PreparingDestination
                     ))
-                    .then_some(snapshot),
+                    .then_some(snap),
                 )
             })
             .unwrap_or_else(|| {
@@ -225,62 +228,25 @@ impl Supervisor {
                 };
                 (phase, None)
             });
-        let remote_verified = if row.remote && status.is_none() {
-            self.db
-                .remote_load(&row.id)
-                .ok()
-                .flatten()
-                .map(|header| header.verified)
-        } else {
-            None
-        };
-        let selected = row.meta().ok().filter(|_| status.is_none()).map(|meta| {
-            let selection = spill::engine::selection::FileSelection::from_priorities(
-                meta.layout(),
-                &row.settings.file_priorities,
-            )
-            .expect("validated file priorities");
-            let verified = if let Some(bits) = &remote_verified {
-                selection.verified_bytes(meta.layout(), bits)
-            } else {
-                spill::protocol::resume::decode(meta, &row.checkpoint.resume)
-                    .map(|resume| selection.verified_bytes(meta.layout(), &resume.verified))
-                    .unwrap_or(0)
-            };
-            (selection.wanted_bytes(), verified)
-        });
+        let has_meta = row.parsed.is_some();
         let wanted_bytes = status
-            .as_ref()
             .filter(|s| s.progress.metadata_ready)
             .map(|s| s.progress.wanted_bytes)
-            .or_else(|| selected.map(|p| p.0));
+            .or_else(|| has_meta.then_some(row.progress.wanted_bytes));
         let wanted_verified_bytes = status
-            .as_ref()
             .filter(|s| s.progress.metadata_ready)
             .map(|s| s.progress.wanted_verified_bytes)
-            .or_else(|| selected.map(|p| p.1));
+            .or_else(|| has_meta.then_some(row.progress.wanted_verified_bytes));
         let completed = status
-            .as_ref()
             .and_then(|s| inferred_completion(&s.progress))
             .unwrap_or(row.checkpoint.complete);
         let verified = status
-            .as_ref()
             .map(|s| s.progress.verified_bytes)
-            .unwrap_or_else(|| {
-                row.meta().ok().map_or(0, |m| {
-                    if let Some(bits) = &remote_verified {
-                        spill::engine::selection::FileSelection::all(m.layout())
-                            .verified_bytes(m.layout(), bits)
-                    } else {
-                        spill::protocol::resume::resume_progress(m, &row.checkpoint.resume)
-                            .map_or(0, |p| p.verified_bytes)
-                    }
-                })
-            });
-        let acquisition = running.map(|r| r.handle.snapshot().progress);
+            .unwrap_or(row.progress.verified_bytes);
+        let acquisition = snapshot.as_ref().map(|(snap, _)| &snap.progress);
         let meta = row.meta().ok();
         let counters = running.map_or(&row.checkpoint.counters, |r| &r.counters);
-        let transfer = status.as_ref().map(crate::observation::transfer);
+        let transfer = status.map(crate::observation::transfer);
         let tracker_message = status
             .as_ref()
             .and_then(|s| s.diagnostics.as_ref())
@@ -365,6 +331,7 @@ impl Supervisor {
     }
     pub async fn reconcile(&mut self) -> io::Result<()> {
         let ids: Vec<_> = self.running.keys().cloned().collect();
+        let mut pending_checkpoints = Vec::new();
         for id in ids {
             if self.running[&id].quarantined {
                 continue;
@@ -375,10 +342,17 @@ impl Supervisor {
                 }
             } else {
                 let running = self.running.get_mut(&id).expect("running execution");
-                if let Err(e) = Self::sample(&self.db, &id, running, false) {
+                if let Err(e) =
+                    Self::sample_into(&self.db, &id, running, false, &mut pending_checkpoints)
+                {
                     self.failure(&id, e);
                 }
             }
+        }
+        if !pending_checkpoints.is_empty()
+            && let Err(e) = self.db.checkpoint_batch(&pending_checkpoints)
+        {
+            tracing::warn!(error = %e, count = pending_checkpoints.len(), "checkpoint_batch_failed");
         }
         let rows = self.db.rows().map_err(io_error)?;
         if self.dht_saved.elapsed().as_secs() >= 300 {
@@ -422,18 +396,9 @@ impl Supervisor {
                 && ((row.settings.seed_time != 0
                     && counters.seed_seconds >= row.settings.seed_time as f64)
                     || (row.settings.seed_ratio > 0.0
-                        && row.meta().ok().is_some_and(|m| {
-                            let data_bytes: u64 = m
-                                .layout()
-                                .files()
-                                .iter()
-                                .filter(|f| f.kind() == spill::protocol::metainfo::FileKind::Data)
-                                .map(|f| f.length())
-                                .sum();
-                            data_bytes > 0
-                                && counters.uploaded as f64
-                                    >= data_bytes as f64 * row.settings.seed_ratio
-                        })));
+                        && row.progress.data_bytes > 0
+                        && counters.uploaded as f64
+                            >= row.progress.data_bytes as f64 * row.settings.seed_ratio));
             if row.intent == Intent::Paused || seed_goal {
                 match self.stop_inner(&row.id, true).await {
                     Ok(()) => {
@@ -485,15 +450,66 @@ impl Supervisor {
         Ok(())
     }
     pub async fn joined_shutdown(&mut self) -> io::Result<()> {
-        for running in self.running.values() {
+        let draining: Vec<_> = self.running.drain().collect();
+        let mut joining = tokio::task::JoinSet::new();
+        for (id, running) in draining {
             running.handle.request_stop();
+            joining.spawn(async move {
+                let result = running.handle.stop().await;
+                let outcome = running.handle.outcome().await;
+                (id, running, result, outcome)
+            });
         }
-        let ids: Vec<_> = self.running.keys().cloned().collect();
         let mut result = Ok(());
-        for id in ids {
-            if let Err(e) = self.stop_inner(&id, true).await {
+        let mut batch = Vec::new();
+        while let Some(joined) = joining.join_next().await {
+            let (id, mut running, stop_result, outcome) = match joined {
+                Ok(item) => item,
+                Err(error) => {
+                    result = Err(io::Error::other(error));
+                    continue;
+                }
+            };
+            if !outcome.cleanup_complete {
+                let first = !running.quarantined;
+                running.quarantined = true;
+                self.running.insert(id.clone(), running);
+                if first {
+                    let error = stop_result
+                        .as_ref()
+                        .expect_err("unproven cleanup must fail");
+                    if let Err(e) = self.db.failure(&id, error).map_err(io_error) {
+                        result = Err(e);
+                    }
+                }
+                if let Err(e) = stop_result {
+                    result = Err(e);
+                }
+                continue;
+            }
+            if let Err(e) = Self::sample_into(&self.db, &id, &mut running, true, &mut batch) {
                 result = Err(e);
             }
+            if running.recheck && outcome.recheck_finished {
+                if let Err(e) = self
+                    .db
+                    .checkpoint(&id, |c| c.complete = outcome.wanted_complete)
+                    .map_err(io_error)
+                {
+                    result = Err(e);
+                }
+                if let Err(e) = self.db.intent(&id, Intent::Paused).map_err(io_error) {
+                    result = Err(e);
+                }
+            }
+            if let Err(error) = stop_result
+                && let Err(e) = self.db.failure(&id, &error).map_err(io_error)
+            {
+                result = Err(e);
+            }
+        }
+        if let Err(e) = self.db.checkpoint_batch(&batch).map_err(io_error) {
+            result = Err(e);
         }
         if let Err(e) = self.session.shutdown().await {
             result = Err(e);
@@ -527,8 +543,8 @@ impl Supervisor {
         let span = tracing::info_span!("torrent", torrent_id = %row.id);
         let _entered = span.enter();
         tracing::info!(retry = row.retry_at != 0, "torrent_starting");
-        let source = match &row.metainfo {
-            Some(_) => TorrentSource::Metainfo(row.meta()?.clone()),
+        let source = match &row.parsed {
+            Some(meta) => TorrentSource::Metainfo(meta.as_ref().clone()),
             None => TorrentSource::Magnet(
                 spill::protocol::magnet::Magnet::parse(
                     row.magnet.as_deref().expect("catalog source"),
@@ -544,9 +560,9 @@ impl Supervisor {
                 Some(binding) => Destination::Recover {
                     root: row.output_dir.clone(),
                     state: RecoveryState {
-                        binding: binding.clone(),
+                        binding: binding.as_ref().clone(),
                         resume: (!row.checkpoint.resume.is_empty())
-                            .then(|| row.checkpoint.resume.clone()),
+                            .then(|| row.checkpoint.resume.to_vec()),
                         completed_announces: row.checkpoint.completed_announces.clone(),
                     },
                 },
@@ -593,7 +609,7 @@ impl Supervisor {
             })),
             checkpoint: Some(Box::new(move |resume| {
                 checkpoint_db
-                    .checkpoint(&checkpoint_id, |c| c.resume = resume)
+                    .checkpoint(&checkpoint_id, |c| c.resume = Arc::from(resume))
                     .map_err(io_error)
             })),
             completion_announce: Some(Box::new(move |key, delivered| {

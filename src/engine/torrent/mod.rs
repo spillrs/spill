@@ -18,10 +18,7 @@ use std::{
     io,
     net::SocketAddr,
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
@@ -363,7 +360,6 @@ struct JoinBarrier {
     // Keep authority alive even if the raw-cleanup finalizer itself unwinds.
     _resources: Arc<Mutex<lifecycle::Resources>>,
     state: Mutex<JoinState>,
-    finalized: Arc<AtomicBool>,
     finished: tokio::task::AbortHandle,
 }
 struct JoinState {
@@ -451,9 +447,6 @@ impl TorrentHandle {
     pub fn is_finished(&self) -> bool {
         self.join.finished.is_finished()
     }
-    pub(in crate::engine) fn cleanup_unproven(&self) -> bool {
-        self.is_finished() && !self.join.finalized.load(Ordering::Acquire)
-    }
     /// Wait for selected-content completion, not termination or joined cleanup.
     /// Inspection handles have no payload and return `InvalidInput`.
     pub async fn wait_complete(&self) -> io::Result<()> {
@@ -527,6 +520,7 @@ impl TorrentHandle {
         bandwidth: crate::engine::bandwidth::Throttle,
         networking: Networking,
         rechecks: Arc<tokio::sync::Semaphore>,
+        upload_reads: Arc<tokio::sync::Semaphore>,
         retirement: crate::engine::session::Retirement,
         inspection: bool,
     ) -> (Self, tokio::sync::oneshot::Sender<()>) {
@@ -586,6 +580,7 @@ impl TorrentHandle {
                         bandwidth,
                         networking,
                         rechecks,
+                        upload_reads,
                         requests,
                         stop: stopping,
                         status: inner_status,
@@ -601,8 +596,6 @@ impl TorrentHandle {
         );
         let cleanup_resources = resources.clone();
         let terminal = status.clone();
-        let finalized = Arc::new(AtomicBool::new(false));
-        let finished_cleaning = finalized.clone();
         let task = tokio::spawn(
             async move {
                 let result = runtime
@@ -627,7 +620,6 @@ impl TorrentHandle {
                     s.progress.phase = TorrentPhase::Stopped;
                     s.progress.exit = Some(outcome.termination);
                 });
-                finished_cleaning.store(true, Ordering::Release);
                 retirement.retire();
                 outcome
             }
@@ -651,7 +643,6 @@ impl TorrentHandle {
                         outcome: None,
                         status: Some(status),
                     }),
-                    finalized,
                     finished,
                 }),
             },

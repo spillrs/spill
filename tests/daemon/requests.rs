@@ -13,7 +13,7 @@ async fn adopted_seed_reopens_hardlinks_but_rejects_replacements_after_eviction(
     let root = Temp::new();
     let payload = root.0.join("downloads/test");
     std::fs::create_dir_all(&payload).unwrap();
-    let names: Vec<_> = (0..65).map(|i| format!("file-{i:02}")).collect();
+    let names: Vec<_> = (0..513).map(|i| format!("file-{i:03}")).collect();
     let files: Vec<_> = names
         .iter()
         .map(|name| (name.as_str(), b"good".as_slice(), false))

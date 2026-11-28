@@ -6,12 +6,10 @@ use crate::{
     protocol::{identity::TorrentIdentity, metainfo::OwnedMetainfo},
 };
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::BTreeMap,
     fmt, io,
     sync::{Arc, Mutex},
 };
-
-const GUARD_CACHE_CAPACITY: usize = 4096;
 
 /// S3 destination. Share one storage client across torrents to share its assembly
 /// budget and GET concurrency cap. The prefix must be reserved for spill.
@@ -92,38 +90,11 @@ impl RemoteDestination {
     }
 }
 
-#[derive(Default)]
-struct GuardCache {
-    entries: HashMap<u32, ReadGuard>,
-    order: VecDeque<u32>,
-}
-
-impl GuardCache {
-    fn get(&self, index: u32) -> Option<ReadGuard> {
-        self.entries.get(&index).cloned()
-    }
-
-    fn insert(&mut self, index: u32, guard: ReadGuard) {
-        if let Some(existing) = self.entries.get_mut(&index) {
-            *existing = guard;
-            return;
-        }
-        if self.entries.len() >= GUARD_CACHE_CAPACITY
-            && let Some(evicted) = self.order.pop_front()
-        {
-            self.entries.remove(&evicted);
-        }
-        self.entries.insert(index, guard);
-        self.order.push_back(index);
-    }
-}
-
 pub(in crate::engine) struct Remote {
     destination: RemoteDestination,
     binding: RemoteBinding,
     persistence: Arc<RemotePersistence>,
     deltas: BTreeMap<u32, RemotePiece>,
-    guards: Arc<Mutex<GuardCache>>,
     pub(super) stats: Arc<Mutex<S3Status>>,
 }
 
@@ -147,7 +118,6 @@ impl Remote {
             binding,
             persistence,
             deltas: BTreeMap::new(),
-            guards: Arc::default(),
             stats: Arc::default(),
         }
     }
@@ -203,10 +173,9 @@ impl Remote {
 
     pub(super) fn record(&mut self, index: u32, record: Option<RemotePiece>) {
         if let Some(record) = record {
-            self.guards
-                .lock()
-                .unwrap()
-                .insert(index, record.guard.clone());
+            self.destination
+                .storage
+                .cache_guard(self.key(index), record.guard.clone());
             self.deltas.insert(index, record);
         }
     }
@@ -287,8 +256,7 @@ impl Remote {
             .deltas
             .get(&index)
             .map(|piece| piece.guard.clone())
-            .or_else(|| self.guards.lock().unwrap().get(index));
-        let guards = self.guards.clone();
+            .or_else(|| client.cached_guard(&key));
         let persistence = self.persistence.clone();
         async move {
             if offset >= end {
@@ -306,7 +274,7 @@ impl Remote {
                     .ok_or_else(|| {
                         io::Error::new(io::ErrorKind::InvalidData, "remote piece guard missing")
                     })?;
-                    guards.lock().unwrap().insert(index, guard.clone());
+                    client.cache_guard(key.clone(), guard.clone());
                     guard
                 }
             };

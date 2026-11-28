@@ -139,7 +139,14 @@ async fn serve(
                 .iter_mut()
                 .map(|d| async move { (d.hash, d.next_event().await) }),
         );
-        let dial_turn = network.dials.as_ref().map(|d| d.turn.clone());
+        let dial_active = transfer.can_connect()
+            || network
+                .contacts
+                .as_ref()
+                .is_some_and(crate::engine::session::dial::Contacts::has_entries);
+        let dial_turn = dial_active
+            .then(|| network.dials.as_ref().map(|d| d.turn.clone()))
+            .flatten();
         let direct = async {
             let Some(d) = &mut network.dials else {
                 return std::future::pending().await;
@@ -243,7 +250,7 @@ async fn serve(
                 if let Some(turn) = dial_turn { turn.changed().await; }
                 else { std::future::pending::<()>().await; }
             } => {},
-            _ = dial_tick.tick() => { discovery_dirty = true; observation_dirty = true; },
+            _ = dial_tick.tick(), if dial_active => { discovery_dirty = true; observation_dirty = true; },
             _ = tick.tick() => progress.report(transfer, network, status)?,
             _ = async {
                 if let Some(deadline) = completion_deadline {

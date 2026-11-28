@@ -3,7 +3,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
@@ -12,6 +12,7 @@ pub(in crate::engine) struct Budget {
     permits: Arc<Semaphore>,
     changed: watch::Sender<()>,
     waiting: Mutex<VecDeque<u64>>,
+    waiting_count: Arc<AtomicUsize>,
     next: AtomicU64,
     pub(in crate::engine) bytes: u32,
 }
@@ -22,6 +23,7 @@ impl Budget {
             permits: Arc::new(Semaphore::new(bytes as usize)),
             changed: watch::channel(()).0,
             waiting: Mutex::default(),
+            waiting_count: Arc::default(),
             next: AtomicU64::default(),
             bytes,
         }
@@ -62,6 +64,9 @@ impl Contender {
         {
             if self.waiting.replace(false) {
                 waiting.pop_front();
+                self.budget
+                    .waiting_count
+                    .store(waiting.len(), Ordering::Release);
                 if !waiting.is_empty() {
                     self.budget.changed.send_replace(());
                 }
@@ -69,10 +74,14 @@ impl Contender {
             return Some(Arc::new(Reservation {
                 permit: Some(permit),
                 changed: self.budget.changed.clone(),
+                waiting_count: self.budget.waiting_count.clone(),
             }));
         }
         if !self.waiting.replace(true) {
             waiting.push_back(self.id);
+            self.budget
+                .waiting_count
+                .store(waiting.len(), Ordering::Release);
         }
         None
     }
@@ -88,6 +97,9 @@ impl Contender {
             let mut waiting = self.budget.waiting.lock().unwrap();
             let head = waiting.front() == Some(&self.id);
             waiting.retain(|&id| id != self.id);
+            self.budget
+                .waiting_count
+                .store(waiting.len(), Ordering::Release);
             if head && !waiting.is_empty() {
                 self.budget.changed.send_replace(());
             }
@@ -104,11 +116,14 @@ impl Drop for Contender {
 pub(in crate::engine) struct Reservation {
     permit: Option<OwnedSemaphorePermit>,
     changed: watch::Sender<()>,
+    waiting_count: Arc<AtomicUsize>,
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
         drop(self.permit.take());
-        self.changed.send_replace(());
+        if self.waiting_count.load(Ordering::Acquire) != 0 {
+            self.changed.send_replace(());
+        }
     }
 }

@@ -354,44 +354,51 @@ impl Mux {
 }
 pub(super) async fn run(handle: Arc<Mutex<Mux>>, mut stop: watch::Receiver<bool>) {
     let mut drain_until = None;
+    let mut keys = Vec::new();
     loop {
         let (deadline, changed) = {
             let mut mux = handle.lock().unwrap();
             let now = Instant::now();
-            let stamp = mux.stamp(now);
             if *stop.borrow() && drain_until.is_none() {
                 drain_until = Some(now + Duration::from_secs(1));
             }
-            let keys: Vec<_> = mux
-                .entries
-                .iter()
-                .filter(|(_, e)| {
-                    !e.connection.failed
-                        && !e.connection.finished
-                        && e.connection.deadline().is_some_and(|at| at <= now)
-                })
-                .map(|(&key, _)| key)
-                .collect();
-            for key in keys {
-                mux.entries
-                    .get_mut(&key)
-                    .expect("uTP timer entry")
-                    .connection
-                    .on_timeout(now, stamp);
-                mux.flush(key);
+            if drain_until.is_none() && mux.timer.is_some_and(|at| now < at) {
+                (mux.timer, mux.changed.clone())
+            } else {
+                let stamp = mux.stamp(now);
+                keys.clear();
+                keys.extend(
+                    mux.entries
+                        .iter()
+                        .filter(|(_, e)| {
+                            !e.connection.failed
+                                && !e.connection.finished
+                                && e.connection.deadline().is_some_and(|at| at <= now)
+                        })
+                        .map(|(&key, _)| key),
+                );
+                for &key in &keys {
+                    mux.entries
+                        .get_mut(&key)
+                        .expect("uTP timer entry")
+                        .connection
+                        .on_timeout(now, stamp);
+                    mux.flush(key);
+                }
+                let mut next_deadline = drain_until;
+                mux.entries.retain(|_, e| {
+                    let keep = e.owned || (!e.connection.failed && !e.connection.finished);
+                    if keep && let Some(at) = e.connection.deadline() {
+                        next_deadline = Some(next_deadline.map_or(at, |cur| cur.min(at)));
+                    }
+                    keep
+                });
+                if drain_until.is_some_and(|at| now >= at || mux.entries.is_empty()) {
+                    break;
+                }
+                mux.timer = next_deadline;
+                (mux.timer, mux.changed.clone())
             }
-            mux.entries
-                .retain(|_, e| e.owned || (!e.connection.failed && !e.connection.finished));
-            if drain_until.is_some_and(|at| now >= at || mux.entries.is_empty()) {
-                break;
-            }
-            mux.timer = mux
-                .entries
-                .values()
-                .filter_map(|e| e.connection.deadline())
-                .chain(drain_until)
-                .min();
-            (mux.timer, mux.changed.clone())
         };
         tokio::select! {
             biased;

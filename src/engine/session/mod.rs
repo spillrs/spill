@@ -14,11 +14,12 @@ pub(in crate::engine) mod udp;
 pub(in crate::engine) mod utp;
 use crate::engine::{
     profile::Profile,
-    storage::writer::RECHECK_CONCURRENCY,
+    storage::writer::{RECHECK_CONCURRENCY, UPLOAD_READ_CONCURRENCY},
     torrent::{
         Destination, Network, Networking, RunPolicy, TorrentHandle, TorrentOptions, TorrentSource,
     },
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 fn bind_tcp(address: SocketAddr) -> io::Result<TcpListener> {
     let domain = if address.is_ipv6() {
         socket2::Domain::IPV6
@@ -241,6 +242,17 @@ pub(in crate::engine) struct Retirement {
     routes: Routes,
     hash: TorrentIdentity,
     identity: Arc<()>,
+    retired: Arc<AtomicBool>,
+}
+impl Drop for Retirement {
+    fn drop(&mut self) {
+        if !self.retired.load(Ordering::Acquire)
+            && Arc::strong_count(&self.retired) == 1
+            && let Some(registry) = self.registry.upgrade()
+        {
+            registry.lock().unwrap().closed = true;
+        }
+    }
 }
 impl Retirement {
     pub(in crate::engine) fn resolve(
@@ -249,23 +261,21 @@ impl Retirement {
         serving: bool,
     ) -> io::Result<()> {
         let identity = meta.info_hash();
+        let primary = self.hash.wire_key();
         let registry = self
             .registry
             .upgrade()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "session stopped"))?;
         let mut registry = registry.lock().unwrap();
-        if registry.torrents.values().any(|owner| {
-            !Arc::ptr_eq(&owner.identity, &self.identity)
-                && owner
-                    .known
-                    .wire_keys()
-                    .any(|known| identity.wire_keys().any(|key| key == known))
-        }) {
+        if identity
+            .wire_keys()
+            .any(|key| registry.wire_keys.get(&key).is_some_and(|&p| p != primary))
+        {
             return Err(crate::engine::profile::AdmissionError::Duplicate.into());
         }
         let owner = registry
             .torrents
-            .get_mut(&self.hash.wire_key())
+            .get_mut(&primary)
             .expect("registered execution");
         owner.known = identity;
         if !serving {
@@ -281,21 +291,31 @@ impl Retirement {
                 routes.insert(key, sender.clone());
             }
         }
+        for key in identity.wire_keys() {
+            registry.wire_keys.insert(key, primary);
+        }
         Ok(())
     }
     pub(in crate::engine) fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
         if let Some(registry) = self.registry.upgrade() {
             let mut registry = registry.lock().unwrap();
+            let primary = self.hash.wire_key();
             if registry
                 .torrents
-                .get(&self.hash.wire_key())
+                .get(&primary)
                 .is_some_and(|owner| Arc::ptr_eq(&owner.identity, &self.identity))
             {
+                let owner = registry
+                    .torrents
+                    .remove(&primary)
+                    .expect("registered owner");
+                registry.reserved_payload_bytes -= owner.profile.write_queue_bytes;
                 let mut routes = self.routes.lock().unwrap();
-                for key in registry.torrents[&self.hash.wire_key()].known.wire_keys() {
+                for key in owner.known.wire_keys() {
                     routes.remove(&key);
+                    registry.wire_keys.remove(&key);
                 }
-                registry.torrents.remove(&self.hash.wire_key());
             }
         }
     }
@@ -374,14 +394,12 @@ impl std::fmt::Debug for Session {
 }
 struct Registry {
     torrents: HashMap<[u8; 20], Owner>,
+    wire_keys: HashMap<[u8; 20], [u8; 20]>,
+    reserved_payload_bytes: usize,
     closed: bool,
 }
 impl Registry {
-    fn is_closed(&mut self) -> bool {
-        self.closed |= self
-            .torrents
-            .values()
-            .any(|owner| owner.handle.cleanup_unproven());
+    fn is_closed(&self) -> bool {
         self.closed
     }
 }
@@ -417,6 +435,7 @@ struct Online {
 struct Shared {
     bandwidth: crate::engine::bandwidth::Budget,
     rechecks: Arc<Semaphore>,
+    upload_reads: Arc<Semaphore>,
     peer_slots: Arc<Semaphore>,
     seed_files: Arc<crate::engine::provisioning::seed_files::Pool>,
     address: SocketAddr,
@@ -596,6 +615,7 @@ impl Shared {
         Self {
             bandwidth: crate::engine::bandwidth::Budget::default(),
             rechecks: Arc::new(Semaphore::new(RECHECK_CONCURRENCY)),
+            upload_reads: Arc::new(Semaphore::new(UPLOAD_READ_CONCURRENCY)),
             peer_slots: Arc::new(Semaphore::new(limits.peers.min(Semaphore::MAX_PERMITS))),
             seed_files: Arc::default(),
             address,
@@ -616,6 +636,8 @@ impl Shared {
             pending,
             registry: Arc::new(Mutex::new(Registry {
                 torrents: HashMap::new(),
+                wire_keys: HashMap::new(),
+                reserved_payload_bytes: 0,
                 closed: false,
             })),
             dht: None,
@@ -720,18 +742,13 @@ impl Session {
     /// Look up a full identity, never a truncated v2 routing key. A single hash
     /// matches any known hash of the owner; a hybrid requires both to match.
     pub fn torrent(&self, hash: TorrentIdentity) -> Option<TorrentHandle> {
-        self.shared
-            .registry
-            .lock()
-            .unwrap()
-            .torrents
-            .values()
-            .find(|owner| {
-                let known = owner.known;
-                hash.v1().is_none_or(|v1| known.v1() == Some(v1))
-                    && hash.v2().is_none_or(|v2| known.v2() == Some(v2))
-            })
-            .map(|owner| owner.handle.clone())
+        let registry = self.shared.registry.lock().unwrap();
+        let primary = registry.wire_keys.get(&hash.wire_key())?;
+        let owner = registry.torrents.get(primary)?;
+        let known = owner.known;
+        (hash.v1().is_none_or(|v1| known.v1() == Some(v1))
+            && hash.v2().is_none_or(|v2| known.v2() == Some(v2)))
+        .then(|| owner.handle.clone())
     }
     pub fn torrents(&self) -> Vec<TorrentHandle> {
         self.shared
@@ -798,18 +815,16 @@ impl Session {
                 "offline session only supports recheck",
             ));
         }
-        if registry.torrents.values().any(|owner| {
-            owner
-                .known
-                .wire_keys()
-                .any(|known| hash.wire_keys().any(|key| key == known))
-        }) {
+        if hash
+            .wire_keys()
+            .any(|key| registry.wire_keys.contains_key(&key))
+        {
             return Err(crate::engine::profile::AdmissionError::Duplicate.into());
         }
-        let mut available_payload = shared.limits.payload_bytes;
-        for owner in registry.torrents.values() {
-            available_payload -= owner.profile.write_queue_bytes;
-        }
+        let available_payload = shared
+            .limits
+            .payload_bytes
+            .saturating_sub(registry.reserved_payload_bytes);
         if registry.torrents.len() >= shared.limits.torrents
             || profile.write_queue_bytes > available_payload
         {
@@ -852,12 +867,14 @@ impl Session {
             routes: shared.routes.clone(),
             hash,
             identity: identity.clone(),
+            retired: Arc::new(AtomicBool::new(false)),
         };
         let (handle, start) = TorrentHandle::spawn(
             options,
             bandwidth,
             networking,
             shared.rechecks.clone(),
+            shared.upload_reads.clone(),
             retirement,
             inspection,
         );
@@ -867,8 +884,13 @@ impl Session {
                 routes.insert(key, sender.clone());
             }
         }
+        let primary = hash.wire_key();
+        for key in hash.wire_keys() {
+            registry.wire_keys.insert(key, primary);
+        }
+        registry.reserved_payload_bytes += profile.write_queue_bytes;
         registry.torrents.insert(
-            hash.wire_key(),
+            primary,
             Owner {
                 known: hash,
                 listener: online.then_some(sender),
@@ -915,8 +937,12 @@ impl Session {
             .values()
             .map(|owner| owner.handle.clone())
             .collect();
+        let mut joining = JoinSet::new();
         for handle in handles {
-            tasks.record(handle.join().await);
+            joining.spawn(async move { handle.join().await });
+        }
+        while let Some(result) = joining.join_next().await {
+            tasks.record(result.map_err(io::Error::other).and_then(|r| r));
         }
         shared.utp_stop.send_replace(true);
         let result = join_task(&mut tasks.utp, |()| Ok(())).await;

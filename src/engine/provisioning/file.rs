@@ -70,29 +70,46 @@ impl FileStorage {
         Ok(storage)
     }
     pub(in crate::engine) fn set_seed_pool(&mut self, pool: std::sync::Arc<Pool>) {
-        if self.read_only {
+        if self.files.payload_root.is_some() && self.files.paths.is_some() {
             self.files.seed_pool = Some(pool);
         }
     }
     pub(in crate::engine) fn has_seed_pool(&self) -> bool {
         self.files.seed_pool.is_some()
     }
+    pub(in crate::engine) fn is_read_only(&self) -> bool {
+        self.read_only
+    }
     pub(in crate::engine) fn pool_seed_files(&mut self) -> io::Result<()> {
         let files = &mut self.files;
-        let identities = files.seed_identities.take().expect("seed identities");
-        for (entry, identity) in files.entries.iter().zip(&identities) {
-            if entry
-                .file
-                .as_ref()
-                .map(|file| file.metadata().map(|m| Identity::from_metadata(&m)))
-                .transpose()?
-                != *identity
-            {
-                return Err(io::Error::other(
-                    "seed payload changed during recovery; recheck required",
-                ));
+        let identities = if let Some(identities) = files.seed_identities.take() {
+            for (entry, identity) in files.entries.iter().zip(&identities) {
+                if entry
+                    .file
+                    .as_ref()
+                    .map(|file| file.metadata().map(|m| Identity::from_metadata(&m)))
+                    .transpose()?
+                    != *identity
+                {
+                    return Err(io::Error::other(
+                        "seed payload changed during recovery; recheck required",
+                    ));
+                }
             }
-        }
+            identities
+        } else {
+            files
+                .entries
+                .iter()
+                .map(|entry| {
+                    entry
+                        .file
+                        .as_ref()
+                        .map(|file| file.metadata().map(|m| Identity::from_metadata(&m)))
+                        .transpose()
+                })
+                .collect::<io::Result<Vec<_>>>()?
+        };
         files.pooled = Some(SeedFiles::new(
             files.seed_pool.take().expect("seed pool"),
             files.payload_root.take().expect("seed root"),
@@ -102,6 +119,7 @@ impl FileStorage {
         for entry in &mut files.entries {
             entry.file = None;
         }
+        self.read_only = true;
         Ok(())
     }
     pub(super) fn seed_identities(files: &[Option<File>]) -> io::Result<Vec<Option<Identity>>> {

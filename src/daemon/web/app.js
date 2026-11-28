@@ -47,7 +47,10 @@ const filters = [
   ['queued','clock','Queued'],
   ['error','alert','Needs attention'],
 ];
-let torrents = [], selected = new Set(), lastClickedId = null, focused = null;
+const nameCollator = new Intl.Collator(undefined, {numeric: true, sensitivity: 'base'});
+let torrents = [], torrentsById = new Map(), selected = new Set(), lastClickedId = null, focused = null;
+const rowCache = new Map();
+let searchTimer = null;
 let filter = filters.some(f => f[0] === localStorage.getItem('spill-filter')) ? localStorage.getItem('spill-filter') : 'all';
 let query = '';
 let sortKey = localStorage.getItem('spill-sort') || 'name';
@@ -71,22 +74,24 @@ const matches = (t, key) => {
 };
 const matchesQuery = (t, q) => {
   if (!q) return true;
-  const s = q.toLowerCase();
-  return t.name.toLowerCase().includes(s) || t.id.toLowerCase().includes(s) ||
-    (t.v1 && t.v1.toLowerCase().includes(s)) || (t.v2 && t.v2.toLowerCase().includes(s)) ||
-    (t.output_dir && t.output_dir.toLowerCase().includes(s));
+  return t.nameLower.includes(q) || t.idLower.includes(q) ||
+    (t.v1Lower && t.v1Lower.includes(q)) || (t.v2Lower && t.v2Lower.includes(q)) ||
+    (t.dirLower && t.dirLower.includes(q));
 };
-const visible = () => torrents.filter(t => matches(t, filter) && matchesQuery(t, query)).sort((a,b) => {
-  if (sortKey === 'eta') {
-    if (a.etaSeconds === b.etaSeconds) return 0;
-    if (a.etaSeconds === Infinity) return 1;
-    if (b.etaSeconds === Infinity) return -1;
-    return (a.etaSeconds - b.etaSeconds) * direction;
-  }
-  const x = sortKey === 'size' ? a.total_bytes : sortKey === 'progress' ? progress(a) : a[sortKey];
-  const y = sortKey === 'size' ? b.total_bytes : sortKey === 'progress' ? progress(b) : b[sortKey];
-  return (typeof x === 'string' ? x.localeCompare(y) : (x ?? -1) - (y ?? -1)) * direction;
-});
+const visible = () => {
+  const q = query.toLowerCase();
+  return torrents.filter(t => matches(t, filter) && matchesQuery(t, q)).sort((a,b) => {
+    if (sortKey === 'eta') {
+      if (a.etaSeconds === b.etaSeconds) return 0;
+      if (a.etaSeconds === Infinity) return 1;
+      if (b.etaSeconds === Infinity) return -1;
+      return (a.etaSeconds - b.etaSeconds) * direction;
+    }
+    const x = sortKey === 'size' ? a.total_bytes : sortKey === 'progress' ? progress(a) : a[sortKey];
+    const y = sortKey === 'size' ? b.total_bytes : sortKey === 'progress' ? progress(b) : b[sortKey];
+    return (typeof x === 'string' ? nameCollator.compare(x, y) : (x ?? -1) - (y ?? -1)) * direction;
+  });
+};
 function pruneSelection() {
   const shown = new Set(visible().map(t => t.id));
   selected = new Set([...selected].filter(id => shown.has(id)));
@@ -153,7 +158,11 @@ function transferRow(row) {
   const down = row.transfer?.download_bytes_per_second || 0;
   const remaining = Math.max(0, (row.wanted_bytes || 0) - (row.wanted_verified_bytes || 0));
   const etaSeconds = remaining && down > 0 ? remaining / down : Infinity;
-  return {...row, name:row.name || row.id, metadata_pending:row.total_bytes === null,
+  const name = row.name || row.id;
+  return {...row, name, metadata_pending:row.total_bytes === null,
+    nameLower:name.toLowerCase(), idLower:row.id.toLowerCase(),
+    v1Lower:row.v1 ? row.v1.toLowerCase() : '', v2Lower:row.v2 ? row.v2.toLowerCase() : '',
+    dirLower:row.output_dir ? row.output_dir.toLowerCase() : '',
     down, up:row.transfer?.upload_bytes_per_second || 0, peers:row.transfer?.active_peers || 0,
     etaSeconds, eta:Number.isFinite(etaSeconds) ? duration(1000 * etaSeconds) : '—'};
 }
@@ -167,9 +176,9 @@ function refresh() {
       lastUpdated = new Date();
       $('#daemon-version').textContent = `spill v${health.version}`;
       torrents = value.torrents.map(transferRow);
-      const ids = new Set(torrents.map(t => t.id));
-      selected = new Set([...selected].filter(id => ids.has(id)));
-      if (!ids.has(focused)) { focused = null; resetFiles(); }
+      torrentsById = new Map(torrents.map(t => [t.id, t]));
+      selected = new Set([...selected].filter(id => torrentsById.has(id)));
+      if (!torrentsById.has(focused)) { focused = null; resetFiles(); }
       connection(true);
     } catch (error) {
       initialized = true;
@@ -229,29 +238,85 @@ function policy(t) {
   return [['trackers','TRK'],['dht','DHT'],['pex','PEX'],['web_seeds','WEB']].map(([key,label]) => `<span class="source-bit ${t.settings[key] ? '' : 'off'}">${label}</span>`).join('');
 }
 function torrentName(id) {
-  return torrents.find(t => t.id === id)?.name || id.slice(0, 12);
+  return torrentsById.get(id)?.name || id.slice(0, 12);
 }
-function render() {
-  replaceContent($('#navigation'), filters.map(([key,ic,label]) => {
-    const count = torrents.filter(t => matches(t, key)).length;
-    return `<button data-filter="${key}" data-focus-key="filter-${key}" aria-label="${label} (${count})" title="${label} (${count})" class="${key === filter ? 'active' : ''}" ${key === filter ? 'aria-current="page"' : ''}>${icon(ic)}<span class="label">${label}</span><span class="count">${count}</span></button>`;
-  }).join(''));
-  const rows = visible();
-  $('#list-title').textContent = `${filters.find(f => f[0] === filter)[2]} · ${rows.length}`;
-  replaceContent($('#torrents'), rows.map(t => {
+function patchTorrentRows(tbody, rows) {
+  if (hasSelectionInside(tbody)) return;
+  const keep = new Set();
+  for (const t of rows) keep.add(t.id);
+  for (const [id, entry] of rowCache) {
+    if (!keep.has(id)) {
+      entry.tr.remove();
+      rowCache.delete(id);
+    }
+  }
+  let cursor = tbody.firstElementChild;
+  for (const t of rows) {
     const p = progress(t);
     const tip = [t.last_error, t.transfer?.metadata_error && 'Metadata warning: '+t.transfer.metadata_error, t.tracker_error && 'Tracker warning: '+t.tracker_error, t.tracker_message].filter(Boolean).join('\n');
     const warn = (t.tracker_error || t.transfer?.metadata_error) && !t.last_error;
-    return `<tr data-id="${esc(t.id)}" data-focus-key="row-${esc(t.id)}" class="${selected.has(t.id) ? 'selected ' : ''}${esc(t.state)}" tabindex="0" aria-label="${esc(t.name)}, ${esc(t.state)}">
-      <td><input type="checkbox" data-check data-focus-key="select-${esc(t.id)}" aria-label="Select ${esc(t.name)}" ${selected.has(t.id) ? 'checked' : ''}></td>
+    const isSelected = selected.has(t.id);
+    const cls = (isSelected ? 'selected ' : '') + t.state;
+    const aria = `${t.name}, ${t.state}`;
+    const cells = `<td><input type="checkbox" data-check data-focus-key="select-${esc(t.id)}" aria-label="Select ${esc(t.name)}" ${isSelected ? 'checked' : ''}></td>
       <td><div class="name-text"><strong title="${esc(t.name)}">${esc(t.name)}</strong>${t.remote ? '<span class="storage-badge" title="Remote S3 storage">S3</span>' : ''}</div></td>
       <td class="mono">${t.metadata_pending ? '—' : bytes(t.total_bytes)}</td>
       <td><div class="progress-wrap"><div class="progress-meta"><span>${p == null ? '—' : p.toFixed(1)+'%'}</span></div><div class="progress-track"><i style="width:${p || 0}%"></i></div></div></td>
       <td class="status-cell" title="${esc(tip)}"><span class="status ${t.last_error ? 'has-error' : esc(t.state)}">${t.last_error ? icon('alert')+'Error' : esc(t.state)}</span>${warn ? ` <span class="tracker-warning" role="img" aria-label="Warning">${icon('alert')}</span>` : ''}</td>
       <td class="mono total" title="${esc(t.downloaded_bytes)} bytes, lifetime">${bytes(t.downloaded_bytes)}</td><td class="mono total" title="${esc(t.uploaded_bytes)} bytes, lifetime">${bytes(t.uploaded_bytes)}</td>
       <td class="mono speed-down">${rate(t.down)}</td><td class="mono speed-up">${rate(t.up)}</td><td class="mono">${t.peers}</td><td class="mono">${esc(t.eta)}</td>
-      <td><span class="discovery-bits" title="Allowed by policy; not activity telemetry">${policy(t)}</span></td></tr>`;
+      <td><span class="discovery-bits" title="Allowed by policy; not activity telemetry">${policy(t)}</span></td>`;
+    let entry = rowCache.get(t.id);
+    if (!entry) {
+      const tr = document.createElement('tr');
+      tr.dataset.id = t.id;
+      tr.dataset.focusKey = `row-${t.id}`;
+      tr.tabIndex = 0;
+      tr.className = cls;
+      tr.setAttribute('aria-label', aria);
+      tr.innerHTML = cells;
+      entry = {tr, cells, cls, aria};
+      rowCache.set(t.id, entry);
+    } else {
+      if (entry.cls !== cls) { entry.tr.className = cls; entry.cls = cls; }
+      if (entry.aria !== aria) { entry.tr.setAttribute('aria-label', aria); entry.aria = aria; }
+      if (entry.cells !== cells) {
+        const active = document.activeElement;
+        const focusKey = entry.tr.contains(active) ? active.dataset.focusKey : null;
+        entry.tr.innerHTML = cells;
+        entry.cells = cells;
+        if (focusKey && focusKey !== entry.tr.dataset.focusKey) {
+          entry.tr.querySelector(`[data-focus-key="${CSS.escape(focusKey)}"]`)?.focus({preventScroll:true});
+        }
+      }
+    }
+    if (entry.tr === cursor) {
+      cursor = cursor.nextElementSibling;
+    } else {
+      tbody.insertBefore(entry.tr, cursor);
+    }
+  }
+}
+function render() {
+  const counts = {all: torrents.length, downloading: 0, checking: 0, seeding: 0, paused: 0, queued: 0, error: 0};
+  let totalDown = 0, totalUp = 0, totalPeers = 0, allSelectedRemote = selected.size > 0;
+  for (const t of torrents) {
+    totalDown += t.down; totalUp += t.up; totalPeers += t.peers;
+    if (t.state === 'starting' || t.state === 'metadata' || t.state === 'downloading') counts.downloading++;
+    else if (t.state === 'checking' || t.state === 'recovering') counts.checking++;
+    else if (t.state === 'seeding') counts.seeding++;
+    else if (t.state === 'paused') counts.paused++;
+    else if (t.state === 'queued') counts.queued++;
+    if (t.last_error || t.tracker_error || t.transfer?.metadata_error || t.state === 'retrying') counts.error++;
+    if (allSelectedRemote && selected.has(t.id) && !t.remote) allSelectedRemote = false;
+  }
+  replaceContent($('#navigation'), filters.map(([key,ic,label]) => {
+    const count = counts[key];
+    return `<button data-filter="${key}" data-focus-key="filter-${key}" aria-label="${label} (${count})" title="${label} (${count})" class="${key === filter ? 'active' : ''}" ${key === filter ? 'aria-current="page"' : ''}>${icon(ic)}<span class="label">${label}</span><span class="count">${count}</span></button>`;
   }).join(''));
+  const rows = visible();
+  $('#list-title').textContent = `${filters.find(f => f[0] === filter)[2]} · ${rows.length}`;
+  patchTorrentRows($('#torrents'), rows);
   const empty = $('#empty');
   empty.hidden = rows.length > 0;
   if (!initialized) {
@@ -267,11 +332,12 @@ function render() {
     empty.textContent = 'No torrents match. Try another filter or search.';
   }
   $('#visible-count').textContent = `${rows.length} ${rows.length === 1 ? 'torrent' : 'torrents'} · ${selected.size} selected`;
-  $('#select-all').checked = rows.length > 0 && rows.every(t => selected.has(t.id));
-  $('#select-all').indeterminate = rows.some(t => selected.has(t.id)) && !$('#select-all').checked;
-  const selectedRows = torrents.filter(t => selected.has(t.id));
+  let selectedVisible = 0;
+  for (const t of rows) if (selected.has(t.id)) selectedVisible++;
+  $('#select-all').checked = rows.length > 0 && selectedVisible === rows.length;
+  $('#select-all').indeterminate = selectedVisible > 0 && selectedVisible < rows.length;
   ['pause','resume','reannounce','remove'].forEach(a => $('#'+a+'-button').disabled = !online || busy || !selected.size);
-  $('#recheck-button').disabled = !online || busy || !selected.size || selectedRows.every(t => t.remote);
+  $('#recheck-button').disabled = !online || busy || !selected.size || allSelectedRemote;
   $('#add-button').disabled = !online || busy;
   $('#limits-button').disabled = !online || busy || !focused;
   $('#seeding-button').disabled = !online || busy || !focused;
@@ -280,9 +346,9 @@ function render() {
   $('#open-session-limits').disabled = !online || busy || !health?.bandwidth;
   $('#confirm-remove').disabled = busy || !online;
   $('#add-form button[type="submit"]').disabled = busy || !online;
-  $('#download-stat').textContent = initialized ? rate(torrents.reduce((s,t) => s+t.down,0)) : '—';
-  $('#upload-stat').textContent = initialized ? rate(torrents.reduce((s,t) => s+t.up,0)) : '—';
-  $('#peers-stat').textContent = initialized ? torrents.reduce((s,t) => s+t.peers,0) : '—';
+  $('#download-stat').textContent = initialized ? rate(totalDown) : '—';
+  $('#upload-stat').textContent = initialized ? rate(totalUp) : '—';
+  $('#peers-stat').textContent = initialized ? totalPeers : '—';
   document.querySelectorAll('[data-sort]').forEach(button => {
     const active = button.dataset.sort === sortKey;
     button.closest('th').setAttribute('aria-sort', active ? (direction === 1 ? 'ascending' : 'descending') : 'none');
@@ -382,7 +448,11 @@ $('#navigation').onclick = e => {
     render();
   }
 };
-$('#search').oninput = e => { query = e.target.value; pruneSelection(); render(); };
+$('#search').oninput = e => {
+  query = e.target.value;
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => { pruneSelection(); render(); }, 120);
+};
 $('thead').onclick = e => {
   const b = e.target.closest('[data-sort]');
   if (b) {
@@ -718,14 +788,19 @@ $('#remove-button').onclick = () => {
   removeIds = [...selected];
   showDialogError('#remove-error', '');
   const shown = new Set(visible().map(t => t.id));
-  const hidden = removeIds.filter(id => !shown.has(id)).length;
-  const hasRemote = removeIds.some(id => torrents.find(t => t.id === id)?.remote);
-  const allRemote = removeIds.every(id => torrents.find(t => t.id === id)?.remote);
+  let hidden = 0, hasRemote = false, allRemote = removeIds.length > 0;
+  for (const id of removeIds) {
+    if (!shown.has(id)) hidden++;
+    const t = torrentsById.get(id);
+    if (t?.remote) hasRemote = true; else allRemote = false;
+  }
   $('#remove-description').textContent = `Remove ${removeIds.length} selected ${removeIds.length === 1 ? 'torrent' : 'torrents'}?${hidden ? ` ${hidden} are hidden by the current filter or search.` : ''} ${allRemote ? 'Remote S3 bucket objects are never deleted.' : 'Downloaded files are kept by default.'}`;
-  $('#remove-transfers').innerHTML = removeIds.map(id => {
-    const t = torrents.find(t => t.id === id);
+  const preview = removeIds.slice(0, 50).map(id => {
+    const t = torrentsById.get(id);
     return `<li><strong>${esc(t?.name || id)}</strong><small>${esc(id)}${t?.remote ? ' · Remote S3' : ''}${shown.has(id) ? '' : ' · Hidden from current view'}</small></li>`;
-  }).join('');
+  });
+  if (removeIds.length > 50) preview.push(`<li><small>… and ${removeIds.length - 50} more</small></li>`);
+  $('#remove-transfers').innerHTML = preview.join('');
   $('#delete-data').checked = false;
   $('#delete-data-label').hidden = hasRemote;
   syncDeleteState();

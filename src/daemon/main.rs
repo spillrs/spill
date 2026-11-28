@@ -11,6 +11,7 @@ mod inspect;
 mod logging;
 mod metainfo_url;
 mod observation;
+mod remote_storage;
 mod settings;
 mod supervisor;
 mod verify;
@@ -57,6 +58,10 @@ fn main() -> ExitCode {
         cli::Command::Create(args) => Some(create::run(args, cli.json)),
         cli::Command::Inspect(args) => Some(inspect::run(args, cli.json)),
         cli::Command::Verify(args) => Some(verify::run(args, cli.json)),
+        cli::Command::RestoreCatalog {
+            snapshot,
+            state_dir,
+        } => Some(catalog::restore(snapshot, state_dir)),
         cli::Command::Serve {
             config,
             check: true,
@@ -85,6 +90,7 @@ fn main() -> ExitCode {
             cli::Command::Create(_)
             | cli::Command::Inspect(_)
             | cli::Command::Verify(_)
+            | cli::Command::RestoreCatalog { .. }
             | cli::Command::Serve { check: true, .. } => {
                 unreachable!("offline commands are dispatched before starting the runtime")
             }
@@ -129,6 +135,7 @@ fn check_config(path: Option<&std::path::Path>, json: bool) -> io::Result<()> {
                 "control_socket": config.control_socket,
                 "listen": config.listen,
                 "web_listen": config.web_listen,
+                "remote_storage": config.remote_storage.is_some(),
             })
         );
     } else if let Some(path) = path {

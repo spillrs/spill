@@ -17,7 +17,7 @@ mod observation;
 pub(in crate::engine) mod peer;
 mod peers;
 mod pex;
-mod picker;
+pub(in crate::engine) mod picker;
 mod pieces;
 pub(in crate::engine) mod requests;
 mod scheduling;
@@ -265,6 +265,8 @@ pub(in crate::engine) struct Torrent {
     write_capacity: usize,
     writing: HashMap<u32, usize>,
     reads: Vec<Read>,
+    upload_read_window: usize,
+    pipeline_upload_reads: bool,
     leaf_reads: usize,
     hash_files: HashMap<[u8; 32], Vec<usize>>,
     flushing: bool,
@@ -274,6 +276,25 @@ pub(in crate::engine) struct Torrent {
     deferred: VecDeque<Event>,
 }
 impl Torrent {
+    pub(in crate::engine) fn set_assembly_budget(
+        &mut self,
+        budget: std::sync::Arc<crate::engine::storage::assembly::Budget>,
+        read_window: usize,
+    ) {
+        self.upload_read_window = read_window;
+        self.pipeline_upload_reads = true;
+        self.picker.set_assembly_budget(budget);
+    }
+
+    pub(in crate::engine) fn assembly_reservation(
+        &self,
+        index: u32,
+    ) -> Option<std::sync::Arc<crate::engine::storage::assembly::Reservation>> {
+        self.picker
+            .piece(index)
+            .and_then(|piece| piece.assembly.clone())
+    }
+
     /// `seed` is supplied by admission; the core never obtains OS entropy.
     pub(in crate::engine) fn new(
         now: Instant,
@@ -368,6 +389,8 @@ impl Torrent {
             write_capacity: 0,
             writing: HashMap::new(),
             reads: Vec::new(),
+            upload_read_window: crate::engine::profile::MAX_UPLOAD_READS,
+            pipeline_upload_reads: false,
             leaf_reads: 0,
             hash_files: HashMap::new(),
             flushing: false,
@@ -640,6 +663,7 @@ impl Torrent {
             self.pump_peer(peer)?;
         }
         self.schedule_requests()?;
+        self.picker.finish_assembly_pass();
         self.pump_uploads()?;
         self.pump_hashes()?;
         self.drain_hints();

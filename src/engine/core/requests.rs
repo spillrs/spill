@@ -101,6 +101,9 @@ impl Uploads {
     pub(in crate::engine) fn front(&self) -> Option<&BlockRequest> {
         self.nodes.get(&self.first?).map(|node| &node.request)
     }
+    pub(in crate::engine) fn iter(&self) -> impl Iterator<Item = &BlockRequest> {
+        std::iter::successors(self.first, |k| self.nodes[k].next).map(|k| &self.nodes[&k].request)
+    }
     pub(in crate::engine) fn push_back(&mut self, r: BlockRequest) {
         let k = key(&r);
         if self.nodes.contains_key(&k) {

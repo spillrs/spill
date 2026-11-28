@@ -229,6 +229,7 @@ All destinations require an existing root directory:
 | `Create` | Refuse existing payload. |
 | `Adopt` | Verify an existing read-only seed. |
 | `Recover` | Reopen a previous execution using its recorded destination binding and checkpoints. |
+| `Remote` | Store verified pieces as S3 objects with external checkpoint persistence. |
 
 spill never overwrites files it has no recorded authority to write.
 Resume records bind the format, full torrent identity and pending/full layer
@@ -263,6 +264,29 @@ shutdown join callbacks already in progress, without a hard deadline.
 
 Use `handle.recovery()` to retain the latest acknowledged recovery state for a
 subsequent execution. For recovery across process restarts, persist it yourself.
+
+### Remote S3 destination
+
+[`Destination::Remote`](https://docs.rs/spill/latest/spill/engine/torrent/enum.Destination.html)
+stores verified pieces directly in an S3-compatible bucket using spill's built-in
+`reqwest`/`rustls` transport and SigV4 signing (no extra Cargo feature required).
+Construct an `engine::storage::object::ObjectStorage` with an HTTPS origin
+endpoint, region, bucket, `Credentials` (updatable live via
+`ObjectStorage::set_credentials`), optional PEM CA bundle, and `GuardMode`
+(`StableEtag` or `Version`), and assign a dedicated prefix.
+
+Supply all three `RemotePersistence` callbacks (`commit`, `load`, `piece`).
+Commit the binding, verified bitmap, and changed piece records in one durable
+transaction. On restart, load the header and resolve guards lazily by piece
+index; spill caches guards in memory per torrent. Removing a torrent does not
+delete bucket objects, and `RunPolicy::Recheck` is not supported.
+
+The destination supports v1, v2, and hybrid torrents. Hybrid magnets with
+missing piece layers also require `Persistence::resolved` to durably save the
+rebuilt metainfo. Clones of one `ObjectStorage` share the assembly byte budget
+(`with_assembly_bytes`, default 96 MiB), proof-read byte budget, and 64-GET
+concurrency cap; each active piece reserves twice its logical length through PUT
+acknowledgement.
 
 ## Stop and shutdown
 

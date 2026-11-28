@@ -23,23 +23,33 @@ then open <http://127.0.0.1:8081> locally. The local port need not match the rem
   warnings). Press `/` to focus search and `Escape` to clear search or close details.
 - **Adding torrents:** Paste a magnet link or HTTP(S) torrent URL, or choose /
   drag-and-drop a `.torrent` file (anywhere on the page or onto the upload box).
+  When [`[remote_storage]`](configuration.md#remote-s3-storage-remote_storage) is
+  configured, the Add dialog also offers a **Store pieces in remote S3 bucket**
+  toggle (for magnets, URLs, and uploaded `.torrent` files).
   Discovery toggles and “Start immediately” apply atomically before startup;
   private metainfo always disables DHT and PEX.
-- **Actions:** Pause, resume, recheck (leaves torrent paused), reannounce, and
-  remove. The remove confirmation defaults to keeping files; checking delete
-  only removes files created by spill (adopted seeds are never deleted).
+- **Actions:** Pause, resume, recheck (local torrents only; leaves torrent paused),
+  reannounce, and remove. The remove confirmation defaults to keeping files;
+  checking delete only removes files created by spill (adopted seeds and remote
+  S3 bucket objects are never deleted).
 - **Inspector tabs:**
-  - **Overview:** Stable ID, full hashes, and save path with copy buttons,
-    metadata/layer state, lifetime accounting, active caps/seeding goals, and
-    per-swarm completion delivery.
-  - **Files:** Paginated file manifest with batch priority editing (`All normal`,
-    `Skip all`, `Save changes`, `Discard`) so multiple edits restart the torrent
-    once instead of per file. Virtual padding entries are marked and locked to `skip`.
+  - **Overview:** Stable ID, full hashes, storage type (`Local disk` or
+    `Remote S3 bucket`), and save path with copy buttons, metadata/layer state,
+    lifetime accounting, active caps/seeding goals, S3 request/retry counters
+    for remote torrents, and per-swarm completion delivery.
+  - **Files:** Shows the local destination directory (with final file paths) or
+    the S3 bucket/prefix/endpoint banner for remote torrents, plus a paginated
+    file manifest with batch priority editing (`All normal`, `Skip all`,
+    `Save changes`, `Discard`) so multiple edits restart the torrent once instead
+    of per file. Virtual padding entries are marked and locked to `skip`.
   - **Peers:** Active peers with direction (`inbound`/`outbound`), transport
     (`tcp`/`utp`/`http`), encryption (`rc4`/`plaintext`), rates, totals, and
     hover diagnostics.
   - **Sources:** Editable discovery toggles (`trackers`, `dht`, `pex`, `web_seeds`)
     plus tracker, DHT, and web-seed tables.
+- **Remote storage badge & API boundary:** Remote torrents show an **S3** badge
+  in the torrent table. `export_catalog` is rejected with HTTP `403` on `/api`
+  and is available only over the local Unix control socket.
 - **Session limits & Torrent limits:** Edit daemon-wide caps (**Session limits**,
   reset on daemon restart) or per-torrent caps (**Torrent limits**, saved across
   restarts) in MiB/s without restarting transfers. **Seeding rules** edits upload

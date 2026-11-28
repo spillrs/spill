@@ -192,7 +192,9 @@ impl Torrent {
                     let Some(index) = self.picker.select_piece([available], &self.verified) else {
                         break;
                     };
-                    self.picker.start(index)?;
+                    if !self.picker.start(index)? {
+                        break;
+                    }
                     if self.remotes[peer].web_seed {
                         self.picker.pin(index, connection);
                     } else {

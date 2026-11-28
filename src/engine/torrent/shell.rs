@@ -17,6 +17,7 @@ pub(in crate::engine) struct Shell {
     capacity_changed: Arc<Notify>,
     ready: Vec<Capacity>,
     writes: usize,
+    assembly_changes: Option<tokio::sync::watch::Receiver<()>>,
     events: VecDeque<Event>,
     metadata: Option<OwnedMetainfo>,
     metadata_progress: Option<(u64, u64)>,
@@ -104,6 +105,7 @@ impl Shell {
             capacity_changed,
             ready: Vec::with_capacity(profile.peers),
             writes: 0,
+            assembly_changes: None,
             events: VecDeque::new(),
             metadata: None,
             metadata_progress: None,
@@ -198,6 +200,10 @@ impl Shell {
     }
     pub(in crate::engine) fn attach_writer(&mut self, writer: Writer) {
         assert!(self.writer.is_none());
+        if let Some((budget, read_window)) = &writer.assembly {
+            self.assembly_changes = Some(budget.changes());
+            self.core.set_assembly_budget(budget.clone(), *read_window);
+        }
         self.writer = Some(writer);
     }
     fn writer(&mut self) -> io::Result<&mut Writer> {
@@ -243,10 +249,16 @@ impl Shell {
                 begin,
                 block,
             } => {
+                if let Some(assembly) = self.core.assembly_reservation(piece) {
+                    self.writer()?.reserve_epoch(piece, assembly);
+                }
                 self.writer()?.write_shared(piece, begin, block)?;
                 self.used_write_slot();
             }
             Action::Hash { piece } => {
+                if let Some(assembly) = self.core.assembly_reservation(piece) {
+                    self.writer()?.reserve_epoch(piece, assembly);
+                }
                 self.writer()?.hash(piece)?;
                 self.used_write_slot();
             }
@@ -349,8 +361,17 @@ impl Shell {
         self.peers.pause_reads(full);
         let at = self.wake_at;
         let storage_capacity = self.writer.as_ref().map(Writer::capacity_changed);
+        let assembly_changed = async {
+            match &mut self.assembly_changes {
+                Some(changes) => {
+                    let _ = changes.changed().await;
+                }
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             biased;
+            () = assembly_changed => self.feed(Input::Tick)?,
             // notify_one retains a permit even if another branch wins or next()
             // is canceled. No per-sender reservations or boxed waiters are needed.
             () = self.capacity_changed.notified() => self.refresh_capacity()?,

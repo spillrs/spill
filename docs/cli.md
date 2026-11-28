@@ -55,7 +55,7 @@ IDs; `list` text mode displays a 12-character prefix for compact columns.
 
 | Command | What it does |
 |---|---|
-| `add SOURCE [--output DIR] [--paused] [--set KEY=JSON]...` | Add a local `.torrent` file (or `-` for stdin), `magnet:` link, or HTTP(S) torrent URL. Relative `--output` paths resolve from the current directory; defaults to `download_dir`. `--paused` prevents startup; repeated `--set` overrides daemon defaults before startup. Prints the torrent ID (one line in text mode). Existing torrents are errors except for magnet `so` selection updates; see [File selection](torrents.md#file-selection). |
+| `add SOURCE [--output DIR \| --remote] [--paused] [--set KEY=JSON]...` | Add a local `.torrent` file (or `-` for stdin), `magnet:` link, or HTTP(S) torrent URL. Relative `--output` paths resolve from the current directory; defaults to `download_dir`. `--remote` stores verified pieces in the configured [`[remote_storage]`](configuration.md#remote-s3-storage-remote_storage) bucket instead of local files (cannot be combined with `--output`). `--paused` prevents startup; repeated `--set` overrides daemon defaults before startup. Prints the torrent ID (one line in text mode). Existing torrents are errors except for magnet `so` selection updates; see [File selection](torrents.md#file-selection). |
 | `list [--watch]` | Compact table of torrents: 12-char ID, state, selected progress and `%`, rates, peers, name, and any `Error:` / `Tracker:` lines. `--watch` refreshes every second until Ctrl-C. |
 | `status` | Daemon health followed by the torrent table (both included in `--json`). |
 | `get ID` | Concise summary for one torrent in text mode; complete JSON (settings, accounting, peers, trackers, DHT, storage) with `--json`. |
@@ -74,6 +74,7 @@ IDs; `list` text mode displays a 12-character prefix for compact columns.
 | `serve [--config PATH] [--check]` | Run the daemon in the foreground, or validate config and exit with `--check`. |
 | `health` | Plain-text daemon health: version, listeners, inbound peer observations, port mapping, debug log status/path, and admission state. Use `--json` for structured output. See [Health](#health). |
 | `set-bandwidth [--download BPS] [--upload BPS]` | Change one or both daemon-wide caps without restarting torrents. At least one flag is required; omitted caps stay unchanged; `0` means unlimited. Restart restores configured values. |
+| `export-catalog PATH` | Export a consistent SQLite catalog snapshot to a new absolute path (local CLI only; not exposed over HTTP). See [Catalog backup and restore](#catalog-backup-and-restore). |
 | `shutdown` | Stop the daemon cleanly. |
 
 ### Offline tools
@@ -83,6 +84,25 @@ IDs; `list` text mode displays a 12-character prefix for compact columns.
 | `create TARGET [OPTIONS]` | Create a v1, v2 or hybrid `.torrent` from a file or directory, without a daemon. See [Creating torrents](#creating-torrents). |
 | `inspect SOURCE` | Inspect a local `.torrent`, a quoted magnet link, or `-` for metainfo on stdin, without a daemon or network access. Prints a summary in text mode or full JSON with `--json`. See [Inspecting torrents and magnets](#inspecting-torrents-and-magnets). |
 | `verify FILE.torrent --path DIR` | Read-only, offline check of complete payload (`--output` is accepted as an alias for `--path`). Stops at the first failure. See [Verifying local payload](#verifying-local-payload). |
+| `restore-catalog SNAPSHOT --state-dir DIR` | Restore an exported catalog snapshot into an empty state directory with the daemon stopped. See [Catalog backup and restore](#catalog-backup-and-restore). |
+
+## Catalog backup and restore
+
+While the daemon is running, export a consistent catalog snapshot to a new file in an existing directory:
+
+```sh
+spill export-catalog /absolute/backup/catalog.sqlite
+```
+
+This command uses the Unix control socket and does not copy payloads. It includes metainfo, tracker completion state, and the latest acknowledged S3 bitmap and piece guards. Do not substitute a copy of the live SQLite main file. Keep the snapshot on independent storage; its age limits how much download progress can be recovered.
+
+With the daemon stopped, restore into an empty state directory:
+
+```sh
+spill restore-catalog /absolute/backup/catalog.sqlite --state-dir /absolute/restore/state
+```
+
+Start the daemon with `state_dir` set to that directory. Supply the configuration and credentials separately. S3 torrents must use the original endpoint, bucket, prefix, and guard mode; pinned versions must still exist. Local torrents still need their original payload files and paths. Restore does not overwrite an existing catalog or contact the bucket. Remote recheck and payload deletion are not supported (`spill remove ID` forgets the torrent and leaves bucket objects untouched).
 
 ## Changing settings with `set`
 
@@ -343,19 +363,29 @@ Selected-byte counts remain `null` until metadata is ready.
 | Transfer field | Meaning |
 |---|---|
 | `diagnostics_age_ms` | Age of the last diagnostic sample, or `null` before the first sample. Samples normally refresh every two seconds; an old sample is not evidence of current activity. |
-| `storage` | Latest storage-worker observation, or `null` before storage exists. Fields: `operation`, `operation_age_ms`, `hashes_in_flight`, `reads_in_flight`. |
+| `storage` | Latest storage-worker observation, or `null` before storage exists. Fields: `operation`, `operation_age_ms`, `hashes_in_flight`, `reads_in_flight`, `s3` (`null` for local storage). |
 | `holepunch` | Execution-local cumulative coordination counters described below. |
 
 Storage `operation` identifies the worker's current activity or wait:
 `recovery`, `recovery_wait` (shared recheck capacity), `seed_file_pool`, `idle`, `write`, `hash`,
-`read`, `leaves`, `finish_file`, `sync` (completion barrier), `fingerprint`,
-`checkpoint`, `metadata_checkpoint`, `layers`, `publish` (result delivery),
+`read`, `put`, `get`, `remote_checkpoint`, `leaves`, `finish_file`, `sync` (completion barrier),
+`fingerprint`, `checkpoint`, `metadata_checkpoint`, `layers`, `publish` (result delivery),
 `drain`, `stopped` or `failed`. `operation_age_ms` is how long that label has
 remained unchanged, not an individual disk-I/O latency. Hash/read counts include
 submitted payload jobs waiting for blocking execution or collection; they
 exclude recovery jobs. Jobs can overlap the named worker operation. Check
 `diagnostics_age_ms` before interpreting storage activity: operation age keeps
 increasing even if the observation is stale.
+
+For an online S3 torrent, `spill --json get ID | jq '.transfer.storage.s3'`
+shows `put`, `get`, and `proof_get` (a subset of `get`). Each reports `requests`,
+`retries` (already included in `requests`), `bytes`, `latency_total_us`, and
+`latency_max_us`. Counters reset when the torrent execution restarts. Attempts
+are recorded when they finish, fail, or are cancelled. PUT bytes are payload
+submitted to S3; GET bytes are range body bytes consumed, not virtual padding.
+These are not provider billing counters. Latency includes body processing but
+not time waiting for a request slot or retry backoff. Divide `latency_total_us`
+by `requests` for the mean over attempts.
 
 `transfer.peers[].detail.remote_upload_only` reports the peer's BEP 21 hint:
 `true` means it does not intend to download more pieces. Missing or malformed

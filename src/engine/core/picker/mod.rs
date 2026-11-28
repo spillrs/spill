@@ -35,6 +35,8 @@ pub(in crate::engine) struct Piece {
     exhausted_at: Option<u32>,
     pub(in crate::engine) hashing: bool,
     reserved: bool,
+    pub(in crate::engine) assembly:
+        Option<std::sync::Arc<crate::engine::storage::assembly::Reservation>>,
     pub(in crate::engine) retries: u32,
     pub(in crate::engine) retry_deadline: Option<Instant>,
     pub(in crate::engine) isolated: bool,
@@ -72,6 +74,7 @@ pub(in crate::engine) struct Picker {
     window: usize,
     max_pieces: usize,
     byte_budget: Option<PieceBudget>,
+    assembly: Option<crate::engine::storage::assembly::Contender>,
     source_limit: usize,
     stall: Option<Stall>,
     reported: bool,
@@ -91,6 +94,21 @@ impl Picker {
             total_length: layout.total_length(),
         });
         Ok(picker)
+    }
+
+    pub(super) fn set_assembly_budget(
+        &mut self,
+        budget: std::sync::Arc<crate::engine::storage::assembly::Budget>,
+    ) {
+        // Bound picker metadata even when small pieces are cheap to assemble.
+        self.max_pieces = 64;
+        self.assembly = Some(budget.register());
+    }
+
+    pub(super) fn finish_assembly_pass(&self) {
+        if let Some(assembly) = &self.assembly {
+            assembly.finish_pass();
+        }
     }
 
     pub(in crate::engine) fn set_priorities(&mut self, priorities: &[FilePriority]) {
@@ -125,6 +143,9 @@ impl Picker {
         let active = self.pieces.values().filter(|p| p.reserved);
         if active.clone().count() >= self.max_pieces {
             return None;
+        }
+        if let Some(assembly) = &self.assembly {
+            return Some(u64::from(assembly.budget.bytes / 2));
         }
         Some(self.byte_budget.as_ref().map_or(u64::MAX, |budget| {
             let bytes: u64 = active.map(|p| budget.length(p.index)).sum();
@@ -163,6 +184,7 @@ impl Picker {
             window,
             max_pieces,
             byte_budget: None,
+            assembly: None,
             source_limit,
             stall: None,
             reported: false,
@@ -236,6 +258,9 @@ impl Picker {
         I::IntoIter: Clone,
     {
         let remaining = self.remaining_bytes()?;
+        if remaining == 0 {
+            return None;
+        }
         let available = available.into_iter();
         let initial = verified.iter().map(|b| b.count_ones()).sum::<u32>() < 4;
         let mut best = None;
@@ -291,12 +316,32 @@ impl Picker {
         }
         best
     }
-    pub(in crate::engine) fn start(&mut self, index: u32) -> io::Result<()> {
+    fn reserve_assembly(
+        &self,
+        index: u32,
+    ) -> Option<Option<std::sync::Arc<crate::engine::storage::assembly::Reservation>>> {
+        match &self.assembly {
+            None => Some(None),
+            Some(budget) => budget
+                .reserve(
+                    self.byte_budget
+                        .as_ref()
+                        .expect("bounded picker")
+                        .length(index) as u32,
+                )
+                .map(Some),
+        }
+    }
+
+    pub(in crate::engine) fn start(&mut self, index: u32) -> io::Result<bool> {
         if !self.can_reserve(index) || self.pieces.contains_key(&index) {
             return Err(io::Error::other(
                 "piece concurrency limit or duplicate piece",
             ));
         }
+        let Some(assembly) = self.reserve_assembly(index) else {
+            return Ok(false);
+        };
         let sources = Vec::with_capacity(self.window.min(self.source_limit));
         let requests = Vec::with_capacity(self.window.min(self.source_limit));
         self.unrequested(index, true);
@@ -308,6 +353,7 @@ impl Picker {
                 exhausted_at: None,
                 hashing: false,
                 reserved: true,
+                assembly,
                 retries: 0,
                 retry_deadline: None,
                 isolated: false,
@@ -316,7 +362,7 @@ impl Picker {
                 requests,
             },
         );
-        Ok(())
+        Ok(true)
     }
     pub(in crate::engine) fn prefer(&mut self, index: u32, connection: ConnectionId) {
         self.pieces.get_mut(&index).expect("admitted piece").source = Some(connection);
@@ -411,7 +457,10 @@ impl Picker {
             if !self.can_reserve(index) {
                 return None;
             }
-            self.pieces.get_mut(&index)?.reserved = true;
+            let assembly = self.reserve_assembly(index)?;
+            let piece = self.pieces.get_mut(&index)?;
+            piece.reserved = true;
+            piece.assembly = assembly;
         }
         for pending in self.requests(index) {
             if pending.connection.is_none() {
@@ -611,6 +660,7 @@ impl Picker {
         piece.retry_deadline = Some(deadline);
         if self.byte_budget.is_some() {
             piece.reserved = false;
+            piece.assembly = None;
             // Dormant entries are bounded by the metainfo piece count, not the
             // active-piece limit. Retain only retry metadata, not block arrays.
             piece.sources.shrink_to_fit();

@@ -202,7 +202,7 @@ async function refreshFiles(force = false) {
   try {
     const value = await api('files', {id});
     if (focused === id && req === fileRequest) {
-      fileCache = {id, files: value.files};
+      fileCache = {id, destination: value.destination, files: value.files};
       fileError = ''; fileUpdated = Date.now();
       if (fileOffset >= value.files.length) fileOffset = 0;
     }
@@ -219,6 +219,7 @@ function currentFilePage() {
   const end = Math.min(fileOffset + 100, fileCache.files.length);
   return {
     id: fileCache.id, offset: fileOffset,
+    destination: fileCache.destination,
     files: fileCache.files.slice(fileOffset, end),
     total_files: fileCache.files.length,
     next_offset: end < fileCache.files.length ? end : null
@@ -243,7 +244,7 @@ function render() {
     const warn = (t.tracker_error || t.transfer?.metadata_error) && !t.last_error;
     return `<tr data-id="${esc(t.id)}" data-focus-key="row-${esc(t.id)}" class="${selected.has(t.id) ? 'selected ' : ''}${esc(t.state)}" tabindex="0" aria-label="${esc(t.name)}, ${esc(t.state)}">
       <td><input type="checkbox" data-check data-focus-key="select-${esc(t.id)}" aria-label="Select ${esc(t.name)}" ${selected.has(t.id) ? 'checked' : ''}></td>
-      <td><div class="name-text"><strong title="${esc(t.name)}">${esc(t.name)}</strong></div></td>
+      <td><div class="name-text"><strong title="${esc(t.name)}">${esc(t.name)}</strong>${t.remote ? '<span class="storage-badge" title="Remote S3 storage">S3</span>' : ''}</div></td>
       <td class="mono">${t.metadata_pending ? '—' : bytes(t.total_bytes)}</td>
       <td><div class="progress-wrap"><div class="progress-meta"><span>${p == null ? '—' : p.toFixed(1)+'%'}</span></div><div class="progress-track"><i style="width:${p || 0}%"></i></div></div></td>
       <td class="status-cell" title="${esc(tip)}"><span class="status ${t.last_error ? 'has-error' : esc(t.state)}">${t.last_error ? icon('alert')+'Error' : esc(t.state)}</span>${warn ? ` <span class="tracker-warning" role="img" aria-label="Warning">${icon('alert')}</span>` : ''}</td>
@@ -268,7 +269,9 @@ function render() {
   $('#visible-count').textContent = `${rows.length} ${rows.length === 1 ? 'torrent' : 'torrents'} · ${selected.size} selected`;
   $('#select-all').checked = rows.length > 0 && rows.every(t => selected.has(t.id));
   $('#select-all').indeterminate = rows.some(t => selected.has(t.id)) && !$('#select-all').checked;
-  ['pause','resume','recheck','reannounce','remove'].forEach(a => $('#'+a+'-button').disabled = !online || busy || !selected.size);
+  const selectedRows = torrents.filter(t => selected.has(t.id));
+  ['pause','resume','reannounce','remove'].forEach(a => $('#'+a+'-button').disabled = !online || busy || !selected.size);
+  $('#recheck-button').disabled = !online || busy || !selected.size || selectedRows.every(t => t.remote);
   $('#add-button').disabled = !online || busy;
   $('#limits-button').disabled = !online || busy || !focused;
   $('#seeding-button').disabled = !online || busy || !focused;
@@ -523,12 +526,22 @@ $('#detail-body').onchange = e => {
 };
 $('#close-detail').onclick = () => { focused = null; resetFiles(); $('#inspector').hidden = true; };
 ['pause','resume','recheck','reannounce'].forEach(op => $('#'+op+'-button').onclick = () => action(op));
+function syncAddStorage() {
+  const remote = addDefaults.remote_storage && $('#use-remote').checked;
+  $('#output').disabled = remote;
+  $('#output-label').hidden = remote;
+  $('#output').hidden = remote;
+}
+$('#use-remote').onchange = syncAddStorage;
 function openAddDialog(droppedFile = null) {
   $('#add-form').reset();
   showDialogError('#add-error', '');
   for (const [id,key] of [['allow-trackers','trackers'],['allow-dht','dht'],['allow-pex','pex'],['allow-web','web_seeds']]) {
     $('#'+id).checked = addDefaults.settings[key];
   }
+  $('#remote-storage-option').hidden = !addDefaults.remote_storage;
+  $('#use-remote').checked = false;
+  syncAddStorage();
   $('#output').placeholder = addDefaults.download_dir ? `${addDefaults.download_dir} (daemon default)` : 'Daemon default (or absolute path)';
   $('#upload-label').textContent = 'Drop a .torrent file here or choose a file';
   if (droppedFile) {
@@ -581,7 +594,8 @@ $('#add-form').onsubmit = e => {
   if (!!file === !!source) { showDialogError('#add-error', 'Choose one .torrent file, magnet link, or HTTP(S) torrent URL.'); return; }
   const magnet = /^magnet:/i.test(source);
   if (!file && !magnet && !/^https?:\/\//i.test(source)) { showDialogError('#add-error', 'Enter a magnet link or HTTP(S) torrent URL.'); return; }
-  const output_dir = $('#output').value.trim() || null;
+  const remote = addDefaults.remote_storage && $('#use-remote').checked;
+  const output_dir = remote ? null : ($('#output').value.trim() || null);
   if (output_dir && !output_dir.startsWith('/')) { showDialogError('#add-error', 'Download location must be an absolute daemon-side path.'); return; }
   const paused = !$('#start-now').checked;
   const settings = {trackers:$('#allow-trackers').checked, dht:$('#allow-dht').checked,
@@ -596,11 +610,12 @@ $('#add-form').onsubmit = e => {
         if (!file.size || file.size > 16*1024*1024) throw new Error('Torrent file must be nonempty and at most 16 MiB.');
         const options = new URLSearchParams();
         if (output_dir) options.set('output_dir',output_dir);
+        if (remote) options.set('remote','true');
         options.set('paused',String(paused));
         options.set('settings',JSON.stringify(settings));
         result = await request('/api/upload?'+options,file,true);
       } else {
-        result = await api('add',{[magnet ? 'magnet' : 'url']:source,output_dir,paused,settings});
+        result = await api('add',{[magnet ? 'magnet' : 'url']:source,output_dir,remote,paused,settings});
       }
     } finally {
       submit.disabled = false;
@@ -704,12 +719,15 @@ $('#remove-button').onclick = () => {
   showDialogError('#remove-error', '');
   const shown = new Set(visible().map(t => t.id));
   const hidden = removeIds.filter(id => !shown.has(id)).length;
-  $('#remove-description').textContent = `Remove ${removeIds.length} selected ${removeIds.length === 1 ? 'torrent' : 'torrents'}?${hidden ? ` ${hidden} are hidden by the current filter or search.` : ''} Downloaded files are kept by default.`;
+  const hasRemote = removeIds.some(id => torrents.find(t => t.id === id)?.remote);
+  const allRemote = removeIds.every(id => torrents.find(t => t.id === id)?.remote);
+  $('#remove-description').textContent = `Remove ${removeIds.length} selected ${removeIds.length === 1 ? 'torrent' : 'torrents'}?${hidden ? ` ${hidden} are hidden by the current filter or search.` : ''} ${allRemote ? 'Remote S3 bucket objects are never deleted.' : 'Downloaded files are kept by default.'}`;
   $('#remove-transfers').innerHTML = removeIds.map(id => {
     const t = torrents.find(t => t.id === id);
-    return `<li><strong>${esc(t?.name || id)}</strong><small>${esc(id)}${shown.has(id) ? '' : ' · Hidden from current view'}</small></li>`;
+    return `<li><strong>${esc(t?.name || id)}</strong><small>${esc(id)}${t?.remote ? ' · Remote S3' : ''}${shown.has(id) ? '' : ' · Hidden from current view'}</small></li>`;
   }).join('');
   $('#delete-data').checked = false;
+  $('#delete-data-label').hidden = hasRemote;
   syncDeleteState();
   $('#remove-dialog').showModal();
 };

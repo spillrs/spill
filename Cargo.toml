@@ -32,7 +32,6 @@ include = [
 [features]
 default = ["daemon"]
 daemon = [
-    "dep:base64",
     "dep:clap",
     "dep:rusqlite",
     "dep:serde_json",
@@ -58,7 +57,7 @@ path = "tests/daemon.rs"
 required-features = ["daemon"]
 
 [dependencies]
-base64 = { version = "0.23.1", optional = true }
+base64 = "0.23.1"
 clap = { version = "4.6.7", features = ["derive"], optional = true }
 sha1 = { version = "0.11", default-features = false }
 sha2 = { version = "0.11", default-features = false }

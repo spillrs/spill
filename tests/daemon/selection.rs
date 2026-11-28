@@ -25,7 +25,18 @@ async fn padding_is_synthesized_across_pieces_and_never_materialized() {
     assert_eq!(std::fs::metadata(output.join("empty")).unwrap().len(), 0);
     assert!(!output.join("pad").exists());
     let files = daemon.call(json!({"op":"files","id":id})).await;
+    assert_eq!(files["destination"]["kind"], "local");
+    assert_eq!(files["files"][0]["final_path"], json!(output.join("a")));
+    assert_eq!(files["files"][1]["final_path"], serde_json::Value::Null);
+    assert_eq!(files["files"][0]["padding"], false);
+    assert_eq!(files["files"][1]["padding"], true);
     assert_eq!(files["files"][1]["priority"], "skip");
+    let rejected = daemon
+        .raw(json!({"op":"set","id":id,"values":{"file_priorities":["normal","high","normal","normal"]}}))
+        .await;
+    assert_eq!(rejected["code"], 2);
+    assert_eq!(rejected["error"], "padding files cannot be selected");
+    assert_eq!(files["files"][2]["final_path"], json!(output.join("empty")));
     assert!(
         source
             .requests

@@ -9,8 +9,13 @@ use std::{
 };
 
 use super::picker::PIECE_BYTES;
+#[derive(Default)]
+pub(in crate::engine) struct Epoch {
+    pub(in crate::engine) assembly: Option<Arc<crate::engine::storage::assembly::Reservation>>,
+}
 struct Piece {
-    epoch: Weak<()>,
+    epoch: Weak<Epoch>,
+    _assembly: Option<Arc<crate::engine::storage::assembly::Reservation>>,
     range: Range<u64>,
     blocks: BTreeMap<u32, SharedBlock>,
 }
@@ -18,7 +23,54 @@ pub(in crate::engine) struct Buffered {
     length: u64,
     blocks: BTreeMap<u32, SharedBlock>,
 }
+pub(in crate::engine) struct VerifiedPrefix {
+    pub bytes: Vec<u8>,
+    pub temporary_root: Option<[u8; 32]>,
+}
 impl Buffered {
+    pub(in crate::engine) fn verified_prefix(
+        self,
+        meta: &OwnedMetainfo,
+        index: u32,
+        end: u32,
+    ) -> std::io::Result<Option<VerifiedPrefix>> {
+        let mut prefix = vec![0; end as usize];
+        for (&offset, block) in &self.blocks {
+            let from = offset as usize;
+            let to = (from + block.len()).min(prefix.len());
+            if from < to {
+                prefix[from..to].copy_from_slice(&block[..to - from]);
+            }
+        }
+        if !self.digest(meta, index)? {
+            return Ok(None);
+        }
+        let root = if meta.layers_pending() && end != 0 {
+            use crate::protocol::{merkle, metainfo::hash::PieceAccumulator};
+            let layout = meta.layout();
+            let range = layout.piece_range(index).expect("piece");
+            let file = &layout.files()[layout
+                .segments(range)
+                .expect("piece range")
+                .next()
+                .expect("hybrid file segment")
+                .file_index];
+            let mut accumulator = PieceAccumulator::new(end as usize, false, true);
+            accumulator.update(&prefix);
+            let (_, leaves) = accumulator.finish();
+            Some(merkle::piece_hash(
+                &leaves,
+                crate::engine::storage::layer_width(file.length(), layout.piece_length())
+                    * merkle::BLOCK_LENGTH as u32,
+            ))
+        } else {
+            None
+        };
+        Ok(Some(VerifiedPrefix {
+            bytes: prefix,
+            temporary_root: root,
+        }))
+    }
     pub(in crate::engine) fn digest(
         self,
         meta: &OwnedMetainfo,
@@ -50,6 +102,7 @@ pub(in crate::engine) struct Live {
     pieces: HashMap<u32, Piece>,
     hashing: HashMap<u32, u64>,
     reserved: u64,
+    remote: bool,
     data: Vec<Range<u64>>,
 }
 impl Live {
@@ -69,8 +122,19 @@ impl Live {
             pieces: HashMap::new(),
             hashing: HashMap::new(),
             reserved: 0,
+            remote: false,
             data,
         }
+    }
+    pub(in crate::engine) fn remote(meta: &OwnedMetainfo) -> Self {
+        Self {
+            remote: true,
+            ..Self::new(meta)
+        }
+    }
+    fn fits(&self, length: u64) -> bool {
+        // Remote epochs already hold a shared assembly reservation.
+        self.remote || length <= PIECE_BYTES - self.reserved
     }
     pub(in crate::engine) fn prune(&mut self) {
         self.pieces.retain(|_, piece| {
@@ -91,7 +155,7 @@ impl Live {
         meta: &OwnedMetainfo,
         index: u32,
         offset: u32,
-        epoch: &Arc<()>,
+        epoch: &Arc<Epoch>,
         block: SharedBlock,
     ) {
         if self
@@ -107,7 +171,7 @@ impl Live {
             .expect("validated live piece");
         let length = range.end - range.start;
         if !self.pieces.contains_key(&index) {
-            if length > PIECE_BYTES - self.reserved || self.hashing.contains_key(&index) {
+            if !self.fits(length) || self.hashing.contains_key(&index) {
                 // Over-budget or already-hashing pieces are verified by disk read-back.
                 return;
             }
@@ -116,6 +180,7 @@ impl Live {
                 index,
                 Piece {
                     epoch: Arc::downgrade(epoch),
+                    _assembly: epoch.assembly.clone(),
                     range,
                     blocks: BTreeMap::new(),
                 },
@@ -138,12 +203,12 @@ impl Live {
         &mut self,
         meta: &OwnedMetainfo,
         index: u32,
-        epoch: &Arc<()>,
+        epoch: &Arc<Epoch>,
     ) -> Option<Buffered> {
         let range = meta.layout().piece_range(index)?;
         let length = range.end - range.start;
         let Some(piece) = self.pieces.get(&index) else {
-            if length <= PIECE_BYTES - self.reserved && self.padding(range.start, range.end) {
+            if self.fits(length) && self.padding(range.start, range.end) {
                 self.reserved += length;
                 self.hashing.insert(index, length);
                 return Some(Buffered {

@@ -12,6 +12,7 @@ pub mod metainfo;
 pub mod nat_pmp;
 pub mod peer;
 pub mod resume;
+pub mod s3;
 pub mod tracker;
 pub mod upnp;
 pub mod utp;

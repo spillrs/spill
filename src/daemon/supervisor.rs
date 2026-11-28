@@ -34,6 +34,7 @@ pub struct Supervisor {
     pub config: Config,
     pub db: Catalog,
     session: Session,
+    remote: Option<spill::engine::storage::object::ObjectStorage>,
     logging: Arc<crate::logging::Health>,
     dht_saved: Instant,
     failure_recording_failed: bool,
@@ -53,10 +54,16 @@ impl Supervisor {
         db: Catalog,
         logging: Arc<crate::logging::Health>,
     ) -> io::Result<Self> {
+        let remote = config
+            .remote_storage
+            .as_ref()
+            .map(crate::remote_storage::Config::open)
+            .transpose()?;
         let total = config.active_downloads + config.active_seeds;
         let limits = spill::engine::session::Limits {
             torrents: total,
-            peers: config.session_peers.unwrap_or(total * config.peers),
+            // Additional online seeds must not raise the live transport budget.
+            peers: config.session_peers.unwrap_or(total.min(64) * config.peers),
             payload_bytes: total * config.write_queue_bytes,
             ..Default::default()
         };
@@ -84,6 +91,7 @@ impl Supervisor {
             config,
             db,
             session,
+            remote,
             logging,
             dht_saved: Instant::now(),
             failure_recording_failed: false,
@@ -131,7 +139,7 @@ impl Supervisor {
     fn sample(db: &Catalog, id: &str, running: &mut Running, stopping: bool) -> io::Result<()> {
         let p = running.handle.snapshot().progress;
         let complete = inferred_completion(&p);
-        if p.ready {
+        if p.ready && !running.previous.ready {
             db.recovered(id).map_err(io_error)?;
         }
         let c = &mut running.counters;
@@ -217,15 +225,28 @@ impl Supervisor {
                 };
                 (phase, None)
             });
+        let remote_verified = if row.remote && status.is_none() {
+            self.db
+                .remote_load(&row.id)
+                .ok()
+                .flatten()
+                .map(|header| header.verified)
+        } else {
+            None
+        };
         let selected = row.meta().ok().filter(|_| status.is_none()).map(|meta| {
             let selection = spill::engine::selection::FileSelection::from_priorities(
                 meta.layout(),
                 &row.settings.file_priorities,
             )
             .expect("validated file priorities");
-            let verified = spill::protocol::resume::decode(meta, &row.checkpoint.resume)
-                .map(|resume| selection.verified_bytes(meta.layout(), &resume.verified))
-                .unwrap_or(0);
+            let verified = if let Some(bits) = &remote_verified {
+                selection.verified_bytes(meta.layout(), bits)
+            } else {
+                spill::protocol::resume::decode(meta, &row.checkpoint.resume)
+                    .map(|resume| selection.verified_bytes(meta.layout(), &resume.verified))
+                    .unwrap_or(0)
+            };
             (selection.wanted_bytes(), verified)
         });
         let wanted_bytes = status
@@ -246,12 +267,15 @@ impl Supervisor {
             .as_ref()
             .map(|s| s.progress.verified_bytes)
             .unwrap_or_else(|| {
-                row.meta()
-                    .ok()
-                    .and_then(|m| {
-                        spill::protocol::resume::resume_progress(m, &row.checkpoint.resume).ok()
-                    })
-                    .map_or(0, |p| p.verified_bytes)
+                row.meta().ok().map_or(0, |m| {
+                    if let Some(bits) = &remote_verified {
+                        spill::engine::selection::FileSelection::all(m.layout())
+                            .verified_bytes(m.layout(), bits)
+                    } else {
+                        spill::protocol::resume::resume_progress(m, &row.checkpoint.resume)
+                            .map_or(0, |p| p.verified_bytes)
+                    }
+                })
             });
         let acquisition = running.map(|r| r.handle.snapshot().progress);
         let meta = row.meta().ok();
@@ -284,7 +308,7 @@ impl Supervisor {
                 })
             });
         json!({"id":row.id,"name":meta.as_ref().map(|m|String::from_utf8_lossy(m.name()).into_owned()),
-            "intent":row.intent,"state":phase,"output_dir":row.output_dir,"settings":row.settings,
+            "intent":row.intent,"state":phase,"output_dir":(!row.remote).then_some(&row.output_dir),"remote":row.remote,"settings":row.settings,
             "private":meta.as_ref().map(|m| m.is_private()),
             "verified_bytes":verified,"total_bytes":meta.as_ref().map(|m|m.layout().total_length()),
             "downloaded_bytes":counters.downloaded,"uploaded_bytes":counters.uploaded,"seed_seconds":counters.seed_seconds,
@@ -485,6 +509,20 @@ impl Supervisor {
         }
         result
     }
+    pub fn remote_destination(&self, row: &Row) -> io::Result<Destination> {
+        if let (Some(client), Some(config)) = (&self.remote, &self.config.remote_storage) {
+            return Ok(Destination::Remote(crate::remote_storage::destination(
+                client,
+                &config.prefix,
+                &self.db,
+                row,
+            )));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "remote storage is not configured in this daemon",
+        ))
+    }
     fn start(&self, row: &Row) -> io::Result<TorrentHandle> {
         let span = tracing::info_span!("torrent", torrent_id = %row.id);
         let _entered = span.enter();
@@ -499,20 +537,30 @@ impl Supervisor {
                 .map_err(io_error)?,
             ),
         };
-        let destination = match &row.created_files {
-            Some(binding) => Destination::Recover {
-                root: row.output_dir.clone(),
-                state: RecoveryState {
-                    binding: binding.clone(),
-                    resume: (!row.checkpoint.resume.is_empty())
-                        .then(|| row.checkpoint.resume.clone()),
-                    completed_announces: row.checkpoint.completed_announces.clone(),
+        let destination = if row.remote {
+            self.remote_destination(row)?
+        } else {
+            match &row.created_files {
+                Some(binding) => Destination::Recover {
+                    root: row.output_dir.clone(),
+                    state: RecoveryState {
+                        binding: binding.clone(),
+                        resume: (!row.checkpoint.resume.is_empty())
+                            .then(|| row.checkpoint.resume.clone()),
+                        completed_announces: row.checkpoint.completed_announces.clone(),
+                    },
                 },
-            },
-            None => Destination::Open(row.output_dir.clone()),
+                None => Destination::Open(row.output_dir.clone()),
+            }
         };
         let mut options = TorrentOptions::new(source, destination);
         options.profile = self.config.profile();
+        if row.checkpoint.complete && row.intent != Intent::Recheck {
+            options.profile.write_queue_bytes = options
+                .profile
+                .write_queue_bytes
+                .min(crate::config::SEED_QUEUE_BYTES);
+        }
         options.settings = row.settings.transfer_settings();
         options.diagnostics = true;
         options.log_peer_endpoints = self.config.logging.peer_endpoints;

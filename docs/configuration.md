@@ -34,12 +34,12 @@ Downloads default to `~/Downloads` on both platforms. If you override
 | `port_mapping` | `true` | Ask the IPv4 gateway to forward the listen port for TCP and UDP, using NAT-PMP then UPnP IGD. Failures never stop torrents. The system-service example disables it. |
 | `port_mapping_gateway` | unset (auto-discover) | An IPv4 address (port 5351) or `"ip:port"` overrides NAT-PMP discovery. An `"http://host:port/rootDesc.xml"` UPnP description URL skips NAT-PMP and SSDP and uses that IGD directly. Hosts must be unicast, ports nonzero; URL overrides accept HTTP only, without credentials or fragments. |
 | `peers` | `50` | Maximum connections per torrent, `1`–`4096`. |
-| `session_peers` | unset | Limit on live TCP/uTP peers across the daemon, `1`–`262144`. When unset, uses `(active_downloads + active_seeds) × peers`. Idle torrents do not reserve peer slots. |
+| `session_peers` | unset | Limit on live TCP/uTP peers across the daemon, `1`–`262144`. When unset, uses `min(active_downloads + active_seeds, 64) × peers`. Idle torrents do not reserve peer slots. |
 | `session_download_limit` | `0` | Daemon-wide download cap in payload bytes per second. `0` is unlimited. Paces requests, not payload already in flight. |
 | `session_upload_limit` | `0` | Daemon-wide upload cap in payload bytes per second. `0` is unlimited. |
-| `write_queue_bytes` | `16777216` (16 MiB) | Received data waiting to be written, per torrent, 16 KiB–1 GiB. |
-| `active_downloads` | `4` | How many torrents may download at once. |
-| `active_seeds` | `16` | How many complete torrents may seed at once. |
+| `write_queue_bytes` | `16777216` (16 MiB) | Received data waiting to be written, per torrent, 16 KiB–1 GiB. Completed seeds cap their queue at 512 KiB. |
+| `active_downloads` | `4` | How many torrents may download at once, `0`–`64`. |
+| `active_seeds` | `16` | How many complete torrents may seed at once, `0`–`100000`. |
 | `dht_bootstrap` | four public routers | `host:port` or `[IPv6]:port` routers used to join the DHT, at most 16. Names resolve separately for each enabled address family. `[]` disables bootstrapping from routers (saved DHT nodes are still used); it does not disable the DHT. |
 
 Session caps are shared across torrents and apply in addition to nonzero
@@ -47,9 +47,49 @@ per-torrent limits. See `spill --json health` for the effective caps. To
 change them until restart, use `spill set-bandwidth --download BYTES_PER_SECOND`
 or `--upload BYTES_PER_SECOND`. Live changes do not rewrite the config.
 
-`active_downloads` and `active_seeds` are separate slot pools. Each is at most
-64, their sum must be between 1 and 64. Torrents beyond the limits wait as
-`queued`. See [Torrents](torrents.md#queueing).
+`active_downloads` (up to `64`) and `active_seeds` (up to `100000`) are separate
+slot pools with a nonzero sum. Torrents beyond the limits wait as `queued`.
+See [Torrents](torrents.md#queueing).
+
+## Remote S3 storage: `[remote_storage]`
+
+Add an optional `[remote_storage]` table to store verified torrent pieces as
+individual objects in an S3-compatible bucket (using spill's built-in HTTPS
+`reqwest`/`rustls` transport and AWS SigV4 signing; no extra build features are
+required).
+
+```toml
+[remote_storage]
+endpoint = "https://s3.example.com"
+region = "auto"
+bucket = "spill-pieces"
+prefix = "host-a"
+guard = "StableEtag"   # or "Version"
+path_style = true      # default: false
+# ca_bundle = "/absolute/path/to/ca.pem"
+# assembly_bytes = 201326592
+# read_window = 4
+```
+
+Supply credentials through `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and
+optional `AWS_SESSION_TOKEN` in the daemon's environment. `endpoint` must be an
+HTTPS origin; `prefix` must be dedicated to spill.
+
+- `guard`: choose `"StableEtag"` only if identical single-part uploads return
+  the same strong ETag; choose `"Version"` only if every object version
+  referenced by a restorable catalog snapshot is retained.
+- `assembly_bytes`: shared RAM budget for in-flight remote piece downloads and
+  PUT bodies. Defaults to 5% of host/cgroup memory (capped at 512 MiB, or 96 MiB
+  if memory cannot be detected). Each active piece reserves twice its logical
+  size through PUT acknowledgement, so the largest supported remote piece is
+  half this budget. Downloads do not stage pieces on local disk.
+- `read_window`: maximum outstanding S3 GETs per remote torrent (`1`–`32`,
+  default `4`). Remote torrents share a limit of 64 outstanding S3 GETs per
+  configured destination, and cache piece guards in memory.
+
+Permanent S3 errors (HTTP `401`/`403`, `404`, `412`, or binding mismatch) pause
+the torrent with `last_error` instead of retrying indefinitely. Keep regular
+backups with [`spill export-catalog`](cli.md#catalog-backup-and-restore).
 
 The default DHT routers are `dht.libtorrent.org:25401`,
 `dht.transmissionbt.com:6881`, `router.bittorrent.com:6881` and

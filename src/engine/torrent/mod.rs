@@ -49,6 +49,8 @@ pub enum Destination {
     Adopt(PathBuf),
     /// Reopen payload authorized by a previous binding in its original root.
     Recover { root: PathBuf, state: RecoveryState },
+    /// Store verified pieces as S3 objects with external checkpoint persistence.
+    Remote(crate::engine::storage::remote::RemoteDestination),
 }
 
 /// Latest acknowledged recovery records. Persist the binding together with its

@@ -40,6 +40,8 @@ mod outcomes;
 mod priority;
 #[path = "engine/private_trackers.rs"]
 mod private_trackers;
+#[path = "engine/remote_storage.rs"]
+mod remote_storage;
 #[path = "engine/session.rs"]
 mod session;
 #[path = "engine/v2.rs"]

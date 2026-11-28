@@ -1,0 +1,340 @@
+//! Verified torrent pieces backed by an S3 destination and a trusted checkpoint.
+
+use super::object::{GuardMode, ObjectStorage, ReadGuard};
+use crate::{
+    engine::{core::live::Buffered, torrent::telemetry::S3Status},
+    protocol::{identity::TorrentIdentity, metainfo::OwnedMetainfo},
+};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    fmt, io,
+    sync::{Arc, Mutex},
+};
+
+const GUARD_CACHE_CAPACITY: usize = 4096;
+
+/// S3 destination. Share one storage client across torrents to share its assembly
+/// budget and GET concurrency cap. The prefix must be reserved for spill.
+#[derive(Clone, Debug)]
+pub struct RemoteDestination {
+    pub storage: ObjectStorage,
+    pub prefix: String,
+    pub persistence: RemotePersistence,
+    pub completed_announces: Vec<([u8; 20], bool)>,
+}
+
+/// Non-secret checkpoint identity. Restore only against the same destination.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemoteBinding {
+    pub layout_version: u32,
+    pub endpoint: String,
+    pub bucket: String,
+    pub prefix: String,
+    pub info_hash: String,
+    pub guard_mode: GuardMode,
+}
+
+/// Atomically replace this header and upsert only the changed piece guards.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RemoteHeader {
+    pub binding: RemoteBinding,
+    /// BitTorrent bit order, including zero spare bits.
+    pub verified: Vec<u8>,
+}
+
+/// Durable data for a verified, non-padding piece.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RemotePiece {
+    pub guard: ReadGuard,
+    pub temporary_root: Option<[u8; 32]>,
+}
+
+/// Atomically persist the header and changed records. When the third argument
+/// is false, discard all temporary roots in the same transaction.
+pub type RemoteCommit =
+    Arc<dyn Fn(RemoteHeader, BTreeMap<u32, RemotePiece>, bool) -> io::Result<()> + Send + Sync>;
+/// Load the current acknowledged checkpoint header, or `None` for a new torrent.
+pub type RemoteLoad = Arc<dyn Fn() -> io::Result<Option<RemoteHeader>> + Send + Sync>;
+/// Look up one guard in the current acknowledged snapshot.
+pub type RemotePieceLookup = Arc<dyn Fn(u32) -> io::Result<Option<RemotePiece>> + Send + Sync>;
+
+/// Stop-safe callbacks, invoked on the blocking pool. `load` returns no header
+/// for a new torrent. Guards are read lazily and must come from the same
+/// trusted snapshot as the header. Padding-only pieces have no guard.
+#[derive(Clone, Default)]
+pub struct RemotePersistence {
+    pub commit: Option<RemoteCommit>,
+    pub load: Option<RemoteLoad>,
+    pub piece: Option<RemotePieceLookup>,
+}
+
+impl fmt::Debug for RemotePersistence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemotePersistence")
+            .field("commit", &self.commit.is_some())
+            .field("load", &self.load.is_some())
+            .field("piece", &self.piece.is_some())
+            .finish()
+    }
+}
+
+impl RemoteDestination {
+    /// Validate resolved metainfo before persisting an add request.
+    pub fn validate(&self, meta: &OwnedMetainfo) -> io::Result<()> {
+        let required = u64::from(meta.layout().piece_length()).min(meta.layout().total_length());
+        let limit = u64::from(self.storage.assembly().bytes / 2);
+        if required > limit {
+            return Err(input(format!(
+                "remote piece exceeds assembly limit: required {required} bytes, configured {limit} bytes"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct GuardCache {
+    entries: HashMap<u32, ReadGuard>,
+    order: VecDeque<u32>,
+}
+
+impl GuardCache {
+    fn get(&self, index: u32) -> Option<ReadGuard> {
+        self.entries.get(&index).cloned()
+    }
+
+    fn insert(&mut self, index: u32, guard: ReadGuard) {
+        if let Some(existing) = self.entries.get_mut(&index) {
+            *existing = guard;
+            return;
+        }
+        if self.entries.len() >= GUARD_CACHE_CAPACITY
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.entries.remove(&evicted);
+        }
+        self.entries.insert(index, guard);
+        self.order.push_back(index);
+    }
+}
+
+pub(in crate::engine) struct Remote {
+    destination: RemoteDestination,
+    binding: RemoteBinding,
+    persistence: Arc<RemotePersistence>,
+    deltas: BTreeMap<u32, RemotePiece>,
+    guards: Arc<Mutex<GuardCache>>,
+    pub(super) stats: Arc<Mutex<S3Status>>,
+}
+
+impl Remote {
+    pub(in crate::engine) fn new(mut destination: RemoteDestination, meta: &OwnedMetainfo) -> Self {
+        let binding = RemoteBinding {
+            layout_version: 1,
+            endpoint: destination.storage.endpoint().to_owned(),
+            bucket: destination.storage.bucket().to_owned(),
+            prefix: destination.prefix.trim_matches('/').to_owned(),
+            info_hash: match meta.info_hash() {
+                TorrentIdentity::V1(v1) => v1.to_string(),
+                TorrentIdentity::V2(v2) => format!("v2-{v2}"),
+                TorrentIdentity::Hybrid(v1, v2) => format!("hybrid-{v1}-{v2}"),
+            },
+            guard_mode: destination.storage.mode(),
+        };
+        let persistence = Arc::new(std::mem::take(&mut destination.persistence));
+        Self {
+            destination,
+            binding,
+            persistence,
+            deltas: BTreeMap::new(),
+            guards: Arc::default(),
+            stats: Arc::default(),
+        }
+    }
+
+    pub(super) async fn load(
+        &self,
+        count: u32,
+        job: &mut Option<tokio::task::JoinHandle<io::Result<Vec<u8>>>>,
+    ) -> io::Result<Vec<u8>> {
+        let persistence = self.persistence.clone();
+        let binding = self.binding.clone();
+        crate::engine::run_blocking(job, move || {
+            let bytes = count.div_ceil(8) as usize;
+            let Some(header) = persistence.load.as_ref().expect("remote load")()? else {
+                return Ok(vec![0; bytes]);
+            };
+            if header.binding != binding
+                || header.verified.len() != bytes
+                || (!count.is_multiple_of(8)
+                    && header.verified[bytes - 1] & (0xff >> (count % 8)) != 0)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid remote checkpoint binding or bitmap",
+                ));
+            }
+            Ok(header.verified)
+        })
+        .await
+    }
+
+    pub(super) async fn save(
+        &mut self,
+        verified: &[u8],
+        retain_piece_roots: bool,
+        job: &mut Option<tokio::task::JoinHandle<io::Result<()>>>,
+    ) -> io::Result<()> {
+        let persistence = self.persistence.clone();
+        let header = RemoteHeader {
+            binding: self.binding.clone(),
+            verified: verified.to_vec(),
+        };
+        let deltas = self.deltas.clone();
+        let result = crate::engine::run_blocking(job, move || {
+            persistence.commit.as_ref().expect("remote commit")(header, deltas, retain_piece_roots)
+        })
+        .await;
+        if result.is_ok() {
+            self.deltas.clear();
+        }
+        result
+    }
+
+    pub(super) fn record(&mut self, index: u32, record: Option<RemotePiece>) {
+        if let Some(record) = record {
+            self.guards
+                .lock()
+                .unwrap()
+                .insert(index, record.guard.clone());
+            self.deltas.insert(index, record);
+        }
+    }
+
+    pub(super) fn root_lookup(&self) -> impl Fn(u32) -> io::Result<[u8; 32]> + use<> {
+        let persistence = self.persistence.clone();
+        move |index| {
+            persistence.piece.as_ref().expect("remote piece lookup")(index)?
+                .and_then(|piece| piece.temporary_root)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "remote hybrid piece root missing",
+                    )
+                })
+        }
+    }
+
+    pub(super) fn needs_checkpoint(&self) -> bool {
+        self.deltas.len() >= 1024
+    }
+
+    pub(super) fn budget(&self) -> Arc<super::assembly::Budget> {
+        self.destination.storage.assembly().clone()
+    }
+
+    pub(super) fn read_window(&self) -> usize {
+        self.destination.storage.read_window()
+    }
+
+    pub(super) fn proof_budget(&self) -> Arc<tokio::sync::Semaphore> {
+        self.destination.storage.proof_bytes().clone()
+    }
+
+    pub(super) fn upload(
+        &self,
+        index: u32,
+        meta: OwnedMetainfo,
+        buffered: Buffered,
+    ) -> impl Future<Output = io::Result<(u32, bool, Option<RemotePiece>)>> + use<> {
+        let client = self.destination.storage.clone();
+        let key = self.key(index);
+        let stats = self.stats.clone();
+        async move {
+            let body = tokio::task::spawn_blocking(move || {
+                let end = meta.layout().piece_data_end(index).expect("piece extent");
+                buffered.verified_prefix(&meta, index, end)
+            })
+            .await
+            .map_err(io::Error::other)??;
+            let Some(body) = body else {
+                return Ok((index, false, None));
+            };
+            let guard = if body.bytes.is_empty() {
+                None
+            } else {
+                Some(RemotePiece {
+                    guard: client.put(&key, body.bytes, &stats).await?,
+                    temporary_root: body.temporary_root,
+                })
+            };
+            Ok((index, true, guard))
+        }
+    }
+
+    pub(super) fn read(
+        &self,
+        index: u32,
+        offset: u32,
+        length: u32,
+        end: u32,
+        proof: bool,
+    ) -> impl Future<Output = io::Result<Vec<u8>>> + use<> {
+        let client = self.destination.storage.clone();
+        let key = self.key(index);
+        let stats = self.stats.clone();
+        let pending = self
+            .deltas
+            .get(&index)
+            .map(|piece| piece.guard.clone())
+            .or_else(|| self.guards.lock().unwrap().get(index));
+        let guards = self.guards.clone();
+        let persistence = self.persistence.clone();
+        async move {
+            if offset >= end {
+                return Ok(vec![0; length as usize]);
+            }
+            let guard = match pending {
+                Some(guard) => guard,
+                None => {
+                    let guard = tokio::task::spawn_blocking(move || {
+                        persistence.piece.as_ref().expect("remote piece lookup")(index)
+                    })
+                    .await
+                    .map_err(io::Error::other)??
+                    .map(|piece| piece.guard)
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "remote piece guard missing")
+                    })?;
+                    guards.lock().unwrap().insert(index, guard.clone());
+                    guard
+                }
+            };
+            let mut bytes = client
+                .get(
+                    &key,
+                    &guard,
+                    end,
+                    offset..offset + length.min(end - offset),
+                    &stats,
+                    proof,
+                )
+                .await?;
+            bytes.resize(length as usize, 0);
+            Ok(bytes)
+        }
+    }
+
+    fn key(&self, index: u32) -> String {
+        let prefix = &self.binding.prefix;
+        let slash = if prefix.is_empty() { "" } else { "/" };
+        format!(
+            "{prefix}{slash}pieces/v1/{}/{index}",
+            self.binding.info_hash
+        )
+    }
+}
+
+fn input(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}

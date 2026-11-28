@@ -186,7 +186,7 @@ impl Torrent {
                 let piece = *piece;
                 if *started
                     || self.write_capacity == 0
-                    || self.upload_reads_in_flight() >= crate::engine::profile::MAX_UPLOAD_READS
+                    || self.upload_reads_in_flight() >= self.upload_read_window
                 {
                     break;
                 }

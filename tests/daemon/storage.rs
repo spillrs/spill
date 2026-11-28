@@ -5,6 +5,52 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 #[tokio::test]
+async fn more_than_sixty_four_seeds_remain_reachable() {
+    use crate::v2_peer as raw;
+    use spill::engine::parse_owned;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let root = Temp::new();
+        let downloads = root.0.join("downloads");
+        std::fs::create_dir(&downloads).unwrap();
+        let cfg = DaemonConfig {
+            active_seeds: 65,
+            session_peers: Some(4),
+            ..Default::default()
+        };
+        let mut daemon = Daemon::start(&root.0, cfg).await;
+        let mut keys = Vec::new();
+        let mut ids = Vec::new();
+        for index in 0..65 {
+            let name = format!("seed-{index}");
+            let bytes = crate::payload::seed_metainfo(&name, b"abc", None);
+            std::fs::write(downloads.join(name), b"abc").unwrap();
+            keys.push(parse_owned(&bytes).unwrap().info_hash().wire_key());
+            let id = daemon.add(&bytes, None).await;
+            daemon.state(&id, "seeding").await;
+            ids.push(id);
+        }
+        daemon.stop().await;
+        let mut daemon = Daemon::start_config(&root.0).await;
+        daemon.state(&ids[64], "seeding").await;
+        let health = daemon.call(json!({"op":"health"})).await;
+        assert_eq!(health["running"], 65);
+        for index in [64, 0] {
+            let mut peer = tokio::net::TcpStream::connect(health["listen"].as_str().unwrap())
+                .await
+                .unwrap();
+            raw::initiate(&mut peer, keys[index], 101, false).await;
+            raw::send(&mut peer, 2, &[]).await;
+            raw::next(&mut peer, 1).await;
+            raw::send(&mut peer, 6, &raw::request(0, 0, 3)).await;
+            assert_eq!(&raw::next(&mut peer, 7).await[9..], b"abc");
+        }
+        daemon.stop().await;
+    })
+    .await
+    .expect("online seed inventory and peer reads");
+}
+
+#[tokio::test]
 async fn temporary_destination_failure_retries_after_the_directory_is_restored() {
     use base64::{Engine, prelude::BASE64_STANDARD};
     tokio::time::timeout(Duration::from_secs(20), async {

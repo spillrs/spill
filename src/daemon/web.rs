@@ -119,6 +119,7 @@ async fn index(State(app): State<App>, headers: HeaderMap) -> axum::response::Re
         serde_json::json!({
             "settings": supervisor.config.defaults,
             "download_dir": supervisor.config.download_dir,
+            "remote_storage": supervisor.config.remote_storage.is_some(),
         })
     };
     let defaults_json = defaults.to_string().replace('<', "\\u003c");
@@ -167,6 +168,8 @@ async fn asset(State(app): State<App>, headers: HeaderMap, uri: Uri) -> axum::re
 struct Upload {
     output_dir: Option<PathBuf>,
     #[serde(default)]
+    remote: bool,
+    #[serde(default)]
     paused: bool,
     settings: Option<String>,
 }
@@ -201,6 +204,7 @@ async fn upload(
             magnet: None,
             url: None,
             output_dir: options.output_dir,
+            remote: options.remote,
             paused: options.paused,
             settings,
         })
@@ -221,6 +225,13 @@ async fn api(State(app): State<App>, headers: HeaderMap, body: Bytes) -> axum::r
             );
         }
     };
+    if matches!(request, Request::ExportCatalog { .. }) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            1,
+            "catalog export is only available over the local CLI",
+        );
+    }
     (
         [("cache-control", "no-store")],
         Json(app.control.handle(request).await),

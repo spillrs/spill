@@ -35,7 +35,7 @@ impl Torrent {
                 }
                 let Some(position) = self.reads.iter().position(|read| read.request == request)
                 else {
-                    if self.upload_reads_in_flight() < crate::engine::profile::MAX_UPLOAD_READS
+                    if self.upload_reads_in_flight() < self.upload_read_window
                         && self.write_capacity > 0
                     {
                         self.write_capacity -= 1;
@@ -68,6 +68,36 @@ impl Torrent {
                     });
                 } else if self.remotes[peer].rejects_requests() {
                     self.reject_upload(peer, request)?;
+                }
+            }
+            if self.pipeline_upload_reads
+                && self.remotes[peer].upload_granted
+                && !self.remotes[peer].upload_choked
+                && !self.remotes[peer].retiring
+                && self.remotes[peer].output_capacity > 0
+            {
+                // Keep replies ordered but overlap already requested blocks.
+                for &request in self.remotes[peer]
+                    .uploads
+                    .iter()
+                    .skip(1)
+                    .take(self.upload_read_window - 1)
+                {
+                    if self.write_capacity == 0
+                        || self.leaf_reads + self.reads.len() >= self.upload_read_window
+                    {
+                        break;
+                    }
+                    if has(&self.verified, request.index)
+                        && !self.reads.iter().any(|read| read.request == request)
+                    {
+                        self.write_capacity -= 1;
+                        self.reads.push(Read {
+                            request,
+                            result: None,
+                        });
+                        self.actions.push(Action::Read { request });
+                    }
                 }
             }
         }

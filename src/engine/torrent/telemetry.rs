@@ -2,6 +2,24 @@
 //! durable torrent history. No observer drives network work.
 use std::{net::SocketAddr, time::Instant};
 
+/// Cumulative S3 request counters for one execution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct S3RequestStatus {
+    pub requests: u64,
+    pub retries: u64,
+    pub bytes: u64,
+    pub latency_total_us: u64,
+    pub latency_max_us: u64,
+}
+
+/// Execution-local S3 traffic counters; resets on restart and excludes billing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct S3Status {
+    pub put: S3RequestStatus,
+    pub get: S3RequestStatus,
+    pub proof_get: S3RequestStatus,
+}
+
 /// Latest storage-worker activity, not a timeout or proof of an I/O hang.
 #[derive(Clone, Copy, Debug)]
 pub struct StorageStatus {
@@ -13,6 +31,8 @@ pub struct StorageStatus {
     pub hashes_in_flight: usize,
     /// Submitted payload block/leaf reads; excludes startup recovery jobs.
     pub reads_in_flight: usize,
+    /// Present only for remote S3 storage.
+    pub s3: Option<S3Status>,
 }
 
 /// Cumulative coordination outcomes for one torrent execution.

@@ -25,7 +25,7 @@ pub mod provisioning;
 pub mod selection;
 pub mod session;
 pub mod settings;
-pub(in crate::engine) mod storage;
+pub mod storage;
 pub mod torrent;
 mod transfer_stats;
 mod webseed;

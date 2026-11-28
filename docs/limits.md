@@ -31,9 +31,9 @@ Daemon-wide limits:
 
 | Limit | Value |
 |---|---|
-| Running torrents (`active_downloads` + `active_seeds`) | 64 |
+| Online torrent inventory | `active_downloads` (up to 64) plus `active_seeds` (up to 100,000 configurable; not a measured capacity) |
 | Connections per torrent (`peers`) | 4096 (default 50) |
-| Running peer-wire connections per session | `session_peers` (defaults to the combined running slots × `peers`) |
+| Running peer-wire connections per session | `session_peers` (defaults to `min(active_downloads + active_seeds, 64) × peers`) |
 | Peers uploaded to at once, per torrent | 8 |
 | Config file size | 64 KiB |
 

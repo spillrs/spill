@@ -28,6 +28,8 @@ mod nat_pmp;
 mod priority;
 #[path = "protocol/resume.rs"]
 mod resume;
+#[path = "protocol/s3.rs"]
+mod s3;
 #[path = "protocol/upnp.rs"]
 mod upnp;
 #[path = "protocol/utp.rs"]

@@ -30,6 +30,8 @@ mod peers;
 mod port_mapping;
 #[path = "daemon/private_trackers.rs"]
 mod private_trackers;
+#[path = "daemon/remote_storage.rs"]
+mod remote_storage;
 #[path = "daemon/requests.rs"]
 mod requests;
 #[path = "daemon/selection.rs"]

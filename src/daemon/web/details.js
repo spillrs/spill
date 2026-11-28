@@ -40,7 +40,8 @@ function renderOverview(t) {
       ['SHA-256', copyable(t.v2), true],
       ['Metadata', t.metadata_ready ? 'Ready' : t.info_validated ? `Hash layers: ${bytes(t.hash_bytes)} / ${bytes(t.hash_total_bytes)}` : 'Pending'],
       ['V2 layers', !t.v2 ? '—' : t.layers_pending ? 'Pending (v1 mode)' : t.metadata_ready ? 'Ready' : 'Acquiring'],
-      ['Save to', copyable(t.output_dir), true],
+      ['Storage', t.remote ? 'Remote S3 bucket' : 'Local disk'],
+      ['Save to', t.remote ? 'Configured S3 destination' : copyable(t.output_dir), !t.remote],
       ['Status', t.state],
       ['Intent', t.intent],
       ['Private', t.private === null ? 'Unknown' : neutralBool(t.private), t.private !== null],
@@ -67,6 +68,10 @@ function renderOverview(t) {
       ['Peers', t.peers],
       ['Download / upload cap', `${cap(t.settings.download_limit)} / ${cap(t.settings.upload_limit)}`],
       ['Seeding goals', `Ratio ${ratioGoal} · Time ${timeGoal}`],
+      ...(t.transfer?.storage?.s3 ? [
+        ['S3 GETs / PUTs', `${t.transfer.storage.s3.get.requests} (${bytes(t.transfer.storage.s3.get.bytes)}) / ${t.transfer.storage.s3.put.requests} (${bytes(t.transfer.storage.s3.put.bytes)})`],
+        ['S3 retries', t.transfer.storage.s3.get.retries + t.transfer.storage.s3.put.retries],
+      ] : []),
     ]) +
     group('Completion acknowledged', announcements.length ? announcements : [['Status','No event']]) + '</div>';
 }
@@ -86,14 +91,20 @@ function renderPeerTelemetry(t) {
 }
 function renderFileManifest(page, pending) {
   const dirty = pending.size;
+  const d = page.destination;
+  const remote = d?.kind === 's3';
+  const location = remote
+    ? telemetryNote(d.bucket ? `Bucket: s3://${d.bucket}/${d.prefix ? d.prefix+'/' : ''} · Endpoint: ${d.endpoint}` : 'Remote S3 destination details are unavailable.')
+    : d ? telemetryNote(`Local directory: ${d.directory}`) : '';
   const controls = `<div class="file-actions"><button class="secondary" data-file-bulk="normal" ${busy || !online ? 'disabled' : ''}>All normal</button><button class="secondary" data-file-bulk="skip" ${busy || !online ? 'disabled' : ''}>Skip all</button>` +
     (dirty ? `<button class="primary" data-file-save ${busy || !online ? 'disabled' : ''}>Save changes (${dirty})</button><button class="secondary" data-file-discard ${busy ? 'disabled' : ''}>Discard</button>` : '') +
     `</div>`;
-  return controls + telemetryTable(['File','Size','Priority'], page.files.map(f => {
+  return location + controls + telemetryTable([remote ? 'Torrent file' : 'Final path','Size','Priority'], page.files.map(f => {
     const current = pending.has(f.index) ? pending.get(f.index) : f.priority;
-    const label = f.padding ? `${f.path} [padding]` : f.path;
+    const shownPath = f.final_path ?? f.path;
+    const label = f.padding ? `${shownPath} [padding]` : shownPath;
     return [
-      `<span title="${esc(f.path)}">${esc(label)}</span>`,
+      `<span title="${esc(shownPath)}">${esc(label)}</span>`,
       byteValue(f.length),
       f.padding
         ? `<span class="neutral-bool">skip (padding)</span>`

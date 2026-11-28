@@ -41,6 +41,21 @@ impl TorrentOptions {
     }
     pub(in crate::engine) fn validate(&self) -> io::Result<()> {
         self.profile.validate()?;
+        if let Destination::Remote(destination) = &self.destination {
+            if self.run == super::RunPolicy::Recheck
+                || destination.persistence.commit.is_none()
+                || destination.persistence.load.is_none()
+                || destination.persistence.piece.is_none()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "remote storage requires commit, load and piece callbacks and does not support recheck",
+                ));
+            }
+            if let TorrentSource::Metainfo(meta) = &self.source {
+                destination.validate(meta)?;
+            }
+        }
         if let TorrentSource::Metainfo(meta) = &self.source {
             crate::engine::profile::validate_metainfo(meta.view())?;
             if meta.is_private() && !self.initial_peers.is_empty() {

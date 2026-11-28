@@ -1,7 +1,7 @@
 use super::*;
 use crate::engine::{
     provisioning::{self, FileStorage},
-    storage::writer::Writer,
+    storage::writer::{Storage, Writer},
 };
 use std::fs::File;
 use tokio::sync::Semaphore;
@@ -58,6 +58,7 @@ pub(super) async fn run(
     if *context.stop.borrow() {
         return stopped();
     }
+    let has_metadata_persistence = options.persistence.resolved.is_some();
     let callback = options.persistence.resolved.take();
     let metadata = context.metadata.clone();
     let status = context.status.clone();
@@ -172,111 +173,147 @@ pub(super) async fn run(
     context
         .status
         .send_modify(|s| s.progress.phase = TorrentPhase::PreparingDestination);
-    let destination = options.destination;
-    let prepared_meta = meta.clone();
-    let recovery = context.recovery.clone();
-    let binding_callback = options.persistence.binding.take();
-    let stopping = context.stop.clone();
-    let prepared = crate::engine::run_blocking(&mut resources.preparation, move || {
-        let cancelled = std::cell::Cell::new(false);
-        let canceled = || {
-            let stop = *stopping.borrow();
-            if stop {
-                cancelled.set(true);
+    let destination = match options.destination {
+        Destination::Remote(mut destination) => {
+            destination.validate(&meta)?;
+            if meta.layers_pending() && !has_metadata_persistence {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "remote hybrid layer rebuild requires a metainfo persistence callback",
+                ));
             }
-            stop
-        };
-        let record = |binding: &DestinationBinding| {
-            *recovery.lock().unwrap() = Some(RecoveryState {
-                binding: binding.clone(),
-                resume: None,
-                completed_announces: Vec::new(),
-            });
-            if let Some(callback) = binding_callback {
-                callback(binding.clone())?;
-            }
-            Ok(())
-        };
-        let result = (|| match destination {
-            Destination::Open(root) => {
-                provisioning::open_cancellable(File::open(root)?, &prepared_meta, record, canceled)
-            }
-            Destination::Create(root) => {
-                provisioning::create(File::open(root)?, &prepared_meta, record, canceled)
-            }
-            Destination::Adopt(root) => {
-                let storage = provisioning::adopt_complete_cancellable(
+            let completed = std::mem::take(&mut destination.completed_announces);
+            let remote = crate::engine::storage::remote::Remote::new(destination, &meta);
+            let resolved = resolved.clone();
+            resources.runtime.writer = Some(Writer::spawn(
+                Storage::Remote(Box::new(remote)),
+                meta.clone(),
+                options.profile,
+                false,
+                None,
+                Persistence {
+                    resolved: Some(Box::new(move |meta| resolved(meta))),
+                    ..Default::default()
+                },
+                context.rechecks.clone(),
+            ));
+            (None, completed)
+        }
+        local => (Some(local), Vec::new()),
+    };
+    let completed_announces = if let Some(destination) = destination.0 {
+        let prepared_meta = meta.clone();
+        let recovery = context.recovery.clone();
+        let binding_callback = options.persistence.binding.take();
+        let stopping = context.stop.clone();
+        let prepared = crate::engine::run_blocking(&mut resources.preparation, move || {
+            let cancelled = std::cell::Cell::new(false);
+            let canceled = || {
+                let stop = *stopping.borrow();
+                if stop {
+                    cancelled.set(true);
+                }
+                stop
+            };
+            let record = |binding: &DestinationBinding| {
+                *recovery.lock().unwrap() = Some(RecoveryState {
+                    binding: binding.clone(),
+                    resume: None,
+                    completed_announces: Vec::new(),
+                });
+                if let Some(callback) = binding_callback {
+                    callback(binding.clone())?;
+                }
+                Ok(())
+            };
+            let result = (|| match destination {
+                Destination::Open(root) => provisioning::open_cancellable(
                     File::open(root)?,
                     &prepared_meta,
+                    record,
                     canceled,
-                )?
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "seed payload is incomplete")
-                })?;
-                record(storage.binding())?;
-                Ok(storage)
-            }
-            Destination::Recover { root, state } => provisioning::reopen_for_recovery(
-                File::open(root)?,
-                &prepared_meta,
-                &state.binding,
-                canceled,
-            ),
-        })();
-        // Only the provisioning cancellation probe marks this, not callback errors.
-        match result {
-            Err(_) if cancelled.get() => Ok(None),
-            other => other.map(Some),
-        }
-    })
-    .await;
-    let Some(mut storage) = prepared? else {
-        return stopped();
-    };
-    let (resume, completed_announces) = {
-        let recovery = context.recovery.lock().unwrap();
-        let state = recovery.as_ref().expect("recorded destination");
-        (
-            storage
-                .verified_resume()
-                .map(<[u8]>::to_vec)
-                .or_else(|| state.resume.clone()),
-            state.completed_announces.clone(),
-        )
-    };
-    if *context.stop.borrow() {
-        drop(storage);
-        return stopped();
-    }
-    let recovery = context.recovery.clone();
-    let checkpoint = options.persistence.checkpoint;
-    if let Networking::Online(network) = &context.networking {
-        storage.set_seed_pool(network.seed_files.clone());
-    }
-    resources.runtime.writer = Some(Writer::spawn(
-        storage,
-        meta.clone(),
-        options.profile,
-        options.run == RunPolicy::Recheck,
-        resume,
-        Persistence {
-            checkpoint: Some(Box::new(move |resume| {
-                if let Some(callback) = &checkpoint {
-                    callback(resume.clone())?;
+                ),
+                Destination::Create(root) => {
+                    provisioning::create(File::open(root)?, &prepared_meta, record, canceled)
                 }
-                recovery
-                    .lock()
-                    .unwrap()
-                    .as_mut()
-                    .expect("recorded destination")
-                    .resume = Some(resume);
-                Ok(())
-            })),
-            resolved: Some(Box::new(move |meta| resolved(meta))),
-            ..Default::default()
-        },
-        context.rechecks,
-    ));
+                Destination::Adopt(root) => {
+                    let storage = provisioning::adopt_complete_cancellable(
+                        File::open(root)?,
+                        &prepared_meta,
+                        canceled,
+                    )?
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "seed payload is incomplete")
+                    })?;
+                    record(storage.binding())?;
+                    Ok(storage)
+                }
+                Destination::Recover { root, state } => provisioning::reopen_for_recovery(
+                    File::open(root)?,
+                    &prepared_meta,
+                    &state.binding,
+                    canceled,
+                ),
+                Destination::Remote(_) => unreachable!("remote skips local provisioning"),
+            })();
+            // Only the provisioning cancellation probe marks this, not callback errors.
+            match result {
+                Err(_) if cancelled.get() => Ok(None),
+                other => other.map(Some),
+            }
+        })
+        .await;
+        let Some(mut storage) = prepared? else {
+            return stopped();
+        };
+        let (resume, completed_announces) = {
+            let recovery = context.recovery.lock().unwrap();
+            let state = recovery.as_ref().expect("recorded destination");
+            (
+                storage
+                    .verified_resume()
+                    .map(<[u8]>::to_vec)
+                    .or_else(|| state.resume.clone()),
+                state.completed_announces.clone(),
+            )
+        };
+        if *context.stop.borrow() {
+            drop(storage);
+            return stopped();
+        }
+        let recovery = context.recovery.clone();
+        let checkpoint = options.persistence.checkpoint;
+        if let Networking::Online(network) = &context.networking {
+            storage.set_seed_pool(network.seed_files.clone());
+        }
+        resources.runtime.writer = Some(Writer::spawn(
+            Storage::Local(Arc::new(storage)),
+            meta.clone(),
+            options.profile,
+            options.run == RunPolicy::Recheck,
+            resume,
+            Persistence {
+                checkpoint: Some(Box::new(move |resume| {
+                    if let Some(callback) = &checkpoint {
+                        callback(resume.clone())?;
+                    }
+                    recovery
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .expect("recorded destination")
+                        .resume = Some(resume);
+                    Ok(())
+                })),
+                resolved: Some(Box::new(move |meta| resolved(meta))),
+                ..Default::default()
+            },
+            context.rechecks,
+        ));
+        completed_announces
+    } else {
+        destination.1
+    };
     let recovery = context.recovery.clone();
     let announce = options.persistence.completion_announce;
     let runtime_options = RuntimeOptions {
@@ -286,12 +323,9 @@ pub(super) async fn run(
             if let Some(callback) = &announce {
                 callback(hash, delivered)?;
             }
-            recovery
-                .lock()
-                .unwrap()
-                .as_mut()
-                .expect("recorded destination")
-                .record_announce(hash, delivered);
+            if let Some(state) = recovery.lock().unwrap().as_mut() {
+                state.record_announce(hash, delivered);
+            }
             Ok(())
         }),
         settings: options.settings,

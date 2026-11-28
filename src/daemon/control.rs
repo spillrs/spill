@@ -49,6 +49,8 @@ pub enum Request {
         url: Option<String>,
         output_dir: Option<PathBuf>,
         #[serde(default)]
+        remote: bool,
+        #[serde(default)]
         paused: bool,
         #[serde(default)]
         settings: Map<String, Value>,
@@ -86,6 +88,9 @@ pub enum Request {
     SetBandwidth {
         download_limit: Option<u64>,
         upload_limit: Option<u64>,
+    },
+    ExportCatalog {
+        path: PathBuf,
     },
     Shutdown,
 }
@@ -188,6 +193,7 @@ impl Control {
             magnet,
             url,
             output_dir,
+            remote,
             ..
         } = &mut request
         {
@@ -198,6 +204,11 @@ impl Control {
             {
                 return Err(Error::Invalid(
                     "provide exactly one of metainfo, magnet, or url".into(),
+                ));
+            }
+            if *remote && output_dir.is_some() {
+                return Err(Error::Invalid(
+                    "remote storage cannot use output_dir".into(),
                 ));
             }
             if output_dir.as_ref().is_some_and(|path| !path.is_absolute()) {
@@ -228,6 +239,15 @@ impl Control {
         }
         match request {
             Request::Health => Ok(supervisor.health().await),
+            Request::ExportCatalog { path } => {
+                let source = supervisor.config.state_dir.join("catalog.sqlite");
+                drop(supervisor);
+                let target = path.clone();
+                tokio::task::spawn_blocking(move || crate::catalog::export(&source, &target))
+                    .await
+                    .map_err(io::Error::other)??;
+                Ok(json!({"path": path}))
+            }
             Request::SetBandwidth {
                 download_limit,
                 upload_limit,
@@ -252,6 +272,7 @@ impl Control {
                 magnet,
                 url: _,
                 output_dir,
+                remote,
                 paused,
                 settings,
             } => {
@@ -301,6 +322,7 @@ impl Control {
                     parsed,
                     magnet,
                     output_dir,
+                    remote,
                     intent: if paused { Intent::Paused } else { Intent::Run },
                     settings,
                     checkpoint: Checkpoint::default(),
@@ -350,7 +372,17 @@ impl Control {
                     return Ok(json!({"id":existing.id}));
                 }
                 validate_settings(&row, &row.settings)?;
-                std::fs::create_dir_all(&row.output_dir)?;
+                if remote {
+                    let destination = supervisor.remote_destination(&row)?;
+                    if let (spill::engine::torrent::Destination::Remote(destination), Some(meta)) =
+                        (&destination, &row.parsed)
+                    {
+                        destination.validate(meta)?;
+                    }
+                    drop(destination);
+                } else {
+                    std::fs::create_dir_all(&row.output_dir)?;
+                }
                 supervisor.db.insert(&row)?;
                 supervisor.reconcile().await?;
                 Ok(json!({"id":id}))
@@ -412,15 +444,41 @@ impl Control {
                 let meta = row.meta()?;
                 let priorities =
                     FileSelection::from_priorities(meta.layout(), &row.settings.file_priorities)?;
-                Ok(
-                    json!({"id":row.id,"files":meta.layout().files().iter().enumerate().map(|(index,f)|
+                let mut destination = json!({"kind":"local","directory":row.output_dir});
+                let planned;
+                let paths = if row.remote {
+                    destination = json!({"kind":"s3"});
+                    if let Some(header) = supervisor.db.remote_load(&row.id)? {
+                        let binding = header.binding;
+                        destination = json!({"kind":"s3","endpoint":binding.endpoint,"bucket":binding.bucket,"prefix":binding.prefix});
+                    } else if let Some(config) = &supervisor.config.remote_storage {
+                        destination = json!({"kind":"s3","endpoint":config.endpoint,"bucket":config.bucket,"prefix":config.prefix.trim_matches('/')});
+                    }
+                    &[][..]
+                } else if let Some(binding) = &row.created_files {
+                    binding.paths()
+                } else {
+                    planned = spill::engine::provisioning::planned_paths(meta).ok();
+                    planned.as_deref().unwrap_or_default()
+                };
+                let mut paths = paths.iter();
+                let files = meta.layout().files().iter().enumerate().map(|(index,f)| {
+                    let final_path = (f.kind() == spill::protocol::metainfo::FileKind::Data)
+                        .then(|| paths.next().map(|path| row.output_dir.join(path)))
+                        .flatten();
                     json!({"index":index,"path":f.path().iter().map(|s|String::from_utf8_lossy(s)).collect::<Vec<_>>().join("/"),
-                        "length":f.length(),"priority":priorities.file_priorities()[index],
-                        "padding":f.kind() == spill::protocol::metainfo::FileKind::Padding})).collect::<Vec<_>>()}),
-                )
+                        "final_path":final_path,"padding":f.kind() == spill::protocol::metainfo::FileKind::Padding,
+                        "length":f.length(),"priority":priorities.file_priorities()[index]})
+                }).collect::<Vec<_>>();
+                Ok(json!({"id":row.id,"destination":destination,"files":files}))
             }
             Request::Remove { id, delete_payload } => {
                 let row = find(&supervisor.db, &id)?;
+                if row.remote && delete_payload {
+                    return Err(Error::Invalid(
+                        "remote payload deletion is not supported".into(),
+                    ));
+                }
                 supervisor.db.intent(
                     &row.id,
                     if delete_payload {
@@ -443,6 +501,9 @@ impl Control {
                     _ => unreachable!(),
                 };
                 let row = find(&supervisor.db, &id)?;
+                if row.remote && intent == Intent::Recheck {
+                    return Err(Error::Invalid("remote recheck is not supported".into()));
+                }
                 supervisor.db.intent(&row.id, intent.clone())?;
                 if !(intent == Intent::Run && supervisor.is_running_transfer(&row.id)) {
                     supervisor.stop(&row.id).await?;

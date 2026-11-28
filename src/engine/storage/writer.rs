@@ -6,7 +6,10 @@ use crate::engine::profile::{AdmissionError, MAX_UPLOAD_READS, Profile};
 use crate::engine::torrent::{Persistence, telemetry::StorageStatus};
 use crate::engine::{
     bitfield::{clear, has, set},
-    core::{ConnectionId, SharedBlock, live},
+    core::{
+        ConnectionId, SharedBlock,
+        live::{self, Epoch},
+    },
     provisioning::FileStorage,
 };
 use crate::protocol::{
@@ -32,6 +35,13 @@ use tokio::{
 };
 use tracing::Instrument;
 
+mod object_writer;
+
+pub(in crate::engine) enum Storage {
+    Local(Arc<FileStorage>),
+    Remote(Box<super::remote::Remote>),
+}
+
 // Preserve two-way write/hash overlap for common pieces without letting the
 // metainfo's admitted piece size determine each job's allocation.
 const MAX_BUFFERED_HASH_BYTES: usize = 4 * 1024 * 1024;
@@ -51,8 +61,8 @@ enum ReadResult {
     },
 }
 enum Command {
-    Write(u32, u32, Arc<()>, SharedBlock),
-    Hash(u32, Arc<()>),
+    Write(u32, u32, Arc<Epoch>, SharedBlock),
+    Hash(u32, Arc<Epoch>),
     Hashed(u32, bool),
     Read(u32, u32, u32),
     Leaves(ConnectionId, HashRequest, u32),
@@ -132,15 +142,18 @@ pub(in crate::engine) struct Writer {
     error: Option<Arc<io::Error>>,
     jobs: Arc<Mutex<Jobs>>,
     pending: usize,
-    epochs: HashMap<u32, Arc<()>>,
+    epochs: HashMap<u32, Arc<Epoch>>,
+    pub(in crate::engine) assembly: Option<(Arc<super::assembly::Budget>, usize)>,
     cancel_recovery: Arc<AtomicBool>,
     cancel_tx: watch::Sender<bool>,
+    cancel_changed: Arc<Notify>,
     capacity_changed: Arc<Notify>,
     observation: Arc<StdMutex<StorageStatus>>,
+    s3_stats: Option<Arc<StdMutex<crate::engine::torrent::telemetry::S3Status>>>,
 }
 impl Writer {
     pub(in crate::engine) fn spawn(
-        storage: FileStorage,
+        storage: Storage,
         mut meta: OwnedMetainfo,
         profile: Profile,
         recheck: bool,
@@ -156,17 +169,18 @@ impl Writer {
         let canceled = cancel_recovery.clone();
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let worker_cancel_tx = cancel_tx.clone();
+        let cancel_changed = Arc::new(Notify::new());
+        let cancel_notify = cancel_changed.clone();
         let capacity_changed = Arc::new(Notify::new());
         let changed = capacity_changed.clone();
-        // Immutable descriptors are shared only with owned blocking jobs. The
-        // writer awaits each mutation before starting the next command batch.
-        let mut storage = Arc::new(storage);
-        let checkpoint: Arc<dyn Fn(Vec<u8>) -> io::Result<()> + Send + Sync> =
-            persistence.checkpoint.expect("writer checkpoint").into();
-        let resolved: Arc<dyn Fn(OwnedMetainfo) -> io::Result<()> + Send + Sync> = persistence
-            .resolved
-            .expect("writer metadata acknowledgement")
-            .into();
+        let assembly = match &storage {
+            Storage::Local(_) => None,
+            Storage::Remote(remote) => Some((remote.budget(), remote.read_window())),
+        };
+        let s3_stats = match &storage {
+            Storage::Local(_) => None,
+            Storage::Remote(remote) => Some(remote.stats.clone()),
+        };
         let jobs = Arc::new(Mutex::new(Jobs::default()));
         let worker_jobs = jobs.clone();
         let observation = Arc::new(StdMutex::new(StorageStatus {
@@ -174,12 +188,39 @@ impl Writer {
             since: tokio::time::Instant::now().into_std(),
             hashes_in_flight: 0,
             reads_in_flight: 0,
+            s3: None,
         }));
         let observed = observation.clone();
         let task = tokio::spawn(async move {
             // The handle retains these jobs if this worker unwinds.
             let mut jobs = worker_jobs.lock().await;
-            let mut result: io::Result<()> = async {
+            let mut result: io::Result<()> = match storage {
+                Storage::Remote(remote) => {
+                    object_writer::run(
+                        *remote,
+                        meta,
+                        persistence.resolved.expect("writer metadata acknowledgement"),
+                        &mut jobs,
+                        object_writer::Channels {
+                            incoming: &mut incoming,
+                            results: &results,
+                            ready: ready_tx,
+                            canceled: &canceled,
+                            cancel_notify: &cancel_notify,
+                            changed: &changed,
+                            observed: &observed,
+                        },
+                    )
+                    .await
+                }
+                Storage::Local(mut storage) => async {
+                    let checkpoint: Arc<dyn Fn(Vec<u8>) -> io::Result<()> + Send + Sync> =
+                        persistence.checkpoint.expect("writer checkpoint").into();
+                    let resolved: Arc<dyn Fn(OwnedMetainfo) -> io::Result<()> + Send + Sync> =
+                        persistence
+                            .resolved
+                            .expect("writer metadata acknowledgement")
+                            .into();
                 let Some((mut verified, mut dirty)) = recover(
                     &storage, &meta, if recheck { None } else { initial_resume }, (&canceled, cancel_rx.clone()), &rechecks, &mut jobs, &observed,
                 ).await? else {
@@ -381,16 +422,7 @@ impl Writer {
                                         let bytes = source.read(piece, offset as u32, count)?;
                                         leaves.extend(bytes.chunks(crate::protocol::merkle::BLOCK_LENGTH).map(crate::protocol::merkle::block_hash));
                                     }
-                                    let commitment = match metainfo.verification(piece).expect("piece verification") {
-                                        PieceVerification::V2(v2) | PieceVerification::Hybrid { v2, .. } => v2,
-                                        PieceVerification::V1(_) => unreachable!("v2 hash serving"),
-                                    };
-                                    leaves.resize(commitment.blocks as usize, [0; 32]);
-                                    if crate::protocol::merkle::root_from_layer(&leaves, 0) != commitment.layer_hash {
-                                        // External payload edits must not turn a verified bit into a false proof.
-                                        leaves.clear();
-                                    }
-                                    Ok(leaves)
+                                    Ok(validate_leaves(&metainfo, piece, leaves))
                                 })();
                                 ReadResult::Leaves { id, request, leaves }
                             });
@@ -419,7 +451,8 @@ impl Writer {
                 save(&storage, &meta, &verified, &checkpoint, fingerprint, inline, &observed).await?;
                 Ok(())
             }
-            .await;
+            .await,
+            };
             if let Err(error) = &result {
                 let operation = observed.lock().unwrap().operation;
                 tracing::debug!(operation, %error, "storage_failed");
@@ -459,14 +492,21 @@ impl Writer {
             jobs,
             pending: 0,
             epochs: HashMap::new(),
+            assembly,
             cancel_recovery,
             cancel_tx,
+            cancel_changed,
             capacity_changed,
             observation,
+            s3_stats,
         }
     }
     pub(in crate::engine) fn snapshot(&self) -> StorageStatus {
-        *self.observation.lock().unwrap()
+        let status = *self.observation.lock().unwrap();
+        StorageStatus {
+            s3: self.s3_stats.as_ref().map(|stats| *stats.lock().unwrap()),
+            ..status
+        }
     }
     pub(in crate::engine) async fn ready(&mut self) -> io::Result<Vec<u8>> {
         if let Some(ready) = self.ready.as_mut() {
@@ -508,28 +548,34 @@ impl Writer {
             }
         }
     }
+    pub(in crate::engine) fn reserve_epoch(
+        &mut self,
+        index: u32,
+        assembly: Arc<super::assembly::Reservation>,
+    ) {
+        self.epochs.entry(index).or_insert_with(|| {
+            Arc::new(Epoch {
+                assembly: Some(assembly),
+            })
+        });
+    }
     pub(in crate::engine) fn write_shared(
         &mut self,
         index: u32,
         offset: u32,
         bytes: SharedBlock,
     ) -> io::Result<()> {
-        let epoch = self
-            .epochs
-            .entry(index)
-            .or_insert_with(|| Arc::new(()))
-            .clone();
+        let epoch = self.epochs.entry(index).or_default().clone();
         self.enqueue(Command::Write(index, offset, epoch, bytes), true)
     }
     pub(in crate::engine) fn discard(&mut self, index: u32) {
         self.epochs.remove(&index);
+        if self.assembly.is_some() {
+            self.cancel_changed.notify_one();
+        }
     }
     pub(in crate::engine) fn hash(&mut self, index: u32) -> io::Result<()> {
-        let epoch = self
-            .epochs
-            .entry(index)
-            .or_insert_with(|| Arc::new(()))
-            .clone();
+        let epoch = self.epochs.entry(index).or_default().clone();
         self.enqueue(Command::Hash(index, epoch), true)
     }
     pub(in crate::engine) fn read(
@@ -577,6 +623,7 @@ impl Writer {
     pub(in crate::engine) async fn shutdown(&mut self) -> io::Result<()> {
         self.cancel_recovery.store(true, Ordering::Relaxed);
         self.cancel_tx.send_replace(true);
+        self.cancel_changed.notify_one();
         self.commands.take();
         self.outputs.close();
         if let Some(task) = &mut self.task {
@@ -599,6 +646,18 @@ fn operation(observation: &StdMutex<StorageStatus>, name: &'static str) {
         status.operation = name;
         status.since = tokio::time::Instant::now().into_std();
     }
+}
+fn validate_leaves(meta: &OwnedMetainfo, piece: u32, mut leaves: Vec<[u8; 32]>) -> Vec<[u8; 32]> {
+    let commitment = match meta.verification(piece).expect("piece verification") {
+        PieceVerification::V2(v2) | PieceVerification::Hybrid { v2, .. } => v2,
+        PieceVerification::V1(_) => unreachable!("v2 hash serving"),
+    };
+    leaves.resize(commitment.blocks as usize, [0; 32]);
+    if merkle::root_from_layer(&leaves, 0) != commitment.layer_hash {
+        // External payload edits must not turn a verified bit into a false proof.
+        leaves.clear();
+    }
+    leaves
 }
 fn start_layers(
     storage: &Arc<FileStorage>,
@@ -640,6 +699,43 @@ fn rebuild_layers(
     meta: &OwnedMetainfo,
     canceled: &AtomicBool,
 ) -> io::Result<Option<OwnedMetainfo>> {
+    rebuild_layers_from_roots(meta, canceled, |piece, length, blocks| {
+        let mut accumulator = PieceAccumulator::new(length, true, true);
+        for offset in (0..length).step_by(crate::engine::profile::HASH_CHUNK_LEN) {
+            if canceled.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let count = crate::engine::profile::HASH_CHUNK_LEN.min(length - offset);
+            accumulator.update(&storage.read(piece, offset as u32, count)?);
+        }
+        let range = meta.layout().piece_range(piece).expect("hybrid piece");
+        let mut padding = range.end - range.start - length as u64;
+        const ZERO: [u8; merkle::BLOCK_LENGTH] = [0; merkle::BLOCK_LENGTH];
+        while padding != 0 {
+            let count = padding.min(ZERO.len() as u64) as usize;
+            accumulator.update(&ZERO[..count]);
+            padding -= count as u64;
+        }
+        let (sha1, leaves) = accumulator.finish();
+        // External edits must not promote stale SHA-1 verification bits.
+        if sha1.as_ref() != meta.piece_hash(piece) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "payload changed while rebuilding hybrid layers",
+            ));
+        }
+        Ok(Some(merkle::piece_hash(
+            &leaves,
+            blocks * merkle::BLOCK_LENGTH as u32,
+        )))
+    })
+}
+
+fn rebuild_layers_from_roots(
+    meta: &OwnedMetainfo,
+    canceled: &AtomicBool,
+    mut piece_root: impl FnMut(u32, usize, u32) -> io::Result<Option<[u8; 32]>>,
+) -> io::Result<Option<OwnedMetainfo>> {
     let piece_length = u64::from(meta.layout().piece_length());
     let mut layers = BTreeMap::new();
     for file in meta
@@ -648,44 +744,19 @@ fn rebuild_layers(
         .iter()
         .filter(|file| file.kind() == FileKind::Data && file.length() != 0)
     {
-        let blocks = file
-            .length()
-            .min(piece_length)
-            .div_ceil(merkle::BLOCK_LENGTH as u64)
-            .next_power_of_two() as u32;
+        let blocks = super::layer_width(file.length(), meta.layout().piece_length());
         let mut hashes = Vec::new();
         let first = file.offset() / piece_length;
         for relative in 0..file.length().div_ceil(piece_length) {
             let piece = (first + relative) as u32;
             let length = (file.length() - relative * piece_length).min(piece_length) as usize;
-            let mut accumulator = PieceAccumulator::new(length, true, true);
-            for offset in (0..length).step_by(crate::engine::profile::HASH_CHUNK_LEN) {
-                if canceled.load(Ordering::Relaxed) {
-                    return Ok(None);
-                }
-                let count = crate::engine::profile::HASH_CHUNK_LEN.min(length - offset);
-                accumulator.update(&storage.read(piece, offset as u32, count)?);
+            if canceled.load(Ordering::Relaxed) {
+                return Ok(None);
             }
-            let range = meta.layout().piece_range(piece).expect("hybrid piece");
-            let mut padding = range.end - range.start - length as u64;
-            const ZERO: [u8; merkle::BLOCK_LENGTH] = [0; merkle::BLOCK_LENGTH];
-            while padding != 0 {
-                let count = padding.min(ZERO.len() as u64) as usize;
-                accumulator.update(&ZERO[..count]);
-                padding -= count as u64;
-            }
-            let (sha1, leaves) = accumulator.finish();
-            // External edits must not promote stale SHA-1 verification bits.
-            if sha1.as_ref() != meta.piece_hash(piece) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "payload changed while rebuilding hybrid layers",
-                ));
-            }
-            hashes.push(merkle::piece_hash(
-                &leaves,
-                blocks * merkle::BLOCK_LENGTH as u32,
-            ));
+            let Some(root) = piece_root(piece, length, blocks)? else {
+                return Ok(None);
+            };
+            hashes.push(root);
         }
         // Small-file roots also need validation: SHA-1 alone did not check them.
         let root = file.pieces_root().expect("nonempty hybrid file");

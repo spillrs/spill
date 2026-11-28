@@ -8,6 +8,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) const MAX_DOWNLOADS: usize = 64;
+pub(crate) const MAX_ONLINE_SEEDS: usize = 100_000;
+// Enough command slots for the largest remote read window, without a download queue.
+pub(crate) const SEED_QUEUE_BYTES: usize = 32 * spill::engine::profile::BLOCK_LEN as usize;
+
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -32,6 +37,7 @@ pub struct Config {
     pub dht_bootstrap: Vec<String>,
     pub defaults: Settings,
     pub logging: crate::logging::Config,
+    pub remote_storage: Option<crate::remote_storage::Config>,
 }
 fn mapping_gateway<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -88,6 +94,7 @@ impl Default for Config {
             dht_bootstrap: spill::engine::session::dht::default_routers(),
             defaults: Default::default(),
             logging: Default::default(),
+            remote_storage: None,
         }
     }
 }
@@ -112,6 +119,9 @@ impl Config {
         };
         config.defaults.validate()?;
         config.logging.validate()?;
+        if let Some(remote) = &config.remote_storage {
+            remote.validate()?;
+        }
         spill::engine::session::dht::validate_routers(&config.dht_bootstrap)?;
         config.profile().validate()?;
         if config
@@ -123,14 +133,13 @@ impl Config {
                 "session_peers must be between 1 and 262144",
             ));
         }
-        if config.active_downloads > 64
-            || config.active_seeds > 64
+        if config.active_downloads > MAX_DOWNLOADS
+            || config.active_seeds > MAX_ONLINE_SEEDS
             || config.active_downloads + config.active_seeds == 0
-            || config.active_downloads + config.active_seeds > 64
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "active_downloads + active_seeds must be between 1 and 64 (nonzero active cap required)",
+                "active_downloads (0..=64) and active_seeds (0..=100000) require a nonzero active cap",
             ));
         }
         if config.web_listen.is_some_and(|a| !a.ip().is_loopback()) {

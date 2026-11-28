@@ -46,7 +46,7 @@ pub fn transfer(s: &TorrentStatus) -> Value {
     })).collect();
     let storage = s.diagnostics.as_ref().and_then(|d| d.storage).map(|storage| json!({
         "operation":storage.operation,"operation_age_ms":storage.since.elapsed().as_millis(),
-        "hashes_in_flight":storage.hashes_in_flight,"reads_in_flight":storage.reads_in_flight,
+        "hashes_in_flight":storage.hashes_in_flight,"reads_in_flight":storage.reads_in_flight,"s3":storage.s3,
     }));
     let holepunch = s.diagnostics.as_ref().map(|d| {
         let h = d.holepunch;

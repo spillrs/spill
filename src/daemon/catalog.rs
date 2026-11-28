@@ -1,15 +1,18 @@
 //! Single-user catalog with transactional startup migrations.
+mod snapshot;
 use crate::{encoding, settings::Settings};
 use rusqlite::{
     Connection, OptionalExtension, ToSql, params,
     types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
 };
 use serde::{Deserialize, Serialize};
+pub(crate) use snapshot::{export, restore};
 use spill::{
     engine::{profile::AdmissionError, provisioning::DestinationBinding},
     protocol::identity::{InfoHashV1, InfoHashV2, TorrentIdentity},
 };
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -35,6 +38,7 @@ pub struct Catalog(Arc<Mutex<State>>);
 struct State {
     connection: Connection,
     rows: Vec<Arc<Row>>,
+    positions: HashMap<String, usize>,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Checkpoint {
@@ -97,6 +101,7 @@ pub struct Row {
     pub parsed: Option<Arc<spill::protocol::metainfo::OwnedMetainfo>>,
     pub magnet: Option<String>,
     pub output_dir: PathBuf,
+    pub remote: bool,
     pub intent: Intent,
     pub settings: Settings,
     pub checkpoint: Checkpoint,
@@ -128,6 +133,8 @@ impl Row {
 const MIGRATIONS: &[&str] = &[
     include_str!("migrations/001.sql"),
     include_str!("migrations/002.sql"),
+    include_str!("migrations/003.sql"),
+    include_str!("migrations/004.sql"),
 ];
 
 fn migrate(c: &mut Connection) -> Result<()> {
@@ -219,7 +226,9 @@ impl Catalog {
     pub fn open(path: &Path) -> Result<Self> {
         let mut c = Connection::open(path)?;
         c.busy_timeout(std::time::Duration::from_secs(5))?;
-        c.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA journal_mode=WAL;")?;
+        c.execute_batch(
+            "PRAGMA synchronous=NORMAL; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;",
+        )?;
         // Keep the WAL on close; normal auto-checkpointing bounds its growth.
         // NORMAL preserves database integrity across power loss, but the latest
         // commits need not survive it (our original catalog durability policy).
@@ -229,17 +238,97 @@ impl Catalog {
         )?;
         migrate(&mut c)?;
         c.prepare("SELECT settings, resume, uploaded, seed_seconds, complete, created_files, retry_at FROM torrents LIMIT 0")?;
-        let rows = Self::read_rows(&c)?.into_iter().map(Arc::new).collect();
+        let rows: Vec<_> = Self::read_rows(&c)?.into_iter().map(Arc::new).collect();
+        let positions = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| (row.id.clone(), i))
+            .collect();
         Ok(Self(Arc::new(Mutex::new(State {
             connection: c,
             rows,
+            positions,
         }))))
+    }
+    pub fn remote_commit(
+        &self,
+        id: &str,
+        header: spill::engine::storage::remote::RemoteHeader,
+        records: std::collections::BTreeMap<u32, spill::engine::storage::remote::RemotePiece>,
+        retain_piece_roots: bool,
+    ) -> Result<()> {
+        let mut state = self.0.lock().unwrap();
+        let tx = state.connection.transaction()?;
+        tx.execute("INSERT INTO remote_checkpoint(torrent_id,binding,verified) VALUES(?1,?2,?3) ON CONFLICT(torrent_id) DO UPDATE SET binding=excluded.binding,verified=excluded.verified",
+            params![id, serde_json::to_string(&header.binding)?, header.verified])?;
+        {
+            let mut write = tx.prepare("INSERT INTO remote_piece(torrent_id,piece_index,guard,temporary_root) VALUES(?1,?2,?3,?4) ON CONFLICT(torrent_id,piece_index) DO UPDATE SET guard=excluded.guard,temporary_root=excluded.temporary_root")?;
+            for (piece, record) in records {
+                write.execute(params![
+                    id,
+                    piece,
+                    serde_json::to_string(&record.guard)?,
+                    record.temporary_root.as_ref().map(|root| &root[..])
+                ])?;
+            }
+        }
+        if !retain_piece_roots {
+            tx.execute("UPDATE remote_piece SET temporary_root=NULL WHERE torrent_id=?1 AND temporary_root IS NOT NULL", [id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn remote_load(
+        &self,
+        id: &str,
+    ) -> Result<Option<spill::engine::storage::remote::RemoteHeader>> {
+        let state = self.0.lock().unwrap();
+        let row = state
+            .connection
+            .query_row(
+                "SELECT binding,verified FROM remote_checkpoint WHERE torrent_id=?1",
+                [id],
+                |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(binding, verified)| {
+            Ok(spill::engine::storage::remote::RemoteHeader {
+                binding: serde_json::from_str(&binding)?,
+                verified,
+            })
+        })
+        .transpose()
+    }
+
+    pub fn remote_piece(
+        &self,
+        id: &str,
+        piece: u32,
+    ) -> Result<Option<spill::engine::storage::remote::RemotePiece>> {
+        let state = self.0.lock().unwrap();
+        let guard = state
+            .connection
+            .query_row(
+                "SELECT guard,temporary_root FROM remote_piece WHERE torrent_id=?1 AND piece_index=?2",
+                params![id, piece],
+                |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        guard
+            .map(|(guard, temporary_root)| {
+                Ok(spill::engine::storage::remote::RemotePiece {
+                    guard: serde_json::from_str(&guard)?,
+                    temporary_root,
+                })
+            })
+            .transpose()
     }
     pub fn rows(&self) -> Result<Vec<Arc<Row>>> {
         Ok(self.0.lock().unwrap().rows.clone())
     }
     fn read_rows(c: &Connection) -> Result<Vec<Row>> {
-        let mut query = c.prepare("SELECT id,metainfo,magnet,output_dir,intent,settings,resume,created_files,last_error,retry_count,retry_at,uploaded,seed_seconds,complete,completed_announces,downloaded,added_at,completed_at,last_download_at,last_upload_at,hash_failed_bytes,hash_failed_pieces,v1,v2 FROM torrents ORDER BY rowid")?;
+        let mut query = c.prepare("SELECT id,metainfo,magnet,output_dir,intent,settings,resume,created_files,last_error,retry_count,retry_at,uploaded,seed_seconds,complete,completed_announces,downloaded,added_at,completed_at,last_download_at,last_upload_at,hash_failed_bytes,hash_failed_pieces,v1,v2,remote FROM torrents ORDER BY rowid")?;
         let raw = query.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -266,6 +355,7 @@ impl Catalog {
                 r.get(21)?,
                 r.get::<_, Option<String>>(22)?,
                 r.get::<_, Option<String>>(23)?,
+                r.get(24)?,
             ))
         })?;
         raw.map(|r| {
@@ -294,6 +384,7 @@ impl Catalog {
                 hash_failed_pieces,
                 v1,
                 v2,
+                remote,
             ) = r?;
             let parsed = metainfo
                 .as_deref()
@@ -326,6 +417,7 @@ impl Catalog {
                 parsed,
                 magnet,
                 output_dir: output_dir.into(),
+                remote,
                 intent,
                 settings: serde_json::from_str(&settings)?,
                 checkpoint: Checkpoint {
@@ -353,25 +445,31 @@ impl Catalog {
         .collect()
     }
     pub fn row(&self, id: &str) -> Result<Option<Arc<Row>>> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
-            .rows
-            .iter()
-            .find(|r| r.hashes().any(|hash| hash == id))
-            .cloned())
+        let state = self.0.lock().unwrap();
+        Ok(state
+            .positions
+            .get(id)
+            .map(|&index| state.rows[index].clone())
+            .or_else(|| {
+                state
+                    .rows
+                    .iter()
+                    .find(|row| row.hashes().any(|hash| hash == id))
+                    .cloned()
+            }))
     }
     pub fn insert(&self, row: &Row) -> Result<()> {
         let mut state = self.0.lock().unwrap();
-        state.connection.execute("INSERT INTO torrents(id,metainfo,magnet,output_dir,intent,settings,resume,uploaded,seed_seconds,complete,completed_announces,downloaded,added_at,completed_at,last_download_at,last_upload_at,hash_failed_bytes,hash_failed_pieces,v1,v2) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+        state.connection.execute("INSERT INTO torrents(id,metainfo,magnet,output_dir,intent,settings,resume,uploaded,seed_seconds,complete,completed_announces,downloaded,added_at,completed_at,last_download_at,last_upload_at,hash_failed_bytes,hash_failed_pieces,v1,v2,remote) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
             params![row.id,row.metainfo,row.magnet,row.output_dir.to_string_lossy(),row.intent,
                 serde_json::to_string(&row.settings)?,row.checkpoint.resume,row.checkpoint.counters.uploaded,
                 row.checkpoint.counters.seed_seconds,row.checkpoint.complete,encoding::encode_records(&row.checkpoint.completed_announces)?,
                 row.checkpoint.counters.downloaded,row.added_at,row.checkpoint.completed_at,
                 row.checkpoint.counters.last_download_at,row.checkpoint.counters.last_upload_at,
                 row.checkpoint.counters.hash_failed_bytes,row.checkpoint.counters.hash_failed_pieces,
-                row.identity.v1().map(|hash| hash.to_string()),row.identity.v2().map(|hash| hash.to_string())])?;
+                row.identity.v1().map(|hash| hash.to_string()),row.identity.v2().map(|hash| hash.to_string()),row.remote])?;
+        let index = state.rows.len();
+        state.positions.insert(row.id.clone(), index);
         state.rows.push(Arc::new(row.clone()));
         Ok(())
     }
@@ -383,10 +481,9 @@ impl Catalog {
         change: impl FnOnce(&Connection, &mut Row) -> Result<()>,
     ) -> Result<()> {
         let mut state = self.0.lock().unwrap();
-        let index = state
-            .rows
-            .iter()
-            .position(|r| r.id == id)
+        let index = *state
+            .positions
+            .get(id)
             .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         let mut row = state.rows[index].as_ref().clone();
         change(&state.connection, &mut row)?;
@@ -557,8 +654,17 @@ impl Catalog {
     }
     pub fn failure(&self, id: &str, error: &std::io::Error) -> Result<()> {
         self.update(id, |c, row| {
+            let permanent_remote = row.remote
+                && matches!(
+                    error.kind(),
+                    std::io::ErrorKind::InvalidData
+                        | std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::PermissionDenied
+                        | std::io::ErrorKind::InvalidInput
+                );
             if AdmissionError::of(error).is_some()
                 || error.kind() == std::io::ErrorKind::AlreadyExists
+                || permanent_remote
             {
                 row.intent = Intent::Paused;
                 row.retry_count = 0;
@@ -586,7 +692,15 @@ impl Catalog {
         state
             .connection
             .execute("DELETE FROM torrents WHERE id=?1", [id])?;
-        state.rows.retain(|r| r.id != id);
+        if let Some(index) = state.positions.remove(id) {
+            state.rows.remove(index);
+            let State {
+                rows, positions, ..
+            } = &mut *state;
+            for (offset, row) in rows[index..].iter().enumerate() {
+                *positions.get_mut(&row.id).expect("indexed catalog row") = index + offset;
+            }
+        }
         Ok(())
     }
     pub fn load_dht(&self) -> Result<Option<spill::engine::session::dht::SavedState>> {

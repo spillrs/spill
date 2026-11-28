@@ -26,6 +26,7 @@ import time
 import urllib.error
 import urllib.request
 import urllib.parse
+import uuid
 
 
 def bencode(value):
@@ -341,7 +342,8 @@ class Engine:
         log = (self.root / f"engine{index or ''}.log").open("w")
         self.files.append(log)
         command = command or [str(self.args.daemon.resolve()), "serve", "--config", str(self.config)]
-        self.process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=process_environment(self.root, self.args.host))
+        self.process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
+                                        env=process_environment(self.root, self.args.host) | getattr(self.args, "r2_credentials", {}))
         self.processes.append(self.process)
         self.pid = self.process.pid
         self.runs.append({"pid": self.pid, "peak_rss_kib": 0})
@@ -523,8 +525,40 @@ def transfer_metrics(args, elapsed, payload=None):
             "payload_mb_per_second": None if payload is None else round(args.size / payload / 1e6, 3)}
 
 
+def configure_r2(args, config):
+    if args.r2_env.stat().st_mode & 0o077 or not shutil.which("aws"):
+        raise ValueError("R2 requires a private credential file and AWS CLI for cleanup")
+    values = dict(line.split("=", 1) for line in args.r2_env.read_text().splitlines()
+                  if line.strip() and not line.startswith("#"))
+    endpoint, bucket = values["AWS_ENDPOINT_URL"], values["R2_BUCKET"]
+    if not re.fullmatch(r"https://[a-f0-9]{32}\.r2\.cloudflarestorage\.com", endpoint) or not re.fullmatch(r"[a-z0-9-]{3,63}", bucket):
+        raise ValueError("expected a Cloudflare R2 endpoint and bucket")
+    args.r2_credentials = {key: values[key].strip("\"'") for key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")}
+    prefix = "spill-tier2/" + uuid.uuid4().hex
+    with config.open("a") as out:
+        out.write(f'\n[remote_storage]\nendpoint = "{endpoint}"\nregion = "auto"\nbucket = "{bucket}"\nprefix = "{prefix}"\nguard = "StableEtag"\npath_style = true\n')
+    return endpoint, bucket, prefix
+
+
+def cleanup_r2(args, r2, info_hash, pieces):
+    endpoint, bucket, prefix = r2
+    objects = [{"Key": f"{prefix}/pieces/v1/{info_hash}/{index}"} for index in range(pieces)]
+    env = os.environ | args.r2_credentials | {"AWS_MAX_ATTEMPTS": "1", "AWS_EC2_METADATA_DISABLED": "true", "AWS_PAGER": ""}
+    try:
+        reply = subprocess.run(["aws", "--endpoint-url", endpoint, "--region", "auto", "s3api", "delete-objects",
+                                "--bucket", bucket, "--delete", json.dumps({"Objects": objects, "Quiet": True})],
+                               env=env, capture_output=True, text=True, timeout=30)
+        if reply.returncode == 0 and not json.loads(reply.stdout or "{}").get("Errors"):
+            return True
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        pass
+    print(f"R2 cleanup failed; check bucket {bucket}, prefix {prefix}", file=sys.stderr)
+    return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--r2-env", type=pathlib.Path, help="0600 file with R2 smoke-test credentials; use a disposable prefix")
     parser.add_argument("--allow-network", action="store_true", required=True)
     parser.add_argument("--host", required=True, help="IPv4 address on your own LAN interface")
     parser.add_argument("--daemon", type=pathlib.Path, default=pathlib.Path("target/debug/spill"))
@@ -561,8 +595,15 @@ def main():
         parser.error("--hybrid requires nonempty payload and power-of-two pieces of at least 16KiB")
     if args.kill_at is not None and not 0 < args.kill_at < 1:
         parser.error("--kill-at must be between zero and one")
+    if args.r2_env and (not args.http_tracker or args.kill_at is None
+                        or args.magnet or args.hybrid or args.restart_check or args.reference or args.download_only
+                        or args.size > 128 * 1024**2 or args.piece_length != 1024**2):
+        parser.error("R2 test requires HTTP tracker, --kill-at, v1, 1MiB pieces and at most 128MiB")
     if args.release:
-        subprocess.run(["cargo", "build", "--release", "--locked"], check=True)
+        command = ["cargo", "build", "--release", "--locked"]
+        if args.r2_env:
+            command += ["--features", "s3"]
+        subprocess.run(command, check=True)
         args.daemon = pathlib.Path("target/release/spill")
     transmission_bin = shutil.which("transmission-daemon")
     if not transmission_bin:
@@ -633,6 +674,8 @@ def main():
     config = root / "spill.toml"
     write_config(config, state=root / "state", destination=root / "downloads",
                  control_socket=socket_path, host=args.host, utp=args.transport == "utp", rate_limit=args.rate_limit, peer_encryption=args.peer_encryption)
+    if args.r2_env:
+        r2 = configure_r2(args, config)
     transmission = Transmission(rpc_port)
     processes = []
     files = []
@@ -666,6 +709,8 @@ def main():
         magnet = f"magnet:?xt=urn:btih:{info_hash}&tr={urllib.parse.quote(tracker.url, safe='')}"
         add_input = {"magnet": magnet, "metainfo": None, "output_dir": None} if args.magnet else {
             "metainfo": base64.b64encode(torrent.read_bytes()).decode("ascii"), "magnet": None, "output_dir": None}
+        if args.r2_env:
+            add_input["remote"] = True
         if args.magnet:
             reply = subprocess.run([str(args.daemon.resolve()), "--json", "--socket", str(socket_path), "add", magnet],
                                    capture_output=True, text=True, check=True, timeout=args.timeout + 15,
@@ -675,11 +720,12 @@ def main():
             added = control(socket_path, "add", **add_input)
         local_id = added["id"]
         killed = False
+        checkpointed = False
         last_download_report = previous_sample = start
         first_payload = None
         download_transports = set()
         def ready():
-            nonlocal killed, last_download_report, previous_sample, first_payload
+            nonlocal killed, checkpointed, last_download_report, previous_sample, first_payload
             row = torrent_status(socket_path, local_id)
             transfer = row["transfer"] or {}
             sample = log_transport(root, result, transport_logs, "transmission_to_serve", start, row, download_transports)
@@ -699,16 +745,28 @@ def main():
                 # must never have both partial and final names.
                 assert not payload.exists() or not part.exists()
                 result["partial_name_seen"] = True
+            if args.r2_env and not checkpointed and row["verified_bytes"] >= args.size * args.kill_at / 2:
+                control(socket_path, "pause", id=local_id)
+                control(socket_path, "resume", id=local_id)
+                checkpointed = True
+                return None
             if args.kill_at is not None and not killed and row["verified_bytes"] >= args.size * args.kill_at:
                 assert row["verified_bytes"] < args.size, "download completed before kill threshold was sampled; use a larger fixture"
                 killed = True
                 result["kill_restart"] = {"verified_bytes_at_kill": row["verified_bytes"],
                                           "seconds_at_kill": round(now - start, 3)}
                 engine.kill()
-                assert part.exists() and not payload.exists()
-                checkpoint = catalog_checkpoint(root, local_id)
-                result["kill_restart"].update({"partial_name_after_kill": True,
-                                               "resume_present_at_kill": bool(checkpoint["resume"])})
+                if args.r2_env:
+                    with sqlite3.connect(root / "state/catalog.sqlite") as db:
+                        bitmap, = db.execute("SELECT verified FROM remote_checkpoint WHERE torrent_id=?", (local_id,)).fetchone()
+                    saved = sum(byte.bit_count() for byte in bitmap)
+                    assert 0 < saved * args.piece_length < row["verified_bytes"]
+                    result["kill_restart"]["checkpointed_pieces"] = saved
+                else:
+                    assert part.exists() and not payload.exists()
+                    checkpoint = catalog_checkpoint(root, local_id)
+                    result["kill_restart"].update({"partial_name_after_kill": True,
+                                                   "resume_present_at_kill": bool(checkpoint["resume"])})
                 engine.start()
                 health = wait_for_control(engine, socket_path)
                 tracker.engine_port = int(health["listen"].rsplit(":", 1)[1])
@@ -726,16 +784,20 @@ def main():
         result["download_transports"] = sorted(download_transports)
         if args.kill_at is not None:
             assert killed, "download completed before kill threshold was sampled"
-        payload, = (root / "downloads").glob("payload.bin")
-        assert sha256_file(payload) == digest
-        assert not payload.with_name("payload.bin.part").exists()
-        result["payload_layout"] = "partial-then-final"
-        result["final_name_only"] = True
+        if args.r2_env:
+            assert not (root / "downloads").exists()
+            result["payload_layout"] = "R2 only"
+        else:
+            payload, = (root / "downloads").glob("payload.bin")
+            assert sha256_file(payload) == digest
+            assert not payload.with_name("payload.bin.part").exists()
+            result["payload_layout"] = "partial-then-final"
+            result["final_name_only"] = True
         assert downloaded["verified_bytes"] == args.size, downloaded
         payload_seconds = start + elapsed - first_payload if first_payload is not None and not killed else None
         result["transmission_to_serve"] = transfer_metrics(args, elapsed, payload_seconds) | {
             "payload_timing": "status counter sampling, 10 ms interval; not an exact first-block timestamp",
-            "checksum_matches": True, "runtime": downloaded}
+            "checksum_matches": None if args.r2_env else True, "runtime": downloaded}
         seeded = transmission.torrent()
         result["transmission_to_serve"]["torrent"] = seeded
         if killed:
@@ -745,9 +807,11 @@ def main():
             extra = max(0, transmission.torrent()["uploadedEver"] - args.size)
             # Conservative queue + piece/peer bound using the engine Profile's
             # peer cap, not an invented observed connection counter.
-            bound = 16 * 1024**2 + args.piece_length * 32
+            bound = (result["kill_restart"]["verified_bytes_at_kill"]
+                     - result["kill_restart"]["checkpointed_pieces"] * args.piece_length
+                     + 16 * 1024**2) if args.r2_env else 16 * 1024**2 + args.piece_length * 32
             assert extra <= bound, (extra, bound)
-            result["kill_restart"].update({"extra_source_payload_bytes": extra, "redownload_bound_bytes": bound, "checksum_matches": True})
+            result["kill_restart"].update({"extra_source_payload_bytes": extra, "redownload_bound_bytes": bound, "checksum_matches": None if args.r2_env else True})
         if args.magnet:
             if args.hybrid:
                 def layers_ready():
@@ -788,6 +852,26 @@ def main():
         if not args.download_only:
             old_id = seeded["id"]
             transmission.rpc("torrent-remove", ids=[old_id], **{"delete-local-data": False})
+            if args.r2_env:
+                source = processes[0]
+                source.terminate()
+                assert source.wait(timeout=15) == 0
+                control(socket_path, "shutdown")
+                assert engine.process.wait(timeout=15) == 0
+                engine.start()
+                health = wait_for_control(engine, socket_path)
+                tracker.engine_port = int(health["listen"].rsplit(":", 1)[1])
+                wait_for("R2 checkpoint restart without a source", lambda: torrent_status(socket_path, local_id)["state"] == "seeding", args.timeout)
+                receiver_settings = root / "receiver-config"
+                receiver_settings.mkdir(mode=0o700)
+                shutil.copyfile(settings / "settings.json", receiver_settings / "settings.json")
+                command = [str(receiver_settings) if value == str(settings) else str(fresh) if value == str(seed) else value for value in command]
+                log = (root / "transmission-receiver.log").open("w")
+                files.append(log)
+                processes[0] = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
+                                                 env=process_environment(root, args.host))
+                transmission = Transmission(rpc_port)
+                wait_for("fresh Transmission RPC", lambda: transmission.rpc("session-get"), 10)
             transmission.rpc("torrent-add", filename=str(torrent), **{"download-dir": str(fresh)})
             start = time.monotonic()
             last_bytes, last_progress, last_report = 0, start, start
@@ -864,6 +948,9 @@ def main():
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
+        if args.r2_env:
+            result["r2_cleanup"] = cleanup_r2(args, r2, info_hash, len(pieces))
+            result["passed"] &= result["r2_cleanup"]
         result["engine"] = engine.finish()
         result["tracker_announces"] = tracker.exchanges
         (root / "result.json").write_text(json.dumps(result, indent=2) + "\n")
@@ -877,7 +964,8 @@ def main():
         for direction in ("transmission_to_serve", "serve_to_transmission", "transmission_to_transmission"):
             if direction in result:
                 metrics = result[direction]
-                print(f"| {direction} | {metrics['seconds']} s; {metrics['mb_per_second']} MB/s; SHA-256 matches |")
+                integrity = "; SHA-256 matches" if metrics.get("checksum_matches") else ""
+                print(f"| {direction} | {metrics['seconds']} s; {metrics['mb_per_second']} MB/s{integrity} |")
                 if metrics.get("payload_seconds") is not None:
                     print(f"| Download: observed payload counter through durable seeding | {metrics['payload_seconds']} s; {metrics['payload_mb_per_second']} MB/s (sampled) |")
         print(f"| Peak spill RSS | {result['engine']['peak_rss_mib']} MiB |")
@@ -892,6 +980,7 @@ def main():
             for temporary in list(root.rglob("runtime-tmp")):
                 shutil.rmtree(temporary)
         print(f"Artifacts: {root}")
+    return 0 if result["passed"] else 1
 
 
 if __name__ == "__main__":

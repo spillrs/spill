@@ -19,6 +19,11 @@ pub(in crate::engine) mod paths;
 pub(in crate::engine) mod seed_files;
 use paths::PayloadPaths;
 
+/// Planned final paths of data files before a destination is provisioned.
+pub fn planned_paths(meta: &OwnedMetainfo) -> io::Result<Vec<String>> {
+    Ok(DestinationBinding::new(meta, false)?.paths)
+}
+
 /// Opaque provisioned payload authority, consumed by torrent admission.
 pub(in crate::engine) struct FileStorage {
     meta: OwnedMetainfo,
@@ -51,6 +56,9 @@ impl DestinationBinding {
     }
     pub fn is_read_only(&self) -> bool {
         self.read_only
+    }
+    pub fn paths(&self) -> &[String] {
+        &self.paths
     }
     fn payload_paths(&self) -> io::Result<PayloadPaths> {
         PayloadPaths::validated(

@@ -46,6 +46,12 @@ pub enum Command {
     Inspect(crate::inspect::Arguments),
     /// Check complete local payload against a .torrent without modifying files or networking.
     Verify(crate::verify::Arguments),
+    /// Restore an exported catalog into an empty state directory with the daemon stopped.
+    RestoreCatalog {
+        snapshot: PathBuf,
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
     #[command(flatten)]
     Client(Operation),
 }
@@ -57,6 +63,9 @@ pub enum Operation {
         /// Output directory (relative paths resolve from the current directory); defaults to download_dir.
         #[arg(long)]
         output: Option<PathBuf>,
+        /// Store verified pieces in the configured S3 bucket instead of local files.
+        #[arg(long, conflicts_with = "output")]
+        remote: bool,
         /// Add paused, without starting discovery or payload I/O.
         #[arg(long)]
         paused: bool,
@@ -123,6 +132,8 @@ pub enum Operation {
         #[arg(long, required_unless_present = "download")]
         upload: Option<u64>,
     },
+    /// Export a consistent catalog snapshot to a new absolute path.
+    ExportCatalog { path: PathBuf },
     /// Stop the daemon cleanly and save progress.
     Shutdown,
 }
@@ -267,8 +278,9 @@ fn list_text(rows: &[Value]) {
             .unwrap_or(0.0);
         let peers = row["transfer"]["active_peers"].as_u64().unwrap_or(0);
         let name = clean(row["name"].as_str().unwrap_or("magnet"));
+        let tag = if row["remote"] == true { " [s3]" } else { "" };
         println!(
-            "{short:<12}  {state:<11}  {progress:>25}  {:>10}  {:>10}  {peers:>5}  {name}",
+            "{short:<12}  {state:<11}  {progress:>25}  {:>10}  {:>10}  {peers:>5}  {name}{tag}",
             human_rate(down),
             human_rate(up)
         );
@@ -312,7 +324,9 @@ fn get_text(row: &Value) {
         row["state"].as_str().unwrap_or("?"),
         row["intent"].as_str().unwrap_or("?")
     );
-    if let Some(dir) = row["output_dir"].as_str() {
+    if row["remote"] == true {
+        println!("{:<18} remote (S3)", "Storage:");
+    } else if let Some(dir) = row["output_dir"].as_str() {
         println!("{:<18} {}", "Save to:", clean(dir));
     }
     if let Some(total) = row["total_bytes"].as_u64() {
@@ -527,6 +541,7 @@ fn health_text(data: &Value) {
 fn build_add_request(
     source: String,
     output: Option<PathBuf>,
+    remote: bool,
     paused: bool,
     settings: Vec<String>,
 ) -> Result<Request, Error> {
@@ -577,6 +592,7 @@ fn build_add_request(
         magnet,
         url,
         output_dir,
+        remote,
         paused,
         settings: parse_values(settings)?,
     })
@@ -712,6 +728,7 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
         Operation::Files { .. } => "files",
         Operation::Health => "health",
         Operation::SetBandwidth { .. } => "set-bandwidth",
+        Operation::ExportCatalog { .. } => "export-catalog",
         Operation::Shutdown => "shutdown",
         _ => unreachable!("batch ops handled above"),
     };
@@ -719,9 +736,10 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
         Operation::Add {
             source,
             output,
+            remote,
             paused,
             settings,
-        } => build_add_request(source, output, paused, settings)?,
+        } => build_add_request(source, output, remote, paused, settings)?,
         Operation::Get { id } => Request::Get { id },
         Operation::Set { id, values } => Request::Set {
             id,
@@ -735,6 +753,7 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
             download_limit: download,
             upload_limit: upload,
         },
+        Operation::ExportCatalog { path } => Request::ExportCatalog { path },
         Operation::Shutdown => Request::Shutdown,
         _ => unreachable!("batch ops handled above"),
     };
@@ -780,6 +799,12 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
                             println!("{key}={value}");
                         }
                     }
+                }
+                "export-catalog" => {
+                    println!(
+                        "exported catalog to {}",
+                        response.data["path"].as_str().unwrap_or("")
+                    );
                 }
                 "shutdown" => println!("daemon stopping"),
                 _ => println!("{}", serde_json::to_string_pretty(&response.data).unwrap()),

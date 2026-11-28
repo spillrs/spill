@@ -76,7 +76,8 @@ document.documentElement.dataset.theme=localStorage.getItem('spill-theme')||(mat
 <dialog id="add-dialog" aria-labelledby="add-title"><form id="add-form"><h2 id="add-title">Add torrent</h2><p>Add a magnet link, HTTP(S) torrent URL, or .torrent file. URLs are fetched by the daemon.</p>
 <label class="field" for="magnet">Magnet link or torrent URL</label><input type="text" id="magnet" placeholder="magnet:?xt=urn:btih:… or https://…">
 <label class="upload-area" id="upload-area"><svg aria-hidden="true"><use href="#file"/></svg><span id="upload-label">Drop a .torrent file here or choose a file</span><input type="file" id="torrent-file" accept=".torrent"></label>
-<label class="field" for="output">Download location</label><input type="text" id="output" placeholder="Daemon default (or absolute path)">
+<label class="field" for="output" id="output-label">Download location</label><input type="text" id="output" placeholder="Daemon default (or absolute path)">
+<div class="options" id="remote-storage-option" hidden><label><input type="checkbox" id="use-remote"> Store pieces in remote S3 bucket</label></div>
 <div class="options"><label><input type="checkbox" id="start-now" checked> Start immediately</label></div>
 <div class="options"><label><input type="checkbox" id="allow-trackers"> Trackers</label><label><input type="checkbox" id="allow-dht"> DHT</label><label><input type="checkbox" id="allow-pex"> PEX</label><label><input type="checkbox" id="allow-web"> Web seeds</label></div>
 <p class="telemetry-note">Discovery follows daemon policy. Unresolved magnets may disclose their hash before privacy is known.</p>

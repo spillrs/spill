@@ -6,8 +6,8 @@ S3-compatible bucket instead of local payload files, using its built-in HTTPS
 
 Remote storage is designed for downloading and seeding large payloads without
 holding them on local disk. Objects store raw piece bytes—not reconstructed
-torrent files—so they are meant to be served through spill rather than read
-directly as extracted files from the bucket.
+torrent files—so to materialize the actual files onto a local filesystem, use
+[`spill extract`](#extracting-to-local-files).
 
 ## How it works
 
@@ -114,6 +114,34 @@ path_style = false
   host/cgroup memory (capped at 512 MiB, or 96 MiB if memory cannot be
   detected). Increase `assembly_bytes` if you need to add remote torrents with
   larger piece sizes.
+
+## Extracting to local files
+
+To download and reconstruct a complete remote torrent's files onto a local
+filesystem directly from the bucket (without running a second BitTorrent
+client):
+
+```sh
+# Against the default catalog without a config file (reads endpoint/bucket/prefix/guard from SQLite):
+spill extract ID --output ./downloads --region auto --path-style
+
+# Or using your existing daemon config (reuses region, path_style, ca_bundle, and state_dir):
+spill extract ID --config ~/.config/spill/spill.toml --output ./downloads
+
+# Or on another machine from an exported catalog snapshot (no daemon or config needed):
+spill extract ID --catalog snapshot.sqlite --output ./downloads --region auto --path-style
+```
+
+`spill extract` accepts the torrent's full ID, hash alias, or unambiguous
+prefix, supplies S3 credentials from the same `AWS_*` environment variables,
+validates the destination binding and piece guards (`If-Match` / `versionId`),
+verifies every piece's cryptographic hash, and writes files using spill's
+sanitized local paths without overwriting existing files. When `--config` is
+omitted, `--region` defaults to `AWS_REGION` / `AWS_DEFAULT_REGION` (pass
+`--path-style` for path-style providers such as R2, and `--ca-bundle` if using
+a custom CA). On error or `Ctrl-C`, partial files created by the run are
+removed. Pass `--json` for structured output (`id`, `name`, `output_dir`,
+`pieces`, `total_bytes`).
 
 ## Backup, restore, and limits
 

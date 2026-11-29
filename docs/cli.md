@@ -5,6 +5,7 @@ spill [--socket PATH] serve [--config PATH] [--check] [OPTIONS]
 spill [--json] create [OPTIONS] TARGET
 spill [--json] inspect SOURCE
 spill [--json] verify FILE.torrent --path DIR
+spill [--json] extract ID --output DIR [--config PATH] [--catalog PATH] [--region REGION] [--path-style]
 spill [--socket PATH] [--json] COMMAND
 spill --version
 ```
@@ -89,6 +90,7 @@ IDs; `list` text mode displays a 12-character prefix for compact columns.
 | `create TARGET [OPTIONS]` | Create a v1, v2 or hybrid `.torrent` from a file or directory, without a daemon. See [Creating torrents](#creating-torrents). |
 | `inspect SOURCE` | Inspect a local `.torrent`, a quoted magnet link, or `-` for metainfo on stdin, without a daemon or network access. Prints a summary in text mode or full JSON with `--json`. See [Inspecting torrents and magnets](#inspecting-torrents-and-magnets). |
 | `verify FILE.torrent --path DIR` | Read-only, offline check of complete payload (`--output` is accepted as an alias for `--path`). Stops at the first failure. See [Verifying local payload](#verifying-local-payload). |
+| `extract ID --output DIR [--config PATH] [--catalog PATH] [--region REGION] [--path-style]` | Download every verified piece of a complete remote S3 torrent from the bucket into local files beneath `DIR`, verifying object guards and piece hashes. Reads endpoint, bucket, prefix, and guard mode from the catalog (`--config` is optional; pass `--region` or set `AWS_REGION` when omitting it). Works offline against an exported `--catalog` snapshot or read-only against the live catalog. See [Remote S3 storage](remote-storage.md#extracting-to-local-files). |
 | `restore-catalog SNAPSHOT --state-dir DIR` | Restore an exported catalog snapshot into an empty state directory with the daemon stopped. See [Catalog backup and restore](#catalog-backup-and-restore). |
 
 ## Catalog backup and restore

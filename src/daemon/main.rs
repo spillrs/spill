@@ -5,6 +5,7 @@ mod config;
 mod control;
 mod create;
 mod encoding;
+mod extract;
 #[path = "../http.rs"]
 mod http;
 mod inspect;
@@ -115,6 +116,21 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            cli::Command::Extract(args) => match extract::run(&args, cli.json).await {
+                Ok(()) => 0,
+                Err(error) => {
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        130
+                    } else {
+                        eprintln!("{error}");
+                        match error.kind() {
+                            io::ErrorKind::InvalidInput => 2,
+                            io::ErrorKind::NotFound => 3,
+                            _ => 1,
+                        }
+                    }
+                }
+            },
             cli::Command::Client(command) => match cli::run(command, cli.socket, cli.json).await {
                 Ok(()) => 0,
                 Err(cli::Error::Interrupted) => 130,

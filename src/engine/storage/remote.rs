@@ -88,6 +88,185 @@ impl RemoteDestination {
         }
         Ok(())
     }
+
+    /// Download every verified piece of a complete remote torrent from S3 into
+    /// local files beneath `output_dir`, checking object guards and piece hashes.
+    ///
+    /// Fails without overwriting existing files. On error or cancellation,
+    /// removes any files created during this call.
+    pub async fn extract(
+        self,
+        meta: &OwnedMetainfo,
+        output_dir: &std::path::Path,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+        mut on_piece: impl FnMut(u32, u32) + Send,
+    ) -> io::Result<()> {
+        let count = meta.layout().piece_count();
+        let remote = Remote::new(self, meta);
+        let mut load_job = None;
+        let verified = remote.load(count, &mut load_job).await?;
+        let have = verified.iter().map(|b| b.count_ones()).sum::<u32>();
+        if have != count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("remote torrent is incomplete ({have}/{count} verified pieces)"),
+            ));
+        }
+        if *cancel.borrow() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        std::fs::create_dir_all(output_dir)?;
+        let root = std::fs::File::open(output_dir)?;
+        let create_meta = meta.clone();
+        let storage = tokio::task::spawn_blocking(move || {
+            crate::engine::provisioning::create(root, &create_meta, |_| Ok(()), || false)
+        })
+        .await
+        .map_err(io::Error::other)??;
+        let binding = storage.binding().clone();
+        let storage = Arc::new(storage);
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(*cancel.borrow());
+        let mut in_flight = tokio::task::JoinSet::<io::Result<u32>>::new();
+        let result: io::Result<()> = async {
+            let mut files = crate::engine::core::file_progress::FileProgress::new(
+                meta,
+                &vec![0u8; count.div_ceil(8) as usize],
+            );
+            let initial_complete = files.complete();
+            if !initial_complete.is_empty() {
+                let target = Arc::clone(&storage);
+                tokio::task::spawn_blocking(move || {
+                    for file in initial_complete {
+                        target.finish_file(file)?;
+                    }
+                    Ok::<(), io::Error>(())
+                })
+                .await
+                .map_err(io::Error::other)??;
+            }
+            let piece_len = u64::from(meta.layout().piece_length())
+                .min(meta.layout().total_length())
+                .max(1);
+            let concurrency = (u64::from(remote.destination.storage.assembly().bytes) / piece_len)
+                .clamp(1, 16) as usize;
+            let mut next_piece = 0u32;
+            let mut done = 0u32;
+            loop {
+                while next_piece < count && in_flight.len() < concurrency && !*stop_rx.borrow() {
+                    let index = next_piece;
+                    next_piece += 1;
+                    let data_end = meta.layout().piece_data_end(index).expect("piece extent");
+                    if data_end == 0 {
+                        let finished_files = files.changed(meta, index);
+                        if !finished_files.is_empty() {
+                            let target = Arc::clone(&storage);
+                            tokio::task::spawn_blocking(move || {
+                                for file in finished_files {
+                                    target.finish_file(file)?;
+                                }
+                                Ok::<(), io::Error>(())
+                            })
+                            .await
+                            .map_err(io::Error::other)??;
+                        }
+                        done += 1;
+                        on_piece(done, count);
+                        continue;
+                    }
+                    let range = meta.layout().piece_range(index).expect("piece");
+                    let full_len = range.end - range.start;
+                    let get = remote.read(index, 0, data_end, data_end, false, stop_rx.clone());
+                    let target = Arc::clone(&storage);
+                    let piece_meta = meta.clone();
+                    let stop = stop_rx.clone();
+                    in_flight.spawn(async move {
+                        let bytes = get.await?;
+                        if *stop.borrow() {
+                            return Err(io::Error::from(io::ErrorKind::Interrupted));
+                        }
+                        tokio::task::spawn_blocking(move || {
+                            if !verify_piece(&piece_meta, index, &bytes, full_len)? {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!("S3 piece {index} failed hash verification"),
+                                ));
+                            }
+                            let block = crate::engine::core::SharedBlock::from_shared(
+                                Arc::new(bytes),
+                                0..data_end as usize,
+                            );
+                            target.write_batch(vec![(index, 0, block)])?;
+                            Ok(index)
+                        })
+                        .await
+                        .map_err(io::Error::other)?
+                    });
+                }
+                if in_flight.is_empty() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel.wait_for(|&c| c), if !*stop_rx.borrow() => {
+                        stop_tx.send_replace(true);
+                        return Err(io::Error::from(io::ErrorKind::Interrupted));
+                    }
+                    Some(finished) = in_flight.join_next() => {
+                        let index = finished.map_err(io::Error::other)??;
+                        let finished_files = files.changed(meta, index);
+                        if !finished_files.is_empty() {
+                            let target = Arc::clone(&storage);
+                            tokio::task::spawn_blocking(move || {
+                                for file in finished_files {
+                                    target.finish_file(file)?;
+                                }
+                                Ok::<(), io::Error>(())
+                            })
+                            .await
+                            .map_err(io::Error::other)??;
+                        }
+                        done += 1;
+                        on_piece(done, count);
+                    }
+                }
+            }
+            let target = Arc::clone(&storage);
+            tokio::task::spawn_blocking(move || target.sync_data())
+                .await
+                .map_err(io::Error::other)??;
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            stop_tx.send_replace(true);
+            while in_flight.join_next().await.is_some() {}
+        }
+        drop(storage);
+        if result.is_err() {
+            let dir = output_dir.to_path_buf();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::engine::provisioning::remove(&dir, &binding)
+            })
+            .await;
+        }
+        result
+    }
+}
+
+fn verify_piece(meta: &OwnedMetainfo, index: u32, data: &[u8], full_len: u64) -> io::Result<bool> {
+    const ZERO: [u8; 16_384] = [0; 16_384];
+    let mut hasher = crate::protocol::metainfo::hash::PieceHasher::new(meta, index);
+    hasher.update(data);
+    let mut padding = full_len - data.len() as u64;
+    while padding != 0 {
+        let take = padding.min(ZERO.len() as u64) as usize;
+        hasher.update(&ZERO[..take]);
+        padding -= take as u64;
+    }
+    hasher
+        .finish()
+        .map(|(passed, _)| passed)
+        .map_err(|error| crate::engine::profile::AdmissionError::Metainfo(error).into())
 }
 
 pub(in crate::engine) struct Remote {

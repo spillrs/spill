@@ -76,6 +76,8 @@ pub enum Command {
         #[arg(long)]
         state_dir: PathBuf,
     },
+    /// Extract a complete remote S3 torrent from the bucket into local files.
+    Extract(crate::extract::Arguments),
     #[command(flatten)]
     Client(Operation),
 }

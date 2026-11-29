@@ -81,42 +81,65 @@ impl Config {
 
     pub fn open(&self) -> io::Result<ObjectStorage> {
         self.validate()?;
-        let required = |key| {
-            env::var(key)
-                .ok()
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("set {key} for remote storage"),
-                    )
-                })
-        };
-        let credentials = Credentials::new(
-            required("AWS_ACCESS_KEY_ID")?,
-            required("AWS_SECRET_ACCESS_KEY")?,
-            env::var("AWS_SESSION_TOKEN").ok(),
-        );
         let endpoint = self
             .endpoint
             .parse()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid S3 endpoint"))?;
-        let client = ObjectStorage::new(
+        open_client(
             endpoint,
             self.region.clone(),
             self.bucket.clone(),
             self.path_style,
-            credentials,
-            self.ca_bundle.as_ref().map(fs::read).transpose()?,
+            self.ca_bundle.as_deref(),
             self.guard,
-        )?;
-        let assembly_bytes = self.assembly_bytes.unwrap_or_else(default_assembly_bytes);
-        let client = client.with_assembly_bytes(assembly_bytes)?;
-        tracing::info!(assembly_bytes, "remote_assembly_budget");
-        match self.read_window {
-            Some(window) => client.with_read_window(window),
-            None => Ok(client),
-        }
+            self.assembly_bytes,
+            self.read_window,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn open_client(
+    endpoint: url::Url,
+    region: String,
+    bucket: String,
+    path_style: bool,
+    ca_bundle: Option<&std::path::Path>,
+    guard: GuardMode,
+    assembly_bytes: Option<u32>,
+    read_window: Option<usize>,
+) -> io::Result<ObjectStorage> {
+    let required = |key| {
+        env::var(key)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("set {key} for remote storage"),
+                )
+            })
+    };
+    let credentials = Credentials::new(
+        required("AWS_ACCESS_KEY_ID")?,
+        required("AWS_SECRET_ACCESS_KEY")?,
+        env::var("AWS_SESSION_TOKEN").ok(),
+    );
+    let client = ObjectStorage::new(
+        endpoint,
+        region,
+        bucket,
+        path_style,
+        credentials,
+        ca_bundle.map(fs::read).transpose()?,
+        guard,
+    )?;
+    let assembly_bytes = assembly_bytes.unwrap_or_else(default_assembly_bytes);
+    let client = client.with_assembly_bytes(assembly_bytes)?;
+    tracing::info!(assembly_bytes, "remote_assembly_budget");
+    match read_window {
+        Some(window) => client.with_read_window(window),
+        None => Ok(client),
     }
 }
 

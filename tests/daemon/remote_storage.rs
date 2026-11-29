@@ -165,6 +165,43 @@ async fn restore_and_seed_from_exported_catalog() {
         b"GET bytes=1-2\nGET bytes=1-2\n"
     );
     assert_s3(&daemon, id, "get", 2, 2, 1).await;
+    // Extract without --config, reading endpoint/bucket/prefix/guard directly from the snapshot.
+    let extracted = restored.0.join("extracted");
+    let extract_out = Command::new(BIN)
+        .args(["--json", "extract", &id[..12], "--catalog"])
+        .arg(&snapshot)
+        .arg("--output")
+        .arg(&extracted)
+        .args(["--region", "us-east-1", "--path-style", "--ca-bundle"])
+        .arg(env::var("AWS_CA_BUNDLE").unwrap())
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        extract_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&extract_out.stderr)
+    );
+    let extract_json: serde_json::Value = serde_json::from_slice(&extract_out.stdout).unwrap();
+    assert_eq!(extract_json["id"], id);
+    assert_eq!(extract_json["pieces"], 2);
+    assert_eq!(extract_json["total_bytes"], (PIECE + TAIL) as u64);
+    let extracted_bytes = fs::read(extracted.join("remote-test")).unwrap();
+    assert_eq!(extracted_bytes.len(), PIECE + TAIL);
+    assert_eq!(&extracted_bytes[..PIECE], data.as_slice());
+    assert_eq!(&extracted_bytes[PIECE..], other.as_slice());
+    // Refuses to overwrite existing extracted files (also exercises --config path).
+    let again = Command::new(BIN)
+        .args(["extract", &id[..12], "--config"])
+        .arg(restored.0.join("config.toml"))
+        .arg("--catalog")
+        .arg(&snapshot)
+        .arg("--output")
+        .arg(&extracted)
+        .output()
+        .await
+        .unwrap();
+    assert!(!again.status.success());
     daemon.call(json!({"op":"remove","id":id})).await;
     daemon.stop().await;
     let db = rusqlite::Connection::open(restored.0.join("state/catalog.sqlite")).unwrap();

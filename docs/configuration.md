@@ -91,7 +91,9 @@ HTTPS origin; `prefix` must be dedicated to spill.
 
 Permanent S3 errors (HTTP `401`/`403`, `404`, `412`, or binding mismatch) pause
 the torrent with `last_error` instead of retrying indefinitely. Keep regular
-backups with [`spill export-catalog`](cli.md#catalog-backup-and-restore).
+backups with [`spill export-catalog`](cli.md#catalog-backup-and-restore). See
+[Remote S3 storage](remote-storage.md) for provider examples, caching, and
+operational details.
 
 The default DHT routers are `dht.libtorrent.org:25401`,
 `dht.transmissionbt.com:6881`, `router.bittorrent.com:6881` and

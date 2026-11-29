@@ -13,6 +13,7 @@
 # How spill behaves
 
 - [Torrents](torrents.md)
+- [Remote S3 storage](remote-storage.md)
 - [v2 and hybrid torrents](v2.md)
 - [Networking](networking.md)
 - [Private trackers](private-trackers.md)

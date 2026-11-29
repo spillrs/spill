@@ -33,10 +33,13 @@ catalog is required.
 - Select files and priorities, limit transfer rates, and configure daemon seeding
   goals.
 - Recover verified progress after restarts using checkpoints and file fingerprints.
+- Optionally store and seed verified pieces directly in an S3-compatible bucket
+  ([Remote S3 storage](remote-storage.md)).
 - Share one peer port over TCP and UDP, with optional NAT-PMP or UPnP mapping.
 
-Read [Torrents](torrents.md), [Networking](networking.md), and
-[Private trackers](private-trackers.md) for exact behavior.
+Read [Torrents](torrents.md), [Remote S3 storage](remote-storage.md),
+[Networking](networking.md), and [Private trackers](private-trackers.md) for
+exact behavior.
 [Limits and performance](limits.md) documents resource bounds and measured workloads.
 
 ## Scope

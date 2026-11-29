@@ -49,6 +49,7 @@ const filters = [
 ];
 const nameCollator = new Intl.Collator(undefined, {numeric: true, sensitivity: 'base'});
 let torrents = [], torrentsById = new Map(), selected = new Set(), lastClickedId = null, focused = null;
+let focusedDetail = null, detailRequest = 0;
 const rowCache = new Map();
 let searchTimer = null;
 let filter = filters.some(f => f[0] === localStorage.getItem('spill-filter')) ? localStorage.getItem('spill-filter') : 'all';
@@ -64,6 +65,10 @@ function resetFiles() {
   fileCache = null; fileError = ''; fileLoading = null;
   fileOffset = 0; fileUpdated = 0; fileRequest++;
   pendingPriorities.clear();
+}
+function resetDetail() {
+  focusedDetail = null;
+  detailRequest++;
 }
 const matches = (t, key) => {
   if (key === 'all') return true;
@@ -166,11 +171,30 @@ function transferRow(row) {
     down, up:row.transfer?.upload_bytes_per_second || 0, peers:row.transfer?.active_peers || 0,
     etaSeconds, eta:Number.isFinite(etaSeconds) ? duration(1000 * etaSeconds) : '—'};
 }
+async function refreshDetail() {
+  const id = focused;
+  if (!id || !online) return;
+  const req = ++detailRequest;
+  try {
+    const value = await api('get', {id});
+    if (focused === id && req === detailRequest) {
+      focusedDetail = transferRow(value);
+      renderDetail();
+    }
+  } catch (error) {
+    if (error.auth) connection(false, error.message, true);
+  }
+}
 function refresh() {
   if (refreshPromise) return refreshPromise;
   refreshPromise = (async () => {
     try {
-      const value = await api('status');
+      const detailId = focused;
+      const detailReq = detailId ? ++detailRequest : 0;
+      const [value, detail] = await Promise.all([
+        api('status', {summary: true}),
+        detailId ? api('get', {id: detailId}).catch(e => { if (e.auth) throw e; return null; }) : Promise.resolve(null),
+      ]);
       initialized = true;
       health = value.health;
       lastUpdated = new Date();
@@ -178,7 +202,10 @@ function refresh() {
       torrents = value.torrents.map(transferRow);
       torrentsById = new Map(torrents.map(t => [t.id, t]));
       selected = new Set([...selected].filter(id => torrentsById.has(id)));
-      if (!torrentsById.has(focused)) { focused = null; resetFiles(); }
+      if (!torrentsById.has(focused)) { focused = null; resetFiles(); resetDetail(); }
+      else if (detail && focused === detailId && detailReq === detailRequest) {
+        focusedDetail = transferRow(detail);
+      }
       connection(true);
     } catch (error) {
       initialized = true;
@@ -397,7 +424,8 @@ function renderHealth() {
 $('#daemon-button').onclick = () => { renderHealth(); $('#daemon-dialog').showModal(); };
 $('#close-daemon').onclick = () => $('#daemon-dialog').close();
 function renderDetail() {
-  const t = torrents.find(t => t.id === focused);
+  const hasDetail = focusedDetail && focusedDetail.id === focused;
+  const t = hasDetail ? focusedDetail : torrentsById.get(focused);
   if (!t) { $('#inspector').hidden = true; return; }
   if (tab === 'overview') replaceContent($('#detail-body'), renderOverview(t));
   else if (tab === 'files') {
@@ -413,6 +441,7 @@ function renderDetail() {
   }
   else {
     if (!online) { replaceContent($('#detail-body'), telemetryNote('Disconnected. Live telemetry is unavailable.')); return; }
+    if (!hasDetail) { replaceContent($('#detail-body'), telemetryNote('Loading telemetry…')); return; }
     replaceContent($('#detail-body'), tab === 'peers' ? renderPeerTelemetry(t) : renderSourceTelemetry(t));
   }
 }
@@ -468,15 +497,17 @@ $('#torrents').onclick = e => {
   const row = e.target.closest('tr'); if (!row) return;
   const id = row.dataset.id;
   if (e.target.matches('[data-check]')) {
+    let changed = false;
     if (e.target.checked) {
       selected.add(id);
-      if (focused !== id) resetFiles();
+      if (focused !== id) { resetFiles(); resetDetail(); changed = true; }
       focused = id; $('#inspector').hidden = false;
     } else {
       selected.delete(id);
     }
     lastClickedId = id;
     render();
+    if (changed) void refreshDetail();
     return;
   }
   const rows = visible().map(t => t.id);
@@ -490,8 +521,10 @@ $('#torrents').onclick = e => {
     selected = new Set([id]);
   }
   lastClickedId = id;
-  if (focused !== id) resetFiles();
+  const changed = focused !== id;
+  if (changed) { resetFiles(); resetDetail(); }
   focused = id; $('#inspector').hidden = false; render();
+  if (changed) void refreshDetail();
 };
 $('#torrents').onkeydown = e => {
   if (!e.target.matches('tr')) return;
@@ -594,7 +627,7 @@ $('#detail-body').onchange = e => {
     });
   }
 };
-$('#close-detail').onclick = () => { focused = null; resetFiles(); $('#inspector').hidden = true; };
+$('#close-detail').onclick = () => { focused = null; resetFiles(); resetDetail(); $('#inspector').hidden = true; };
 ['pause','resume','recheck','reannounce'].forEach(op => $('#'+op+'-button').onclick = () => action(op));
 function syncAddStorage() {
   const remote = addDefaults.remote_storage && $('#use-remote').checked;
@@ -691,7 +724,7 @@ $('#add-form').onsubmit = e => {
       submit.disabled = false;
       submit.textContent = 'Add torrent';
     }
-    selected = new Set([result.id]); focused = result.id; resetFiles(); filter = 'all'; localStorage.setItem('spill-filter', 'all'); query = ''; $('#search').value = '';
+    selected = new Set([result.id]); focused = result.id; resetFiles(); resetDetail(); filter = 'all'; localStorage.setItem('spill-filter', 'all'); query = ''; $('#search').value = '';
     $('#inspector').hidden = false; $('#add-dialog').close();
     notify('Torrent added.');
   }, '#add-error');
@@ -712,7 +745,7 @@ rangeControls.forEach(([id,max]) => {
 });
 let seedingId = null;
 $('#seeding-button').onclick = () => {
-  const t = torrents.find(t => t.id === focused);
+  const t = torrentsById.get(focused);
   if (!t) return;
   seedingId = t.id;
   showDialogError('#seeding-error', '');
@@ -752,7 +785,7 @@ function openLimits(torrent) {
 }
 $('#open-session-limits').onclick = () => openLimits();
 $('#limits-button').onclick = () => {
-  const torrent = torrents.find(t => t.id === focused);
+  const torrent = torrentsById.get(focused);
   if (torrent) openLimits(torrent);
 };
 $('#cancel-limits').onclick = () => $('#limits-dialog').close();

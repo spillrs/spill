@@ -205,7 +205,7 @@ impl Supervisor {
         self.db.delete(id).map_err(io_error)?;
         Ok(deleted)
     }
-    pub fn view(&self, row: &Row) -> Value {
+    pub fn view(&self, row: &Row, summary: bool) -> Value {
         let running = self.running.get(&row.id);
         let snapshot = running.map(|r| (r.handle.snapshot(), r.recheck));
         let (phase, status) = snapshot
@@ -246,7 +246,11 @@ impl Supervisor {
         let acquisition = snapshot.as_ref().map(|(snap, _)| &snap.progress);
         let meta = row.meta().ok();
         let counters = running.map_or(&row.checkpoint.counters, |r| &r.counters);
-        let transfer = status.map(crate::observation::transfer);
+        let transfer = status.map(if summary {
+            crate::observation::transfer_summary
+        } else {
+            crate::observation::transfer
+        });
         let tracker_message = status
             .as_ref()
             .and_then(|s| s.diagnostics.as_ref())

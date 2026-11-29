@@ -61,6 +61,9 @@ pub(super) struct Observer {
     sampled: Instant,
     downloaded: u64,
     uploaded: u64,
+    diagnostics_dirty: bool,
+    last_diagnostics: Option<Instant>,
+    tracker_exchanges: u64,
 }
 impl Drop for Observer {
     fn drop(&mut self) {
@@ -82,7 +85,13 @@ impl Observer {
             sampled: Instant::now(),
             downloaded: 0,
             uploaded: 0,
+            diagnostics_dirty: true,
+            last_diagnostics: None,
+            tracker_exchanges: 0,
         }
+    }
+    pub(super) fn mark_diagnostics_dirty(&mut self) {
+        self.diagnostics_dirty = true;
     }
     pub(super) fn retain_peers(&mut self, transfer: &Shell) {
         self.endpoints.retain(|id, _| transfer.has_peer(*id));
@@ -99,6 +108,7 @@ impl Observer {
     }
     pub(super) fn remember(&mut self, id: ConnectionId, peer: Peer) {
         self.endpoints.insert(id, peer);
+        self.diagnostics_dirty = true;
     }
     fn retransmits(&self) -> u64 {
         self.closed_retransmits
@@ -118,6 +128,7 @@ impl Observer {
         match event {
             Event::Complete => {
                 self.seeding_since.get_or_insert_with(Instant::now);
+                self.diagnostics_dirty = true;
                 status.send_modify(|s| {
                     s.progress.completed = true;
                     s.progress.phase = TorrentPhase::Seeding;
@@ -137,6 +148,7 @@ impl Observer {
                 trace!(?connection, index, begin, length, "block_accepted");
             }
             Event::PeerClosed { connection, result } => {
+                self.diagnostics_dirty = true;
                 if let Some(peer) = self.endpoints.remove(&connection) {
                     if let Some(n) = peer.retransmits {
                         self.closed_retransmits += n.load(Ordering::Relaxed);
@@ -230,7 +242,19 @@ impl Observer {
         self.sampled = Instant::now();
         self.downloaded = p.received_payload_bytes;
         self.uploaded = uploaded;
-        let diagnostics = if status.borrow().diagnostics.is_some() {
+        let tracker_exchanges: u64 = discovery.announces.iter().map(|a| a.exchanges()).sum();
+        let rebuild_diagnostics = status.borrow().diagnostics.is_some()
+            && (self.diagnostics_dirty
+                || tracker_exchanges != self.tracker_exchanges
+                || !self.endpoints.is_empty()
+                || self.seeding_since.is_none()
+                || self
+                    .last_diagnostics
+                    .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(30)));
+        let diagnostics = if rebuild_diagnostics {
+            self.diagnostics_dirty = false;
+            self.tracker_exchanges = tracker_exchanges;
+            self.last_diagnostics = Some(Instant::now());
             let peers = transfer
                 .peer_diagnostics()
                 .filter_map(|detail| {
@@ -314,7 +338,9 @@ impl Observer {
             if let Some(duration) = seeding_duration {
                 s.progress.seeding_duration = duration;
             }
-            s.diagnostics = diagnostics;
+            if let Some(diagnostics) = diagnostics {
+                s.diagnostics = Some(diagnostics);
+            }
             apply_progress(&p, &mut s.progress);
             s.progress.total_bytes = p.total_bytes;
             s.progress.uploaded_bytes = uploaded;

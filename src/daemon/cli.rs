@@ -745,8 +745,8 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
             id,
             values: parse_values(values)?,
         },
-        Operation::List { .. } => Request::List,
-        Operation::Status => Request::Status,
+        Operation::List { .. } => Request::List { summary: !json },
+        Operation::Status => Request::Status { summary: !json },
         Operation::Files { id } => Request::Files { id },
         Operation::Health => Request::Health,
         Operation::SetBandwidth { download, upload } => Request::SetBandwidth {

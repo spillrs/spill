@@ -109,7 +109,9 @@ curl -s http://127.0.0.1:8080/api \
 
 Operations: `add` (magnets or torrent URLs), `get`, `set`, `list`, `status`,
 `files`, `pause`, `resume`, `recheck`, `reannounce`, `remove`, `health`,
-`set_bandwidth`, `shutdown`.
+`set_bandwidth`, `shutdown`. `list` and `status` accept optional `"summary": true`
+to omit per-peer, tracker, DHT, web-seed, and storage arrays (the web UI polls
+`status` with `"summary": true` and fetches `get` for the focused torrent).
 
 For `set_bandwidth`, send at least one of `download_limit` or `upload_limit`,
 for example `{"op":"set_bandwidth","upload_limit":1048576}`. Rates are

@@ -123,6 +123,7 @@ async fn serve(
         }
         if discovery_dirty {
             admission::prepare_discovery(progress, transfer, network, options)?;
+            progress.mark_diagnostics_dirty();
             discovery_dirty = false;
         }
         admission.prepare_dials(transfer, network, options)?;

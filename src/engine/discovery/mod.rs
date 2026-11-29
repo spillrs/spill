@@ -345,6 +345,12 @@ impl Announcer {
         }
         earliest.unwrap_or_else(|| Instant::now() + Duration::from_secs(60))
     }
+    pub(in crate::engine) fn exchanges(&self) -> u64 {
+        self.trackers
+            .iter()
+            .map(|t| u64::from(t.status.exchanges))
+            .sum()
+    }
     pub(in crate::engine) fn snapshots(&self) -> Vec<TrackerStatus> {
         let selected = if self.private {
             self.selected

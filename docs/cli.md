@@ -455,8 +455,12 @@ Supported `op` values: `add`, `get`, `set`, `list`, `status`, `files`, `pause`,
 `shutdown`.
 
 Requests use `op` plus the same fields as the commands (`id`, `values`,
-`delete_payload`, `magnet`, `url`, `output_dir`, `paused`, `settings`, or
-`download_limit`/`upload_limit` for `set_bandwidth`). For `add`, `metainfo` is the
+`delete_payload`, `magnet`, `url`, `output_dir`, `paused`, `settings`,
+`summary` on `list`/`status`, or
+`download_limit`/`upload_limit` for `set_bandwidth`). Setting `"summary": true`
+on `list` or `status` omits per-peer, tracker, DHT, web-seed, and storage
+telemetry arrays while keeping progress, rates, active peer counts, and
+warnings. For `add`, `metainfo` is the
 `.torrent` file as a standard base64 string (at most 16 MiB decoded); give
 exactly one of `metainfo`, `magnet`, or `url`. Optional `settings` is an object
 of per-torrent overrides merged with daemon defaults; `paused` defaults to false.

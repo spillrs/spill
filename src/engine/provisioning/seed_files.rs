@@ -1,12 +1,12 @@
 //! Session-wide file handles for verified, immutable seed payloads.
 use super::paths::PayloadPaths;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs::{File, Metadata},
     io,
     os::unix::fs::{FileExt, MetadataExt},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -18,6 +18,20 @@ const FILES_PER_SHARD: usize = 16;
 pub(in crate::engine) struct Pool {
     next_seed: AtomicU64,
     shards: [Mutex<VecDeque<Entry>>; SHARDS],
+    roots: Mutex<HashMap<(u64, u64), Weak<File>>>,
+}
+impl Pool {
+    fn share_root(&self, root: File) -> io::Result<Arc<File>> {
+        let meta = root.metadata()?;
+        let key = (meta.dev(), meta.ino());
+        let mut roots = self.roots.lock().unwrap();
+        if let Some(shared) = roots.get(&key).and_then(Weak::upgrade) {
+            return Ok(shared);
+        }
+        let shared = Arc::new(root);
+        roots.insert(key, Arc::downgrade(&shared));
+        Ok(shared)
+    }
 }
 struct Entry {
     key: (u64, usize),
@@ -47,7 +61,7 @@ impl Identity {
 pub(super) struct SeedFiles {
     pool: Arc<Pool>,
     seed: u64,
-    root: File,
+    root: Arc<File>,
     paths: PayloadPaths,
     pub(super) identities: Vec<Option<Identity>>,
 }
@@ -57,15 +71,16 @@ impl SeedFiles {
         root: File,
         paths: PayloadPaths,
         identities: Vec<Option<Identity>>,
-    ) -> Self {
+    ) -> io::Result<Self> {
+        let root = pool.share_root(root)?;
         let seed = pool.next_seed.fetch_add(1, Ordering::Relaxed);
-        Self {
+        Ok(Self {
             pool,
             seed,
             root,
             paths,
             identities,
-        }
+        })
     }
     pub(super) fn read(&self, index: usize, bytes: &mut [u8], offset: u64) -> io::Result<()> {
         let Some(identity) = self.identities[index] else {
@@ -105,6 +120,13 @@ impl Drop for SeedFiles {
                 .lock()
                 .unwrap()
                 .retain(|entry| entry.key.0 != self.seed);
+        }
+        if Arc::strong_count(&self.root) == 1 {
+            self.pool
+                .roots
+                .lock()
+                .unwrap()
+                .retain(|_, weak| weak.strong_count() > 0);
         }
     }
 }

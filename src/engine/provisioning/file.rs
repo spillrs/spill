@@ -115,7 +115,7 @@ impl FileStorage {
             files.payload_root.take().expect("seed root"),
             files.paths.take().expect("seed paths"),
             identities,
-        ));
+        )?);
         for entry in &mut files.entries {
             entry.file = None;
         }

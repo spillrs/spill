@@ -17,6 +17,15 @@ pub fn phase(status: &TorrentStatus, recheck: bool) -> &'static str {
     }
 }
 
+pub fn transfer_summary(s: &TorrentStatus) -> Value {
+    json!({"ready":s.progress.ready,"completed":s.progress.completed,
+        "metadata_error":s.diagnostics.as_ref().and_then(|d|d.metadata_error.as_ref()),
+        "active_peers":s.progress.active_peers,"downloaded_bytes":s.progress.downloaded_bytes,
+        "uploaded_bytes":s.progress.uploaded_bytes,
+        "hash_failed_bytes":s.progress.hash_failed_bytes,"hash_failed_pieces":s.progress.hash_failed_pieces,
+        "download_bytes_per_second":s.progress.download_bytes_per_second,"upload_bytes_per_second":s.progress.upload_bytes_per_second})
+}
+
 pub fn transfer(s: &TorrentStatus) -> Value {
     let peers: Vec<_> = s
         .diagnostics

@@ -81,10 +81,13 @@ when the connection closes or disables PEX.
 ## Resource use
 
 - **Memory**: each running torrent reserves `write_queue_bytes` (16 MiB by default)
-  for queued writes. Uploads rely on the OS file cache. In-flight blocks and peer
-  buffers are additional; the reservation is not a process memory limit.
+  for queued writes. Local uploads rely on the OS file cache; remote S3 storage
+  adds a shared 64 MiB read cache of 512 KiB chunks with in-flight request
+  coalescing. In-flight blocks and peer buffers are additional; the reservation
+  is not a process memory limit.
 - **Open files**: fully verified, completed seeds share a pool of up to 512 open
-  payload files per session, plus a directory handle per seed. Initial verification
+  payload files per session, plus one shared directory handle per distinct output
+  root. Initial verification
   and recovery still open the payload files together, and active downloads keep
   their files open until complete. These paths can use about 100,000 descriptors for a torrent
   with 100,000 files. The daemon raises its soft descriptor limit at startup on

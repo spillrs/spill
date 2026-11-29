@@ -28,6 +28,9 @@ const PUT_TIMEOUT: Duration = Duration::from_secs(60);
 const GET_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const GUARD_CACHE_CAPACITY: usize = 65_536;
+const READ_CHUNK_BYTES: u32 = 512 * 1024;
+const READ_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const READ_CACHE_MAX_ENTRIES: usize = 4096;
 
 #[derive(Default)]
 struct GuardCache {
@@ -99,10 +102,130 @@ pub enum GuardMode {
     Version,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ReadGuard {
     Etag(String),
     Version(String),
+}
+
+#[derive(Clone, Eq, PartialEq, Hash)]
+struct ChunkKey {
+    key: String,
+    guard: ReadGuard,
+    offset: u32,
+}
+
+#[derive(Clone)]
+enum FlightResult {
+    Ok(Arc<[u8]>),
+    Err(io::ErrorKind, String),
+    Cancelled,
+}
+
+#[derive(Default)]
+struct ReadCache {
+    entries: HashMap<ChunkKey, (Arc<[u8]>, u64)>,
+    order: VecDeque<(ChunkKey, u64)>,
+    bytes: usize,
+    tick: u64,
+}
+
+impl ReadCache {
+    fn get(&mut self, key: &ChunkKey) -> Option<Arc<[u8]>> {
+        let (data, stamp) = self.entries.get_mut(key)?;
+        self.tick += 1;
+        *stamp = self.tick;
+        let data = Arc::clone(data);
+        self.order.push_back((key.clone(), self.tick));
+        self.compact_order();
+        Some(data)
+    }
+
+    fn insert(&mut self, key: ChunkKey, data: Arc<[u8]>) {
+        if data.len() > READ_CACHE_BYTES {
+            return;
+        }
+        if let Some((old, _)) = self.entries.remove(&key) {
+            self.bytes -= old.len();
+        }
+        while self.bytes + data.len() > READ_CACHE_BYTES
+            || self.entries.len() >= READ_CACHE_MAX_ENTRIES
+        {
+            let Some((candidate, stamp)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&candidate)
+                .is_some_and(|(_, current)| *current == stamp)
+            {
+                let (evicted, _) = self.entries.remove(&candidate).expect("present entry");
+                self.bytes -= evicted.len();
+            }
+        }
+        self.tick += 1;
+        self.bytes += data.len();
+        self.order.push_back((key.clone(), self.tick));
+        self.entries.insert(key, (data, self.tick));
+        self.compact_order();
+    }
+
+    fn compact_order(&mut self) {
+        if self.order.len() > self.entries.len().max(16) * 4 {
+            self.order.retain(|(key, stamp)| {
+                self.entries
+                    .get(key)
+                    .is_some_and(|(_, current)| *current == *stamp)
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+struct ReadState {
+    cache: ReadCache,
+    inflight: HashMap<ChunkKey, tokio::sync::watch::Receiver<Option<FlightResult>>>,
+}
+
+struct InflightGuard<'a> {
+    reads: &'a Mutex<ReadState>,
+    key: Option<ChunkKey>,
+    tx: Option<tokio::sync::watch::Sender<Option<FlightResult>>>,
+}
+
+impl InflightGuard<'_> {
+    fn finish(mut self, result: io::Result<Vec<u8>>) -> io::Result<Arc<[u8]>> {
+        let key = self.key.take().expect("active flight");
+        let tx = self.tx.take().expect("active flight");
+        match result {
+            Ok(bytes) => {
+                let data: Arc<[u8]> = bytes.into();
+                {
+                    let mut state = self.reads.lock().unwrap();
+                    state.inflight.remove(&key);
+                    state.cache.insert(key, Arc::clone(&data));
+                }
+                let _ = tx.send(Some(FlightResult::Ok(Arc::clone(&data))));
+                Ok(data)
+            }
+            Err(error) => {
+                self.reads.lock().unwrap().inflight.remove(&key);
+                let _ = tx.send(Some(FlightResult::Err(error.kind(), error.to_string())));
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.reads.lock().unwrap().inflight.remove(&key);
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(FlightResult::Cancelled));
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -125,6 +248,7 @@ struct Inner {
     get_slots: tokio::sync::Semaphore,
     put_slots: tokio::sync::Semaphore,
     guards: Mutex<GuardCache>,
+    reads: Mutex<ReadState>,
 }
 
 impl fmt::Debug for ObjectStorage {
@@ -217,6 +341,7 @@ impl ObjectStorage {
                 get_slots: tokio::sync::Semaphore::new(64),
                 put_slots: tokio::sync::Semaphore::new(64),
                 guards: Mutex::default(),
+                reads: Mutex::default(),
             }),
         })
     }
@@ -416,23 +541,132 @@ impl ObjectStorage {
                 "invalid S3 object range",
             ));
         }
+        let valid_guard = match (self.inner.mode, guard) {
+            (GuardMode::StableEtag, ReadGuard::Etag(tag)) => strong_etag(tag),
+            (GuardMode::Version, ReadGuard::Version(id)) => version(id),
+            _ => false,
+        };
+        if !valid_guard {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid S3 read guard",
+            ));
+        }
+        if !proof {
+            let offset = range.start;
+            let len = range.end - offset;
+            let chunk_start = (offset / READ_CHUNK_BYTES) * READ_CHUNK_BYTES;
+            let chunk_end = chunk_start.saturating_add(READ_CHUNK_BYTES).min(stored_len);
+            if range.end <= chunk_end {
+                let local_start = (offset - chunk_start) as usize;
+                let local_end = (range.end - chunk_start) as usize;
+                let chunk_key = ChunkKey {
+                    key: key.to_owned(),
+                    guard: guard.clone(),
+                    offset: chunk_start,
+                };
+                let block_len = crate::engine::profile::BLOCK_LEN;
+                let aligned = offset.is_multiple_of(block_len)
+                    && (len == block_len || range.end == stored_len);
+                if !aligned {
+                    if let Some(data) = self.inner.reads.lock().unwrap().cache.get(&chunk_key)
+                        && data.len() >= local_end
+                    {
+                        return Ok(data[local_start..local_end].to_vec());
+                    }
+                    return self
+                        .fetch_range(key, guard, stored_len, range, stats, false)
+                        .await;
+                }
+                return tokio::time::timeout(GET_TIMEOUT, async {
+                    enum Flight {
+                        Hit(Arc<[u8]>),
+                        Follow(tokio::sync::watch::Receiver<Option<FlightResult>>),
+                        Lead(tokio::sync::watch::Sender<Option<FlightResult>>),
+                    }
+                    loop {
+                        let flight = {
+                            let mut state = self.inner.reads.lock().unwrap();
+                            if let Some(data) = state.cache.get(&chunk_key)
+                                && data.len() >= local_end
+                            {
+                                Flight::Hit(data)
+                            } else if let Some(rx) = state.inflight.get(&chunk_key) {
+                                Flight::Follow(rx.clone())
+                            } else {
+                                let (tx, rx) = tokio::sync::watch::channel(None);
+                                state.inflight.insert(chunk_key.clone(), rx);
+                                Flight::Lead(tx)
+                            }
+                        };
+                        match flight {
+                            Flight::Hit(data) => return Ok(data[local_start..local_end].to_vec()),
+                            Flight::Follow(mut rx) => {
+                                let Ok(outcome) = rx.wait_for(Option::is_some).await else {
+                                    continue;
+                                };
+                                match outcome.as_ref().expect("populated flight result") {
+                                    FlightResult::Ok(data) if data.len() >= local_end => {
+                                        return Ok(data[local_start..local_end].to_vec());
+                                    }
+                                    FlightResult::Ok(_) => {
+                                        return Err(invalid(
+                                            "S3 GET cached chunk shorter than requested range",
+                                        ));
+                                    }
+                                    FlightResult::Err(kind, message) => {
+                                        return Err(io::Error::new(*kind, message.clone()));
+                                    }
+                                    FlightResult::Cancelled => continue,
+                                }
+                            }
+                            Flight::Lead(tx) => {
+                                let guard_flight = InflightGuard {
+                                    reads: &self.inner.reads,
+                                    key: Some(chunk_key.clone()),
+                                    tx: Some(tx),
+                                };
+                                let result = self
+                                    .fetch_range(
+                                        key,
+                                        guard,
+                                        stored_len,
+                                        chunk_start..chunk_end,
+                                        stats,
+                                        false,
+                                    )
+                                    .await;
+                                let data = guard_flight.finish(result)?;
+                                return Ok(data[local_start..local_end].to_vec());
+                            }
+                        }
+                    }
+                })
+                .await
+                .map_err(|_| timed_out("S3 GET"))?;
+            }
+        }
+        self.fetch_range(key, guard, stored_len, range, stats, proof)
+            .await
+    }
+
+    async fn fetch_range(
+        &self,
+        key: &str,
+        guard: &ReadGuard,
+        stored_len: u32,
+        range: Range<u32>,
+        stats: &Mutex<S3Status>,
+        proof: bool,
+    ) -> io::Result<Vec<u8>> {
         let offset = range.start;
         let last = range.end - 1;
         let len = range.end - offset;
         let method = if proof { Method::ProofGet } else { Method::Get };
         let (if_match, version_id) = match (self.inner.mode, guard) {
-            (GuardMode::StableEtag, ReadGuard::Etag(tag)) if strong_etag(tag) => {
-                (Some(tag.as_str()), None)
-            }
-            (GuardMode::Version, ReadGuard::Version(id)) if version(id) => {
-                (None, Some(id.as_str()))
-            }
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "invalid S3 read guard",
-                ));
-            }
+            (GuardMode::StableEtag, ReadGuard::Etag(tag)) => (Some(tag.as_str()), None),
+            (GuardMode::Version, ReadGuard::Version(id)) => (None, Some(id.as_str())),
+            _ => unreachable!("read guard validated before fetch_range"),
         };
         let target = build_request_target(
             &self.inner.endpoint_url,

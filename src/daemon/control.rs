@@ -79,8 +79,14 @@ pub enum Request {
         id: String,
         values: Map<String, Value>,
     },
-    List,
-    Status,
+    List {
+        #[serde(default)]
+        summary: bool,
+    },
+    Status {
+        #[serde(default)]
+        summary: bool,
+    },
     Files {
         id: String,
     },
@@ -234,7 +240,9 @@ impl Control {
             }
         }
         let mut supervisor = self.0.lock().await;
-        if *supervisor.shutdown.borrow() && !matches!(request, Request::Health | Request::Status) {
+        if *supervisor.shutdown.borrow()
+            && !matches!(request, Request::Health | Request::Status { .. })
+        {
             return Err(Error::Unavailable("daemon is shutting down".into()));
         }
         match request {
@@ -261,10 +269,10 @@ impl Control {
                 supervisor.shutdown.send_replace(true);
                 Ok(json!({"stopping":true}))
             }
-            Request::List | Request::Status => {
+            Request::List { summary } | Request::Status { summary } => {
                 let rows = supervisor.db.rows()?;
                 Ok(
-                    json!({"health":supervisor.health().await,"torrents":rows.iter().map(|r|supervisor.view(r)).collect::<Vec<_>>()}),
+                    json!({"health":supervisor.health().await,"torrents":rows.iter().map(|r|supervisor.view(r, summary)).collect::<Vec<_>>()}),
                 )
             }
             Request::Add {
@@ -398,7 +406,7 @@ impl Control {
             }
             Request::Get { id } => {
                 let row = find(&supervisor.db, &id)?;
-                Ok(supervisor.view(&row))
+                Ok(supervisor.view(&row, false))
             }
             Request::Set { id, values } => {
                 let row = find(&supervisor.db, &id)?;

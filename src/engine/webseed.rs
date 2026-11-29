@@ -110,7 +110,7 @@ impl Seed {
             .no_brotli()
             .no_deflate()
             .no_zstd()
-            .timeout(crate::engine::profile::REQUEST_TIMEOUT)
+            .connect_timeout(crate::engine::profile::CONNECT_TIMEOUT)
             .pool_max_idle_per_host(1)
             .build()
             .map_err(transport)?;
@@ -146,7 +146,7 @@ impl Seed {
             }
             // Drain only the bounded transport queue; coalesce contiguous requests
             // from the same piece, never reading ahead beyond picker admission.
-            for _ in 0..crate::engine::profile::OUTBOUND_QUEUE {
+            for _ in 0..crate::engine::profile::WEB_SEED_MAX_REQUESTS {
                 let Ok(bytes) = commands.try_recv() else {
                     break;
                 };
@@ -176,27 +176,8 @@ impl Seed {
                 .piece_range(first.index)
                 .ok_or_else(|| invalid("invalid web seed piece"))?;
             let start = range.start + u64::from(first.begin);
-            let body = timeout(
-                crate::engine::profile::REQUEST_TIMEOUT,
-                self.fetch(&client, start, length),
-            )
-            .await
-            .map_err(|_| invalid("web seed request deadline"))??;
-            let mut at = 0;
-            for request in batch {
-                let end = at + request.length as usize;
-                self.emit(
-                    connection,
-                    events,
-                    Message::Piece {
-                        index: request.index,
-                        begin: request.begin,
-                        block: &body[at..end],
-                    },
-                )
+            self.stream_batch(&client, connection, events, &batch, start, length)
                 .await?;
-                at = end;
-            }
         }
     }
     fn command(
@@ -212,7 +193,7 @@ impl Seed {
                 message
                     .validate_layout(self.meta.layout(), crate::engine::profile::BLOCK_LEN, false)
                     .map_err(|_| invalid("invalid web seed request"))?;
-                if pending.len() >= crate::engine::profile::MAX_REQUEST_QUEUE {
+                if pending.len() >= crate::engine::profile::WEB_SEED_MAX_REQUESTS {
                     return Err(invalid("web seed request queue exhausted"));
                 }
                 if !pending.contains(&request) {
@@ -236,24 +217,95 @@ impl Seed {
             .await
             .map_err(closed)
     }
-    async fn fetch(&self, client: &Client, start: u64, length: u32) -> io::Result<Vec<u8>> {
+    async fn emit_bytes(
+        &self,
+        connection: ConnectionId,
+        events: &mpsc::Sender<PeerEvent>,
+        batch: &[BlockRequest],
+        next: &mut usize,
+        buf: &mut Vec<u8>,
+        mut bytes: &[u8],
+    ) -> io::Result<()> {
+        while !bytes.is_empty() {
+            let request = batch[*next];
+            let need = request.length as usize;
+            if buf.is_empty() && bytes.len() >= need {
+                self.emit(
+                    connection,
+                    events,
+                    Message::Piece {
+                        index: request.index,
+                        begin: request.begin,
+                        block: &bytes[..need],
+                    },
+                )
+                .await?;
+                bytes = &bytes[need..];
+                *next += 1;
+            } else {
+                let take = (need - buf.len()).min(bytes.len());
+                buf.extend_from_slice(&bytes[..take]);
+                bytes = &bytes[take..];
+                if buf.len() == need {
+                    self.emit(
+                        connection,
+                        events,
+                        Message::Piece {
+                            index: request.index,
+                            begin: request.begin,
+                            block: buf,
+                        },
+                    )
+                    .await?;
+                    buf.clear();
+                    *next += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+    async fn stream_batch(
+        &self,
+        client: &Client,
+        connection: ConnectionId,
+        events: &mpsc::Sender<PeerEvent>,
+        batch: &[BlockRequest],
+        start: u64,
+        length: u32,
+    ) -> io::Result<()> {
+        const ZEROS: [u8; crate::engine::profile::BLOCK_LEN as usize] =
+            [0; crate::engine::profile::BLOCK_LEN as usize];
         if length > crate::engine::profile::MAX_PIECE_LEN {
             return Err(invalid("web seed range budget"));
         }
-        let mut body = Vec::with_capacity(length as usize);
         let segments = self
             .meta
             .layout()
             .segments(start..start + u64::from(length))
             .ok_or_else(|| invalid("invalid web seed range"))?;
+        let mut buf = Vec::with_capacity(crate::engine::profile::BLOCK_LEN as usize);
+        let mut next = 0usize;
         for segment in segments {
             if segment.kind == FileKind::Padding {
-                body.resize(body.len() + segment.length as usize, 0);
+                let mut left = segment.length as usize;
+                while left > 0 {
+                    let take = left.min(ZEROS.len());
+                    self.emit_bytes(
+                        connection,
+                        events,
+                        batch,
+                        &mut next,
+                        &mut buf,
+                        &ZEROS[..take],
+                    )
+                    .await?;
+                    left -= take;
+                }
                 continue;
             }
             let file = &self.meta.layout().files()[segment.file_index];
             let url = file_url(&self.url, &self.meta, segment.file_index)?;
-            let bytes = get_range(
+            let mut response = open_range(
                 client,
                 url,
                 segment.file_offset,
@@ -261,9 +313,26 @@ impl Seed {
                 file.length(),
             )
             .await?;
-            body.extend_from_slice(&bytes);
+            let mut received = 0u64;
+            while let Some(chunk) =
+                timeout(crate::engine::profile::REQUEST_TIMEOUT, response.chunk())
+                    .await
+                    .map_err(|_| invalid("web seed request deadline"))?
+                    .map_err(transport)?
+            {
+                if chunk.len() as u64 > segment.length - received {
+                    return Err(invalid("web seed body exceeds requested range"));
+                }
+                received += chunk.len() as u64;
+                self.emit_bytes(connection, events, batch, &mut next, &mut buf, &chunk)
+                    .await?;
+            }
+            if received != segment.length {
+                return Err(invalid("short web seed range body"));
+            }
         }
-        Ok(body)
+        assert!(next == batch.len() && buf.is_empty());
+        Ok(())
     }
 }
 fn valid(url: &Url) -> bool {
@@ -308,21 +377,25 @@ fn component(path: &mut String, bytes: &[u8]) {
         }
     }
 }
-async fn get_range(
+async fn open_range(
     client: &Client,
     url: Url,
     start: u64,
     length: u64,
     total: u64,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<reqwest::Response> {
     let end = start + length - 1;
-    let mut response = client
-        .get(url)
-        .header(header::RANGE, format!("bytes={start}-{end}"))
-        .header(header::ACCEPT_ENCODING, "identity")
-        .send()
-        .await
-        .map_err(transport)?;
+    let response = timeout(
+        crate::engine::profile::REQUEST_TIMEOUT,
+        client
+            .get(url)
+            .header(header::RANGE, format!("bytes={start}-{end}"))
+            .header(header::ACCEPT_ENCODING, "identity")
+            .send(),
+    )
+    .await
+    .map_err(|_| invalid("web seed request deadline"))?
+    .map_err(transport)?;
     if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -344,17 +417,7 @@ async fn get_range(
     {
         return Err(invalid("invalid web seed range headers"));
     }
-    let mut body = Vec::with_capacity(length as usize);
-    while let Some(chunk) = response.chunk().await.map_err(transport)? {
-        if chunk.len() as u64 > length - body.len() as u64 {
-            return Err(invalid("web seed body exceeds requested range"));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    if body.len() as u64 != length {
-        return Err(invalid("short web seed range body"));
-    }
-    Ok(body)
+    Ok(response)
 }
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)

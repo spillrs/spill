@@ -326,7 +326,12 @@ impl Peers {
         } else {
             None
         };
-        let (commands, receiver) = mpsc::channel(crate::engine::profile::OUTBOUND_QUEUE);
+        let queue = if matches!(socket, PeerSocket::WebSeed(_)) {
+            crate::engine::profile::WEB_SEED_MAX_REQUESTS
+        } else {
+            crate::engine::profile::OUTBOUND_QUEUE
+        };
+        let (commands, receiver) = mpsc::channel(queue);
         let events = self.events_tx.clone();
         let written = Arc::new(PayloadWrites::child(self.written.clone()));
         let context = SocketContext {

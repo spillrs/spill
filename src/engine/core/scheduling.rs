@@ -125,8 +125,13 @@ impl Torrent {
             }
             let connection = remote.connection;
             let window = if remote.web_seed {
-                crate::engine::profile::MAX_REQUEST_QUEUE
-                    .min(crate::engine::core::peer::MAX_REQUESTS)
+                remote
+                    .download_rate
+                    .window(
+                        crate::engine::profile::BLOCK_LEN,
+                        crate::engine::profile::WEB_SEED_MAX_REQUESTS as u32,
+                    )
+                    .max(crate::engine::profile::MAX_REQUEST_QUEUE)
             } else {
                 remote.download_rate.window(
                     crate::engine::profile::BLOCK_LEN,

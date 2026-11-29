@@ -94,6 +94,7 @@ pub const MAX_META: usize = 16 * 1024 * 1024;
 pub(in crate::engine) const MAX_PIECES: u32 = 1 << 20;
 pub const BLOCK_LEN: u32 = 16 * 1024;
 pub(in crate::engine) const MAX_REQUEST_QUEUE: usize = 32;
+pub(in crate::engine) const WEB_SEED_MAX_REQUESTS: usize = 256;
 pub(in crate::engine) const MAX_PIECE_RETRIES: u32 = 2;
 // A whole maximum-size bitfield must fit in one frame. Frames allocate only
 // their actual lengths; block/layout validation still bounds Piece messages.

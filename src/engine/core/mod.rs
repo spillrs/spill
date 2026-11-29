@@ -514,8 +514,12 @@ impl Torrent {
                 );
                 for capacity in peers {
                     if let Some(&p) = self.remote_slots.get(&capacity.id) {
-                        self.remotes[p].output_capacity =
-                            capacity.frames.min(crate::engine::profile::OUTBOUND_QUEUE);
+                        let limit = if self.remotes[p].web_seed {
+                            crate::engine::profile::WEB_SEED_MAX_REQUESTS
+                        } else {
+                            crate::engine::profile::OUTBOUND_QUEUE
+                        };
+                        self.remotes[p].output_capacity = capacity.frames.min(limit);
                         self.remotes[p].uploaded = capacity.uploaded;
                         self.remotes[p].dirty = true;
                     }

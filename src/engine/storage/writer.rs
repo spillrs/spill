@@ -209,6 +209,8 @@ impl Writer {
                             results: &results,
                             ready: ready_tx,
                             canceled: &canceled,
+                            cancel_tx: &worker_cancel_tx,
+                            cancel_rx: cancel_rx.clone(),
                             cancel_notify: &cancel_notify,
                             changed: &changed,
                             observed: &observed,
@@ -253,7 +255,8 @@ impl Writer {
                         }
                     }
                 }
-                if storage.has_seed_pool()
+                if storage.is_read_only()
+                    && storage.has_seed_pool()
                     && verified.iter().map(|b| b.count_ones()).sum::<u32>() == meta.layout().piece_count()
                 {
                     let mut seed = Arc::into_inner(storage).expect("recovery jobs joined");

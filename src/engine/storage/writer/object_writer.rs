@@ -1,13 +1,15 @@
 use super::*;
-use crate::engine::storage::remote::{Remote, RemotePiece};
+use crate::engine::storage::remote::{Remote, UploadOutcome};
 
-type Commit = io::Result<(u32, bool, Option<RemotePiece>)>;
+type Commit = io::Result<(u32, UploadOutcome)>;
 
 pub(super) struct Channels<'a> {
     pub(super) incoming: &'a mut mpsc::Receiver<Command>,
     pub(super) results: &'a mpsc::Sender<Output>,
     pub(super) ready: oneshot::Sender<io::Result<Vec<u8>>>,
     pub(super) canceled: &'a Arc<AtomicBool>,
+    pub(super) cancel_tx: &'a watch::Sender<bool>,
+    pub(super) cancel_rx: watch::Receiver<bool>,
     pub(super) cancel_notify: &'a Notify,
     pub(super) changed: &'a Notify,
     pub(super) observed: &'a StdMutex<StorageStatus>,
@@ -35,6 +37,8 @@ pub(super) async fn run(
         results,
         ready,
         canceled,
+        cancel_tx,
+        cancel_rx,
         cancel_notify,
         changed,
         observed,
@@ -110,20 +114,36 @@ pub(super) async fn run(
                     None
                 }
                 done = puts.join_next(), if !puts.is_empty() => {
-                    let (index, passed, guard) = done.expect("PUT job").map_err(io::Error::other)??;
-                    live.complete(index);
-                    if passed {
-                        assert!(!has(&verified, index));
-                        remote.record(index, guard);
-                        set(&mut verified, index);
-                        remaining -= 1;
-                        dirty = true;
-                        if remote.needs_checkpoint() {
-                            remote.save(&verified, meta.layers_pending(), &mut jobs.inline).await?;
-                            dirty = false;
+                    match done.expect("PUT job").map_err(io::Error::other)? {
+                        Ok((index, UploadOutcome::Verified(guard))) => {
+                            live.complete(index);
+                            assert!(!has(&verified, index));
+                            remote.record(index, guard);
+                            set(&mut verified, index);
+                            remaining -= 1;
+                            dirty = true;
+                            if remote.needs_checkpoint() {
+                                remote.save(&verified, meta.layers_pending(), &mut jobs.inline).await?;
+                                dirty = false;
+                            }
+                            Some(Output::Hashed { index, verified: true })
+                        }
+                        Ok((index, UploadOutcome::Failed)) => {
+                            live.complete(index);
+                            Some(Output::Hashed { index, verified: false })
+                        }
+                        Ok((index, UploadOutcome::Canceled)) => {
+                            live.complete(index);
+                            None
+                        }
+                        Err(error) => {
+                            if canceled.load(Ordering::Relaxed) {
+                                None
+                            } else {
+                                return Err(error);
+                            }
                         }
                     }
-                    Some(Output::Hashed { index, verified: passed })
                 }
                 done = reads.join_next(), if !reads.is_empty() => {
                     match done.expect("GET job").map_err(io::Error::other)? {
@@ -132,6 +152,7 @@ pub(super) async fn run(
                                 let block = SharedBlock::from_shared(Arc::new(bytes), 0..length as usize);
                                 Some(Output::Read { index, offset, length, block: Some(block) })
                             }
+                            Err(error) if error.kind() == io::ErrorKind::Interrupted && canceled.load(Ordering::Relaxed) => None,
                             Err(error) if !is_permanent_remote_error(&error) => {
                                 tracing::warn!(piece = index, offset, length, %error, "remote_read_failed");
                                 Some(Output::Read { index, offset, length, block: None })
@@ -140,6 +161,7 @@ pub(super) async fn run(
                         },
                         ReadResult::Leaves { id, request, leaves } => match leaves {
                             Ok(leaves) => Some(Output::Leaves { id, request, leaves }),
+                            Err(error) if error.kind() == io::ErrorKind::Interrupted && canceled.load(Ordering::Relaxed) => None,
                             Err(error) if !is_permanent_remote_error(&error) => {
                                 tracing::warn!(%error, "remote_proof_read_failed");
                                 Some(Output::Leaves { id, request, leaves: Vec::new() })
@@ -160,8 +182,7 @@ pub(super) async fn run(
                     live.prune();
                     if canceled.load(Ordering::Relaxed) {
                         closing = true;
-                        puts.abort_all();
-                        reads.abort_all();
+                        cancel_tx.send_replace(true);
                     }
                     None
                 }
@@ -169,8 +190,7 @@ pub(super) async fn run(
                     let Some(command) = command else {
                         closing = true;
                         if canceled.load(Ordering::Relaxed) {
-                            puts.abort_all();
-                            reads.abort_all();
+                            cancel_tx.send_replace(true);
                         }
                         continue;
                     };
@@ -184,7 +204,7 @@ pub(super) async fn run(
                         Command::Hash(index, epoch) => {
                             let buffered = live.take(&meta, index, &epoch)
                                 .expect("remote picker reserved a complete assembly");
-                            let upload = remote.upload(index, meta.clone(), buffered);
+                            let upload = remote.upload(index, meta.clone(), buffered, cancel_rx.clone());
                             puts.spawn(async move {
                                 let _assembly = epoch.assembly.clone().expect("reserved remote piece");
                                 drop(epoch);
@@ -198,7 +218,7 @@ pub(super) async fn run(
                                 length != 0 && u64::from(offset) + u64::from(length) <= range.end - range.start);
                             if usable {
                                 assert!(reads.len() < read_window);
-                                let get = remote.read(index, offset, length, layout.piece_data_end(index).expect("read extent"), false);
+                                let get = remote.read(index, offset, length, layout.piece_data_end(index).expect("read extent"), false, cancel_rx.clone());
                                 reads.spawn(async move { ReadResult::Block { index, offset, length, bytes: get.await } });
                                 None
                             } else {
@@ -208,13 +228,25 @@ pub(super) async fn run(
                         Command::Leaves(id, request, piece) => {
                             assert!(has(&verified, piece) && reads.len() < read_window);
                             let len = meta.layout().piece_data_end(piece).expect("proof extent");
-                            let get = remote.read(piece, 0, len, len, true);
+                            let get = remote.read(piece, 0, len, len, true, cancel_rx.clone());
                             let budget = remote.proof_budget();
                             let metainfo = meta.clone();
+                            let mut cancel = cancel_rx.clone();
                             reads.spawn(async move {
                                 let leaves = async {
-                                    let _permit = budget.acquire_many_owned(len).await.expect("open proof budget");
+                                    let _permit = tokio::select! {
+                                        biased;
+                                        _ = cancel.wait_for(|&c| c) => {
+                                            return Err(io::Error::from(io::ErrorKind::Interrupted));
+                                        }
+                                        permit = budget.acquire_many_owned(len) => {
+                                            permit.expect("open proof budget")
+                                        }
+                                    };
                                     let bytes = get.await?;
+                                    if *cancel.borrow() {
+                                        return Err(io::Error::from(io::ErrorKind::Interrupted));
+                                    }
                                     tokio::task::spawn_blocking(move || {
                                         let leaves = bytes.chunks(merkle::BLOCK_LENGTH).map(merkle::block_hash).collect();
                                         validate_leaves(&metainfo, piece, leaves)
@@ -242,19 +274,24 @@ pub(super) async fn run(
     }
     .await;
     if canceled.load(Ordering::Relaxed) || result.is_err() {
-        puts.abort_all();
-        reads.abort_all();
+        cancel_tx.send_replace(true);
     }
+    // Join every in-flight task (including nested spawn_blocking jobs) before returning.
+    while let Some(done) = puts.join_next().await {
+        if let Ok(Ok((index, UploadOutcome::Verified(guard)))) = done {
+            assert!(!has(&verified, index));
+            remote.record(index, guard);
+            set(&mut verified, index);
+            dirty = true;
+        }
+    }
+    while reads.join_next().await.is_some() {}
     // Preserve already-PUT pieces even if a later PUT or permanent GET error stops the writer.
     if dirty {
         let save = remote
             .save(&verified, meta.layers_pending(), &mut jobs.inline)
             .await;
-        while puts.join_next().await.is_some() {}
-        while reads.join_next().await.is_some() {}
         return result.and(save);
     }
-    while puts.join_next().await.is_some() {}
-    while reads.join_next().await.is_some() {}
     result
 }

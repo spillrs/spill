@@ -98,6 +98,12 @@ pub(in crate::engine) struct Remote {
     pub(super) stats: Arc<Mutex<S3Status>>,
 }
 
+pub(super) enum UploadOutcome {
+    Canceled,
+    Failed,
+    Verified(Option<RemotePiece>),
+}
+
 impl Remote {
     pub(in crate::engine) fn new(mut destination: RemoteDestination, meta: &OwnedMetainfo) -> Self {
         let binding = RemoteBinding {
@@ -215,7 +221,8 @@ impl Remote {
         index: u32,
         meta: OwnedMetainfo,
         buffered: Buffered,
-    ) -> impl Future<Output = io::Result<(u32, bool, Option<RemotePiece>)>> + use<> {
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> impl Future<Output = io::Result<(u32, UploadOutcome)>> + use<> {
         let client = self.destination.storage.clone();
         let key = self.key(index);
         let stats = self.stats.clone();
@@ -226,18 +233,29 @@ impl Remote {
             })
             .await
             .map_err(io::Error::other)??;
+            if *cancel.borrow() {
+                return Ok((index, UploadOutcome::Canceled));
+            }
             let Some(body) = body else {
-                return Ok((index, false, None));
+                return Ok((index, UploadOutcome::Failed));
             };
             let guard = if body.bytes.is_empty() {
                 None
             } else {
-                Some(RemotePiece {
-                    guard: client.put(&key, body.bytes, &stats).await?,
-                    temporary_root: body.temporary_root,
-                })
+                match client.put(&key, body.bytes, &stats, cancel.clone()).await {
+                    Ok(guard) => Some(RemotePiece {
+                        guard,
+                        temporary_root: body.temporary_root,
+                    }),
+                    Err(error)
+                        if error.kind() == io::ErrorKind::Interrupted && *cancel.borrow() =>
+                    {
+                        return Ok((index, UploadOutcome::Canceled));
+                    }
+                    Err(error) => return Err(error),
+                }
             };
-            Ok((index, true, guard))
+            Ok((index, UploadOutcome::Verified(guard)))
         }
     }
 
@@ -248,6 +266,7 @@ impl Remote {
         length: u32,
         end: u32,
         proof: bool,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
     ) -> impl Future<Output = io::Result<Vec<u8>>> + use<> {
         let client = self.destination.storage.clone();
         let key = self.key(index);
@@ -278,16 +297,23 @@ impl Remote {
                     guard
                 }
             };
-            let mut bytes = client
-                .get(
+            if *cancel.borrow() {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            let mut bytes = tokio::select! {
+                biased;
+                _ = cancel.wait_for(|&canceled| canceled) => {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                result = client.get(
                     &key,
                     &guard,
                     end,
                     offset..offset + length.min(end - offset),
                     &stats,
                     proof,
-                )
-                .await?;
+                ) => result?,
+            };
             bytes.resize(length as usize, 0);
             Ok(bytes)
         }

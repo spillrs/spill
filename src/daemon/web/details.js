@@ -51,7 +51,7 @@ function renderOverview(t) {
     group('Lifetime accounting',[
       ['Downloaded', bytes(t.downloaded_bytes)],
       ['Uploaded', bytes(t.uploaded_bytes)],
-      ['Upload / size ratio', t.total_bytes ? (t.uploaded_bytes/t.total_bytes).toFixed(2) : '—'],
+      ['Upload / size ratio', (t.data_bytes || t.total_bytes) ? (t.uploaded_bytes/(t.data_bytes || t.total_bytes)).toFixed(2) : '—'],
       ['Hash failed bytes', bytes(t.hash_failed_bytes)],
       ['Hash failed pieces', t.hash_failed_pieces],
       ['Seed time', duration(t.seed_seconds*1000)],

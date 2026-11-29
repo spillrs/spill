@@ -403,6 +403,7 @@ impl ObjectStorage {
         key: &str,
         body: Vec<u8>,
         stats: &Mutex<S3Status>,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
     ) -> io::Result<ReadGuard> {
         let target = build_request_target(
             &self.inner.endpoint_url,
@@ -418,8 +419,11 @@ impl ObjectStorage {
         })
         .await
         .map_err(io::Error::other)?;
+        if *cancel.borrow() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
 
-        tokio::time::timeout(PUT_TIMEOUT, async move {
+        let work = tokio::time::timeout(PUT_TIMEOUT, async move {
             let mut body = Some(body);
             let mut attempt = 1u32;
             loop {
@@ -521,9 +525,12 @@ impl ObjectStorage {
                 tokio::time::sleep(delay).await;
                 attempt += 1;
             }
-        })
-        .await
-        .map_err(|_| timed_out("S3 PUT"))?
+        });
+        tokio::select! {
+            biased;
+            _ = cancel.wait_for(|&canceled| canceled) => Err(io::Error::from(io::ErrorKind::Interrupted)),
+            result = work => result.map_err(|_| timed_out("S3 PUT"))?,
+        }
     }
 
     pub(super) async fn get(

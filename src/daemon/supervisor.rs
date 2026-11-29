@@ -277,10 +277,25 @@ impl Supervisor {
                     }
                 })
             });
+        let settings = if summary {
+            json!({
+                "download_limit": row.settings.download_limit,
+                "upload_limit": row.settings.upload_limit,
+                "seed_ratio": row.settings.seed_ratio,
+                "seed_time": row.settings.seed_time,
+                "trackers": row.settings.trackers,
+                "dht": row.settings.dht,
+                "pex": row.settings.pex,
+                "web_seeds": row.settings.web_seeds,
+            })
+        } else {
+            json!(&row.settings)
+        };
         json!({"id":row.id,"name":meta.as_ref().map(|m|String::from_utf8_lossy(m.name()).into_owned()),
-            "intent":row.intent,"state":phase,"output_dir":(!row.remote).then_some(&row.output_dir),"remote":row.remote,"settings":row.settings,
+            "intent":row.intent,"state":phase,"output_dir":(!row.remote).then_some(&row.output_dir),"remote":row.remote,"settings":settings,
             "private":meta.as_ref().map(|m| m.is_private()),
             "verified_bytes":verified,"total_bytes":meta.as_ref().map(|m|m.layout().total_length()),
+            "data_bytes":row.parsed.is_some().then_some(row.progress.data_bytes),
             "downloaded_bytes":counters.downloaded,"uploaded_bytes":counters.uploaded,"seed_seconds":counters.seed_seconds,
             "hash_failed_bytes":counters.hash_failed_bytes,"hash_failed_pieces":counters.hash_failed_pieces,
             "completed":completed,"wanted_bytes":wanted_bytes,"wanted_verified_bytes":wanted_verified_bytes,
@@ -396,7 +411,8 @@ impl Supervisor {
             let running = self.running.get(&row.id);
             let complete = running.map_or(row.checkpoint.complete, |r| r.complete);
             let counters = running.map_or(&row.checkpoint.counters, |r| &r.counters);
-            let seed_goal = complete
+            let seed_goal = row.intent == Intent::Run
+                && complete
                 && ((row.settings.seed_time != 0
                     && counters.seed_seconds >= row.settings.seed_time as f64)
                     || (row.settings.seed_ratio > 0.0

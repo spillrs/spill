@@ -157,14 +157,13 @@ impl Row {
         let wanted_bytes = selection.wanted_bytes();
         let (verified_bytes, wanted_verified_bytes) = if let Some(bits) = remote_verified {
             (
-                spill::engine::selection::FileSelection::all(layout).verified_bytes(layout, bits),
+                verified_piece_bytes(layout, bits),
                 selection.verified_bytes(layout, bits),
             )
         } else if !self.remote && !self.checkpoint.resume.is_empty() {
             match spill::protocol::resume::decode(meta, &self.checkpoint.resume) {
                 Ok(resume) => (
-                    spill::engine::selection::FileSelection::all(layout)
-                        .verified_bytes(layout, &resume.verified),
+                    verified_piece_bytes(layout, &resume.verified),
                     selection.verified_bytes(layout, &resume.verified),
                 ),
                 Err(_) => (0, 0),
@@ -179,6 +178,25 @@ impl Row {
             wanted_verified_bytes,
         };
     }
+}
+
+fn dir_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+fn verified_piece_bytes(layout: &spill::protocol::metainfo::Layout<'_>, bits: &[u8]) -> u64 {
+    (0..layout.piece_count())
+        .filter(|&index| {
+            bits.get(index as usize / 8)
+                .is_some_and(|byte| byte & (0x80 >> (index % 8)) != 0)
+        })
+        .map(|index| {
+            let range = layout.piece_range(index).expect("piece");
+            range.end - range.start
+        })
+        .sum()
 }
 // Append migrations; published entries must stay unchanged.
 const MIGRATIONS: &[&str] = &[
@@ -693,16 +711,50 @@ impl Catalog {
         })
     }
     pub fn bind(&self, id: &str, binding: &DestinationBinding) -> Result<()> {
-        self.update(id, |c, row| {
-            if row.created_files.as_deref() != Some(binding) {
-                c.execute(
-                    "UPDATE torrents SET created_files=?2 WHERE id=?1",
-                    params![id, serde_json::to_string(binding)?],
-                )?;
-                row.created_files = Some(Arc::new(binding.clone()));
+        let mut state = self.0.lock().unwrap();
+        let seq = *state
+            .by_id
+            .get(id)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        if !binding.is_read_only() {
+            let target_dir = &state.rows[&seq].output_dir;
+            let target_id = dir_identity(target_dir);
+            let new_paths: std::collections::HashSet<&str> =
+                binding.paths().iter().map(String::as_str).collect();
+            for other in state.rows.values() {
+                if other.id == id || other.remote {
+                    continue;
+                }
+                let same_dir = other.output_dir == *target_dir
+                    || (target_id.is_some() && dir_identity(&other.output_dir) == target_id);
+                if !same_dir {
+                    continue;
+                }
+                if let Some(existing) = &other.created_files
+                    && !existing.is_read_only()
+                    && existing
+                        .paths()
+                        .iter()
+                        .any(|path| new_paths.contains(path.as_str()))
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "destination path is already owned by another torrent",
+                    )
+                    .into());
+                }
             }
-            Ok(())
-        })
+        }
+        let mut row = state.rows[&seq].as_ref().clone();
+        if row.created_files.as_deref() != Some(binding) {
+            state.connection.execute(
+                "UPDATE torrents SET created_files=?2 WHERE id=?1",
+                params![id, serde_json::to_string(binding)?],
+            )?;
+            row.created_files = Some(Arc::new(binding.clone()));
+            state.rows.insert(seq, Arc::new(row));
+        }
+        Ok(())
     }
     pub fn checkpoint(&self, id: &str, update: impl FnOnce(&mut Checkpoint)) -> Result<()> {
         self.update(id, |c, row| {

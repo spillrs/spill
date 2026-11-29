@@ -251,10 +251,12 @@ commit together; a failed migration rolls back and stops startup.
 Schema version 1 is the supported baseline. Unversioned nonempty catalogs and
 catalogs newer than the binary supports are rejected. If startup reports
 `unsupported catalog version`, use a compatible spill binary. Do not reset the
-version manually. Alternatively, use a fresh `state_dir` and re-add torrents:
-complete files are verified and seeded without downloading again, but partial
-downloads, traffic totals and timestamps are not recovered. Keep the old state
-directory as a backup.
+version manually. Alternatively, for local torrents you can use a fresh `state_dir` and re-add
+them: complete local files are verified and seeded without downloading again,
+but partial downloads, traffic totals and timestamps are not recovered. Remote
+S3 torrents cannot be recovered from bucket objects alone—use
+[`restore-catalog`](cli.md#catalog-backup-and-restore) from a snapshot instead.
+Keep the old state directory as a backup.
 
 Incompatible or invalid cached DHT contacts are discarded and rebuilt without
 affecting saved torrents.

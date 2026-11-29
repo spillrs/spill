@@ -228,7 +228,6 @@ impl PayloadPaths {
         layout: &Layout<'_>,
     ) -> io::Result<Option<Vec<Option<File>>>> {
         let mut files = Vec::with_capacity(self.paths.len());
-        let mut seen = BTreeSet::new();
         for (path, entry) in self.paths.iter().zip(layout.files()) {
             if entry.kind() != FileKind::Data {
                 files.push(None);
@@ -245,10 +244,6 @@ impl PayloadPaths {
             let file = read_only_file(&parent, filename(path))?;
             if check_file(&file, entry.length()).is_err() {
                 return Ok(None);
-            }
-            let meta = file.metadata()?;
-            if !seen.insert((meta.dev(), meta.ino())) {
-                return Err(invalid("payload files alias on this filesystem"));
             }
             files.push(Some(file));
         }

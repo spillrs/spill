@@ -1,6 +1,27 @@
 //! Named payloads whose relative paths and resume are retained by the caller.
 //! Removal is restricted to recorded paths.
 use super::*;
+use std::{
+    collections::HashMap,
+    os::unix::fs::MetadataExt,
+    sync::{Arc, LazyLock, Mutex, Weak},
+};
+
+type CreateLocks = HashMap<(u64, u64), Weak<Mutex<()>>>;
+
+fn create_lock(root: &File) -> io::Result<Arc<Mutex<()>>> {
+    static LOCKS: LazyLock<Mutex<CreateLocks>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    let meta = root.metadata()?;
+    let key = (meta.dev(), meta.ino());
+    let mut locks = LOCKS.lock().unwrap();
+    locks.retain(|_, entry| entry.strong_count() > 0);
+    if let Some(existing) = locks.get(&key).and_then(Weak::upgrade) {
+        return Ok(existing);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    Ok(lock)
+}
 
 /// Check complete existing payload without creating or modifying files.
 ///
@@ -61,6 +82,10 @@ pub(in crate::engine) fn open_cancellable(
         record(sink.binding())?;
         return Ok(sink);
     }
+    let lock = create_lock(&root)?;
+    let _guard = lock.lock().unwrap();
+    check_canceled(&canceled)?;
+    PayloadPaths::new(meta)?.reject_existing(&root, meta.layout())?;
     let binding = DestinationBinding::new(meta, false)?;
     record(&binding)?;
     open_bound(root, meta, None, true, &canceled)
@@ -72,6 +97,8 @@ pub(in crate::engine) fn create(
     record: impl FnOnce(&DestinationBinding) -> io::Result<()>,
     canceled: impl Fn() -> bool,
 ) -> io::Result<FileStorage> {
+    let lock = create_lock(&root)?;
+    let _guard = lock.lock().unwrap();
     check_canceled(&canceled)?;
     PayloadPaths::new(meta)?.reject_existing(&root, meta.layout())?;
     record(&DestinationBinding::new(meta, false)?)?;

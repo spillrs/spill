@@ -71,4 +71,4 @@ a TOML config). See [Web interface and HTTP API](web.md).
 ## Next steps
 
 - Run spill in the background with systemd or launchd: [Install](install.md#macos).
-- Explore offline tools (`create`, `inspect`, `verify`) and JSON output: [Command line](cli.md).
+- Explore offline tools (`create`, `inspect`, `verify`, `extract`) and JSON output: [Command line](cli.md).

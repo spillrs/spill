@@ -122,7 +122,9 @@ change lasts until the daemon restarts and does not restart torrents. The same
 operation is available on the Unix control socket.
 
 For a URL add, send `{"op":"add","url":"https://example.org/file.torrent"}`
-with optional `output_dir`, `paused`, and `settings` fields. For example,
+with optional `output_dir`, `remote` (`true` to store pieces in configured
+`[remote_storage]`, incompatible with `output_dir`), `paused`, and `settings`
+fields. For example,
 `{"op":"add","url":"https://example.org/file.torrent","paused":true,"settings":{"web_seeds":false}}`
 fetches metainfo but does not start discovery or payload transfer. Settings merge
 with daemon defaults and are validated before saving. See the
@@ -156,9 +158,10 @@ users; logs may contain sensitive operational details.
 
 ### `POST /api/upload`
 
-Upload a `.torrent` file as the raw request body (at most 16 MiB). The output
-directory is an optional, URL-encoded query parameter. `paused=true` and
-`settings` (a URL-encoded JSON object of initial overrides) are also accepted:
+Upload a `.torrent` file as the raw request body (at most 16 MiB). Optional
+query parameters are `output_dir` (URL-encoded path), `remote=true` (store
+pieces in configured `[remote_storage]`, incompatible with `output_dir`),
+`paused=true`, and `settings` (a URL-encoded JSON object of initial overrides):
 
 ```sh
 curl -s "http://127.0.0.1:8080/api/upload?output_dir=%2Fsrv%2Ftorrents" \

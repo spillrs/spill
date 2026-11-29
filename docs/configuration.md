@@ -110,8 +110,9 @@ send data and 256 KiB of receive/reassembly data. Of the receive budget,
 
 Encrypted peer writes stage at most 64 KiB of ciphertext per connection.
 Transport buffers fill on demand and are additional to the torrent writer
-reservations. At the default session limit of 1,000 peers, uTP buffer allowances
-alone can reach about 500 MiB, before peer queues, bookkeeping and kernel buffers.
+reservations. At the default session limit of 3,200 peers
+(`min(active_downloads + active_seeds, 64) × 50`), uTP buffer allowances alone
+can reach about 1.6 GiB, before peer queues, bookkeeping and kernel buffers.
 The roughly 35 MiB measurement for 33 torrents in [Limits](limits.md) is a
 web-seed workload, not a uTP worst-case estimate. Size any systemd `MemoryMax`
 for the admitted torrent and peer budgets, not that measured baseline.

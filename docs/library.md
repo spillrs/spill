@@ -284,9 +284,11 @@ delete bucket objects, and `RunPolicy::Recheck` is not supported.
 The destination supports v1, v2, and hybrid torrents. Hybrid magnets with
 missing piece layers also require `Persistence::resolved` to durably save the
 rebuilt metainfo. Clones of one `ObjectStorage` share the assembly byte budget
-(`with_assembly_bytes`, default 96 MiB), proof-read byte budget, and 64-GET
-concurrency cap; each active piece reserves twice its logical length through PUT
-acknowledgement.
+(`with_assembly_bytes`, default 96 MiB), proof-read byte budget, a lazy 64 MiB
+read cache (512 KiB chunks with in-flight coalescing), and 64-GET concurrency
+cap; each active piece reserves twice its logical length through PUT
+acknowledgement. Use `RemoteDestination::extract` to verify and materialize a
+completed remote torrent into local files.
 
 ## Stop and shutdown
 

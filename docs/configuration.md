@@ -1,9 +1,11 @@
 # Configuration
 
 spill reads a TOML 1.1 file only when started with `spill serve --config PATH`.
-Without it, every key below takes its default. The file is limited to 64 KiB.
-Validate edits without touching a running daemon using
-`spill serve --config PATH --check`.
+Without it, every key below takes its default. CLI flags on `spill serve`
+(`--listen`, `--web`, `--no-web`, `--download-dir`, `--state-dir`, `--socket`,
+`--active-downloads`, `--active-seeds`) override values from the config file or
+defaults. The file is limited to 64 KiB. Validate edits without touching a
+running daemon using `spill serve --config PATH --check`.
 
 Rules that apply to the whole file:
 
@@ -27,7 +29,7 @@ Downloads default to `~/Downloads` on both platforms. If you override
 | `download_dir` | `~/Downloads` | Where new torrents are saved unless `add` gives an output directory. `spill serve` enforces umask `0077` (`0600` files / `0700` dirs) as part of its single-user design. |
 | `control_socket` | `$XDG_RUNTIME_DIR/spill.sock`, else `~/.local/state/spill/spill.sock` | Unix socket for `spill`. Created with mode `0600`. Independent of `state_dir`; set explicitly if running a second instance. |
 | `listen` | `"0.0.0.0:6881"` | Address and port for TCP peers and for uTP peers, the DHT and UDP trackers (UDP, same port). Both must be free. `"[::]:6881"` listens on IPv6 and IPv4 (dual-stack). |
-| `web_listen` | unset (off) | Address for the web interface. Must be a loopback address, for example `"127.0.0.1:8080"`. |
+| `web_listen` | `"127.0.0.1:8080"` | Address for the web interface. Must be a loopback address. Set `""` (or pass `--no-web`) to disable HTTP. |
 | `allow_local_network` | `false` | Allow outbound connections to private, loopback and link-local addresses (LAN peers, a tracker on your network), and enable BEP 14 local service discovery for torrents with `dht = true`. LSD uses multicast UDP port 6771; peer destinations still cannot be multicast, unspecified, broadcast or port 0. Inbound connections are not filtered. |
 | `utp` | `true` | Accept uTP peers and try uTP before TCP when dialing. Set `false` for TCP-only peers; UDP trackers and the DHT remain available. |
 | `peer_encryption` | `"preferred"` | MSE/PE for TCP and uTP: `"allowed"` tries plaintext first, `"preferred"` tries MSE first, `"required"` permits only RC4 application streams. The first two accept plaintext and allow one alternate-mode retry after a negotiation close/reset. See [Peer encryption](networking.md#peer-encryption). |
@@ -38,8 +40,8 @@ Downloads default to `~/Downloads` on both platforms. If you override
 | `session_download_limit` | `0` | Daemon-wide download cap in payload bytes per second. `0` is unlimited. Paces requests, not payload already in flight. |
 | `session_upload_limit` | `0` | Daemon-wide upload cap in payload bytes per second. `0` is unlimited. |
 | `write_queue_bytes` | `16777216` (16 MiB) | Received data waiting to be written, per torrent, 16 KiB–1 GiB. Completed seeds cap their queue at 512 KiB. |
-| `active_downloads` | `4` | How many torrents may download at once, `0`–`64`. |
-| `active_seeds` | `16` | How many complete torrents may seed at once, `0`–`100000`. |
+| `active_downloads` | `8` | How many torrents may download at once, `0`–`64`. |
+| `active_seeds` | `256` | How many complete torrents may seed at once, `0`–`100000`. |
 | `dht_bootstrap` | four public routers | `host:port` or `[IPv6]:port` routers used to join the DHT, at most 16. Names resolve separately for each enabled address family. `[]` disables bootstrapping from routers (saved DHT nodes are still used); it does not disable the DHT. |
 
 Session caps are shared across torrents and apply in addition to nonzero

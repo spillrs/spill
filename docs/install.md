@@ -191,7 +191,7 @@ sed "s|/usr/local/bin/spill|$(command -v spill)|" deploy/spill-user.service \
 Review `~/.config/spill/spill.toml` **before** starting the service:
 - Built-in default paths are commented out in the template; any path you uncomment
   must be absolute (`~` is not expanded).
-- The template enables `web_listen = "127.0.0.1:8080"` by default. Comment it out
+- The web interface listens on `127.0.0.1:8080` by default. Set `web_listen = ""`
   on shared machines you do not trust; see [Web security model](web.md#security-model).
 - Validate edits with `spill serve --config ~/.config/spill/spill.toml --check`.
 

@@ -20,6 +20,7 @@ pub struct Config {
     pub download_dir: PathBuf,
     pub control_socket: PathBuf,
     pub listen: SocketAddr,
+    #[serde(deserialize_with = "web_listen")]
     pub web_listen: Option<SocketAddr>,
     pub allow_local_network: bool,
     pub utp: bool,
@@ -38,6 +39,15 @@ pub struct Config {
     pub defaults: Settings,
     pub logging: crate::logging::Config,
     pub remote_storage: Option<crate::remote_storage::Config>,
+}
+fn web_listen<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<SocketAddr>, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    if value.is_empty() {
+        return Ok(None);
+    }
+    value.parse().map(Some).map_err(serde::de::Error::custom)
 }
 fn mapping_gateway<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -78,7 +88,7 @@ impl Default for Config {
             download_dir: home().join("Downloads"),
             control_socket: socket(),
             listen: "0.0.0.0:6881".parse().unwrap(),
-            web_listen: None,
+            web_listen: Some("127.0.0.1:8080".parse().unwrap()),
             allow_local_network: false,
             utp: true,
             peer_encryption: spill::engine::session::PeerEncryption::default(),
@@ -89,8 +99,8 @@ impl Default for Config {
             session_download_limit: 0,
             session_upload_limit: 0,
             write_queue_bytes: Profile::DEFAULT.write_queue_bytes,
-            active_downloads: 4,
-            active_seeds: 16,
+            active_downloads: 8,
+            active_seeds: 256,
             dht_bootstrap: spill::engine::session::dht::default_routers(),
             defaults: Default::default(),
             logging: Default::default(),
@@ -99,8 +109,8 @@ impl Default for Config {
     }
 }
 impl Config {
-    pub fn load(path: Option<&Path>) -> io::Result<Self> {
-        let config: Self = match path {
+    pub fn read(path: Option<&Path>) -> io::Result<Self> {
+        match path {
             Some(path) => {
                 let bytes = std::fs::read(path)?;
                 if bytes.len() > 64 * 1024 {
@@ -113,18 +123,20 @@ impl Config {
                     std::str::from_utf8(&bytes)
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
                 )
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
             }
-            None => Self::default(),
-        };
-        config.defaults.validate()?;
-        config.logging.validate()?;
-        if let Some(remote) = &config.remote_storage {
+            None => Ok(Self::default()),
+        }
+    }
+    pub fn validate(&self) -> io::Result<()> {
+        self.defaults.validate()?;
+        self.logging.validate()?;
+        if let Some(remote) = &self.remote_storage {
             remote.validate()?;
         }
-        spill::engine::session::dht::validate_routers(&config.dht_bootstrap)?;
-        config.profile().validate()?;
-        if config
+        spill::engine::session::dht::validate_routers(&self.dht_bootstrap)?;
+        self.profile().validate()?;
+        if self
             .session_peers
             .is_some_and(|n| !(1..=262_144).contains(&n))
         {
@@ -133,25 +145,25 @@ impl Config {
                 "session_peers must be between 1 and 262144",
             ));
         }
-        if config.active_downloads > MAX_DOWNLOADS
-            || config.active_seeds > MAX_ONLINE_SEEDS
-            || config.active_downloads + config.active_seeds == 0
+        if self.active_downloads > MAX_DOWNLOADS
+            || self.active_seeds > MAX_ONLINE_SEEDS
+            || self.active_downloads + self.active_seeds == 0
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "active_downloads (0..=64) and active_seeds (0..=100000) require a nonzero active cap",
             ));
         }
-        if config.web_listen.is_some_and(|a| !a.ip().is_loopback()) {
+        if self.web_listen.is_some_and(|a| !a.ip().is_loopback()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "web_listen must be a loopback address",
             ));
         }
         for (name, path) in [
-            ("state_dir", &config.state_dir),
-            ("download_dir", &config.download_dir),
-            ("control_socket", &config.control_socket),
+            ("state_dir", &self.state_dir),
+            ("download_dir", &self.download_dir),
+            ("control_socket", &self.control_socket),
         ] {
             if !path.is_absolute() {
                 return Err(io::Error::new(
@@ -162,7 +174,7 @@ impl Config {
                 ));
             }
         }
-        Ok(config)
+        Ok(())
     }
     pub fn profile(&self) -> Profile {
         Profile {

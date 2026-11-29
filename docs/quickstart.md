@@ -7,10 +7,12 @@ spill serve
 ```
 
 Leave it running in the foreground and use a second terminal for the commands
-below. Downloads default to `~/Downloads`. If using a config, start with
-`spill serve --config /path/to/spill.toml` (validate a config first with
-`spill serve --config /path/to/spill.toml --check`). Set `SPILL_SOCKET` or pass
-`--socket PATH` to client commands if you configured a different `control_socket`.
+below. Downloads default to `~/Downloads`, and the loopback web interface is
+available immediately at <http://127.0.0.1:8080>. Common overrides work directly
+as flags—for example `spill serve --download-dir ./downloads --web 127.0.0.1:8081`
+or `spill serve --no-web`—or pass an explicit TOML config with
+`spill serve --config /path/to/spill.toml` (validate first with `--check`). Set
+`SPILL_SOCKET` or pass `--socket PATH` if you use a different `control_socket`.
 Automation should manage `serve` as a persistent process; check `spill health`
 before starting another daemon.
 
@@ -60,18 +62,11 @@ with `spill shutdown`.
 
 ## Use the web interface
 
-Create a minimal TOML config (omitted keys keep their defaults), for example:
-
-```sh
-mkdir -p ~/.config/spill
-printf 'web_listen = "127.0.0.1:8080"\n' > ~/.config/spill/spill.toml
-```
-
-Stop the daemon and restart with
-`spill serve --config ~/.config/spill/spill.toml`, then open
-<http://127.0.0.1:8080>. The page shows progress, rates, ratios and
-errors, adds torrents and magnets, and edits settings and file priorities.
-See [Web interface and HTTP API](web.md).
+With `spill serve` running, open <http://127.0.0.1:8080>. The page shows
+progress, rates, ratios and errors, adds torrents and magnets, and edits
+settings and file priorities. To pick another loopback port or turn the web
+interface off, pass `--web 127.0.0.1:8081` or `--no-web` (or set `web_listen` in
+a TOML config). See [Web interface and HTTP API](web.md).
 
 ## Next steps
 

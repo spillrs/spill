@@ -116,7 +116,7 @@ def benchmark(binary, root, pieces):
     socket = root / "control.sock"
     config = root / "spill.toml"
     config.write_text(f'state_dir = "{state}"\ndownload_dir = "{root}/downloads"\ncontrol_socket = "{socket}"\n'
-                      'listen = "127.0.0.1:0"\nport_mapping = false\ndht_bootstrap = []\n')
+                      'listen = "127.0.0.1:0"\nweb_listen = ""\nport_mapping = false\ndht_bootstrap = []\n')
     timings = {64: [], 1024: []}
     finished = threading.Event()
     ingest_done = threading.Event()

@@ -1,12 +1,13 @@
 # Web interface and HTTP API
 
-## Enabling it
+## Enabling and configuring it
 
-The web interface is off by default. Set a loopback address in the config and
-restart the daemon:
+The web interface is enabled by default on `127.0.0.1:8080`. To change the
+loopback address or disable it, pass `--web ADDR` / `--no-web` to `spill serve`,
+or set `web_listen` in your config file and restart the daemon:
 
 ```toml
-web_listen = "127.0.0.1:8080"
+web_listen = "127.0.0.1:8080"  # set "" to disable
 ```
 
 Only loopback addresses (`127.0.0.1`, `::1`) are accepted. To use it from

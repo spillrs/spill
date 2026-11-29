@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use serde_json::{Map, Value};
 use std::{
     io::{self, IsTerminal, Read},
+    net::SocketAddr,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -21,7 +22,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 )]
 pub struct Cli {
     #[arg(long, global = true)]
-    /// Unix control socket of the running daemon (defaults to SPILL_SOCKET or platform default).
+    /// Unix control socket path (client commands default to SPILL_SOCKET or platform default; serve overrides control_socket).
     pub socket: Option<PathBuf>,
     #[arg(long, global = true)]
     /// Print response data as JSON for automation.
@@ -29,17 +30,40 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
 }
+#[derive(Clone, Debug, Default, clap::Args)]
+pub struct ServeArgs {
+    /// TOML config path; omit to use built-in defaults.
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+    /// Validate configuration and exit without starting the daemon.
+    #[arg(long)]
+    pub check: bool,
+    /// Listen address for TCP/uTP peers, DHT, and UDP trackers (e.g. 0.0.0.0:6881).
+    #[arg(long, value_name = "ADDR")]
+    pub listen: Option<SocketAddr>,
+    /// Loopback address for the web interface (default: 127.0.0.1:8080).
+    #[arg(long, value_name = "ADDR", conflicts_with = "no_web")]
+    pub web: Option<SocketAddr>,
+    /// Disable the web interface.
+    #[arg(long, conflicts_with = "web")]
+    pub no_web: bool,
+    /// Default directory for downloaded torrents (relative paths resolve from the current directory).
+    #[arg(long, value_name = "DIR")]
+    pub download_dir: Option<PathBuf>,
+    /// Directory for catalog, lock file, and debug log (relative paths resolve from the current directory).
+    #[arg(long, value_name = "DIR")]
+    pub state_dir: Option<PathBuf>,
+    /// Maximum concurrent active downloads (0-64).
+    #[arg(long, value_name = "N")]
+    pub active_downloads: Option<usize>,
+    /// Maximum concurrent online seeds (0-100000).
+    #[arg(long, value_name = "N")]
+    pub active_seeds: Option<usize>,
+}
 #[derive(Subcommand)]
 pub enum Command {
     /// Run the single-user daemon in the foreground.
-    Serve {
-        /// TOML config path; omit to use built-in defaults.
-        #[arg(long)]
-        config: Option<PathBuf>,
-        /// Validate configuration and exit without starting the daemon.
-        #[arg(long)]
-        check: bool,
-    },
+    Serve(ServeArgs),
     /// Create a .torrent from a file or directory without a running daemon.
     Create(crate::create::Arguments),
     /// Inspect a .torrent file or magnet link without a running daemon.

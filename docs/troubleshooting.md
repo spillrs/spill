@@ -114,7 +114,7 @@ Validate a config file without touching a running daemon using
 | `control socket already in use` | Another spill is running with the same socket. |
 | `state directory … is already locked by another spill daemon` | Another spill holds `daemon.lock` in the same `state_dir`. |
 | `unsupported catalog version` | Use a compatible spill binary: the catalog is newer than this binary supports or is a nonempty unversioned catalog. Do not reset its version manually. See [Upgrading](install.md#upgrading). |
-| `<key> must be an absolute path` / `web_listen must be a loopback address` / `active_downloads + active_seeds must be between 1 and 64` | Fix the named config key. TOML does not expand `~`. |
+| `<key> must be an absolute path` / `web_listen must be a loopback address` / `active_downloads (0..=64) and active_seeds (0..=100000) require a nonzero active cap` | Fix the named config key. TOML does not expand `~`. |
 | `unknown field …` | A typo or unsupported key in the config. |
 
 ## Adding a torrent fails

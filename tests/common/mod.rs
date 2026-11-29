@@ -74,7 +74,7 @@ impl DaemonConfig {
                     "download_dir": root.join("downloads"),
                     "control_socket": root.join("control.sock"),
                     "listen": self.listen,
-                    "web_listen": self.web_listen,
+                    "web_listen": self.web_listen.map(|a| a.to_string()).unwrap_or_default(),
                     "allow_local_network": self.allow_local_network,
                     "port_mapping": self.port_mapping,
                     "port_mapping_gateway": self.port_mapping_gateway,

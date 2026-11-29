@@ -5,11 +5,11 @@
 # download_dir = "/home/YOU/Downloads"
 # control_socket = "/run/user/1000/spill.sock"
 listen = "0.0.0.0:6881"
-# Omit web_listen to disable HTTP. Loopback addresses only.
+# Set web_listen = "" to disable HTTP. Loopback addresses only.
 web_listen = "127.0.0.1:8080"
 allow_local_network = false
-active_downloads = 4
-active_seeds = 16
+active_downloads = 8
+active_seeds = 256
 # dht_bootstrap = [] # disable public bootstrap routers, not DHT
 
 # stderr goes to the terminal/journal; detailed logs append to state_dir/debug.log.

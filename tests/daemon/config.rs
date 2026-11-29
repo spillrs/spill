@@ -105,7 +105,7 @@ async fn platform_default_paths_work_for_daemon_and_cli() {
     let config = root.0.join("defaults.toml");
     std::fs::write(
         &config,
-        "listen=\"127.0.0.1:0\"\nport_mapping=false\ndht_bootstrap=[]\n\
+        "listen=\"127.0.0.1:0\"\nweb_listen=\"\"\nport_mapping=false\ndht_bootstrap=[]\n\
          session_download_limit=12345\nsession_upload_limit=0\ndefaults = {\n\
          dht=false,\ntrackers=false,\npex=false,\nweb_seeds=false,\n}\n",
     )
@@ -143,6 +143,59 @@ async fn platform_default_paths_work_for_daemon_and_cli() {
     let row: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(row["id"], id);
     daemon.stop().await;
+
+    // Verify built-in defaults and serve CLI overrides (including relative paths without HOME).
+    let defaults = tokio::process::Command::new(BIN)
+        .args(["--json", "serve", "--check"])
+        .env("HOME", &home.0)
+        .output()
+        .await
+        .unwrap();
+    assert!(defaults.status.success(), "{defaults:?}");
+    let defaults: serde_json::Value = serde_json::from_slice(&defaults.stdout).unwrap();
+    assert_eq!(defaults["web_listen"], "127.0.0.1:8080");
+    assert_eq!(defaults["active_downloads"], 8);
+    assert_eq!(defaults["active_seeds"], 256);
+
+    let overridden = tokio::process::Command::new(BIN)
+        .args([
+            "--json",
+            "--socket",
+            "alt.sock",
+            "serve",
+            "--check",
+            "--no-web",
+            "--listen",
+            "127.0.0.1:0",
+            "--download-dir",
+            "dl",
+            "--state-dir",
+            "st",
+            "--active-downloads",
+            "2",
+            "--active-seeds",
+            "500",
+        ])
+        .current_dir(&root.0)
+        .env_remove("HOME")
+        .output()
+        .await
+        .unwrap();
+    assert!(overridden.status.success(), "{overridden:?}");
+    let overridden: serde_json::Value = serde_json::from_slice(&overridden.stdout).unwrap();
+    assert_eq!(overridden["web_listen"], serde_json::Value::Null);
+    assert_eq!(overridden["listen"], "127.0.0.1:0");
+    assert_eq!(
+        overridden["download_dir"],
+        root.0.join("dl").to_str().unwrap()
+    );
+    assert_eq!(overridden["state_dir"], root.0.join("st").to_str().unwrap());
+    assert_eq!(
+        overridden["control_socket"],
+        root.0.join("alt.sock").to_str().unwrap()
+    );
+    assert_eq!(overridden["active_downloads"], 2);
+    assert_eq!(overridden["active_seeds"], 500);
 }
 
 #[tokio::test]

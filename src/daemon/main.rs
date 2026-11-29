@@ -46,11 +46,16 @@ fn main() -> ExitCode {
             return ExitCode::from(code);
         }
     };
-    if socket_flag && !matches!(cli.command, cli::Command::Client(_)) {
-        eprintln!("--socket is only valid for daemon client commands");
+    if socket_flag
+        && !matches!(
+            cli.command,
+            cli::Command::Client(_) | cli::Command::Serve(_)
+        )
+    {
+        eprintln!("--socket is only valid for 'spill serve' and daemon client commands");
         return ExitCode::from(2);
     }
-    if json_flag && matches!(cli.command, cli::Command::Serve { check: false, .. }) {
+    if json_flag && matches!(&cli.command, cli::Command::Serve(args) if !args.check) {
         eprintln!("--json is not supported with 'spill serve' (pass --check to validate config)");
         return ExitCode::from(2);
     }
@@ -62,10 +67,9 @@ fn main() -> ExitCode {
             snapshot,
             state_dir,
         } => Some(catalog::restore(snapshot, state_dir)),
-        cli::Command::Serve {
-            config,
-            check: true,
-        } => Some(check_config(config.as_deref(), cli.json)),
+        cli::Command::Serve(args) if args.check => {
+            Some(check_config(args, cli.socket.as_deref(), cli.json))
+        }
         _ => None,
     };
     if let Some(result) = offline {
@@ -90,13 +94,15 @@ fn main() -> ExitCode {
             cli::Command::Create(_)
             | cli::Command::Inspect(_)
             | cli::Command::Verify(_)
-            | cli::Command::RestoreCatalog { .. }
-            | cli::Command::Serve { check: true, .. } => {
+            | cli::Command::RestoreCatalog { .. } => {
                 unreachable!("offline commands are dispatched before starting the runtime")
             }
-            cli::Command::Serve { config, .. } => {
+            cli::Command::Serve(args) if args.check => {
+                unreachable!("offline commands are dispatched before starting the runtime")
+            }
+            cli::Command::Serve(args) => {
                 let mut logging = logging::Logging::init();
-                match serve(config.as_deref(), &mut logging).await {
+                match serve(&args, cli.socket.as_deref(), &mut logging).await {
                     Ok(()) => 0,
                     Err(error) => {
                         let code = if error.kind() == io::ErrorKind::InvalidInput {
@@ -122,23 +128,69 @@ fn main() -> ExitCode {
     ExitCode::from(code)
 }
 
-fn check_config(path: Option<&std::path::Path>, json: bool) -> io::Result<()> {
-    let config = config::Config::load(path)?;
+fn resolve_path(path: &std::path::Path) -> io::Result<std::path::PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()?.join(path))
+    }
+}
+
+fn load_config(
+    args: &cli::ServeArgs,
+    socket: Option<&std::path::Path>,
+) -> io::Result<config::Config> {
+    let mut config = config::Config::read(args.config.as_deref())?;
+    if let Some(listen) = args.listen {
+        config.listen = listen;
+    }
+    if args.no_web {
+        config.web_listen = None;
+    } else if let Some(web) = args.web {
+        config.web_listen = Some(web);
+    }
+    if let Some(dir) = &args.download_dir {
+        config.download_dir = resolve_path(dir)?;
+    }
+    if let Some(dir) = &args.state_dir {
+        config.state_dir = resolve_path(dir)?;
+    }
+    if let Some(path) = socket {
+        config.control_socket = resolve_path(path)?;
+    }
+    if let Some(downloads) = args.active_downloads {
+        config.active_downloads = downloads;
+    }
+    if let Some(seeds) = args.active_seeds {
+        config.active_seeds = seeds;
+    }
+    config.validate()?;
+    Ok(config)
+}
+
+fn check_config(
+    args: &cli::ServeArgs,
+    socket: Option<&std::path::Path>,
+    json: bool,
+) -> io::Result<()> {
+    let config = load_config(args, socket)?;
     if json {
         println!(
             "{}",
             serde_json::json!({
                 "valid": true,
-                "config": path.map(|p| p.display().to_string()),
+                "config": args.config.as_ref().map(|p| p.display().to_string()),
                 "state_dir": config.state_dir,
                 "download_dir": config.download_dir,
                 "control_socket": config.control_socket,
                 "listen": config.listen,
                 "web_listen": config.web_listen,
+                "active_downloads": config.active_downloads,
+                "active_seeds": config.active_seeds,
                 "remote_storage": config.remote_storage.is_some(),
             })
         );
-    } else if let Some(path) = path {
+    } else if let Some(path) = &args.config {
         println!("Configuration valid: {}", path.display());
     } else {
         println!("Configuration valid (built-in defaults)");
@@ -163,8 +215,12 @@ async fn interrupt() -> io::Result<()> {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! { result = tokio::signal::ctrl_c() => result, _ = term.recv() => Ok(()) }
 }
-async fn serve(path: Option<&std::path::Path>, logging: &mut logging::Logging) -> io::Result<()> {
-    let config = config::Config::load(path)?;
+async fn serve(
+    args: &cli::ServeArgs,
+    socket: Option<&std::path::Path>,
+    logging: &mut logging::Logging,
+) -> io::Result<()> {
+    let config = load_config(args, socket)?;
     let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
     let target = limit.maximum.unwrap_or(1 << 20);
     // Darwin rejects an infinite soft limit even when the hard limit is infinite.
@@ -243,7 +299,7 @@ async fn serve(path: Option<&std::path::Path>, logging: &mut logging::Logging) -
     logging.configure(&config.logging, &config.state_dir, lock)?;
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
-        config = %path.map_or_else(|| "built-in defaults".to_owned(), |p| p.display().to_string()),
+        config = %args.config.as_ref().map_or_else(|| "built-in defaults".to_owned(), |p| p.display().to_string()),
         state_dir = %config.state_dir.display(),
         "daemon_starting"
     );

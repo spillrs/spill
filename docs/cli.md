@@ -1,7 +1,7 @@
 # Command line
 
 ```text
-spill serve [--config PATH] [--check]
+spill [--socket PATH] serve [--config PATH] [--check] [OPTIONS]
 spill [--json] create [OPTIONS] TARGET
 spill [--json] inspect SOURCE
 spill [--json] verify FILE.torrent --path DIR
@@ -12,7 +12,11 @@ spill --version
 `spill serve` runs the daemon in the foreground, writing operational logs to
 stderr (respecting `NO_COLOR`) and appending detailed logs to
 `<state_dir>/debug.log`. Pass `--check` to validate configuration without
-starting the daemon. See [Logging](configuration.md#logging-logging) for filters.
+starting the daemon. Quick flags (`--listen ADDR`, `--web ADDR`, `--no-web`,
+`--download-dir DIR`, `--state-dir DIR`, `--socket PATH`,
+`--active-downloads N`, `--active-seeds N`) override values from `--config` or
+built-in defaults; relative directory and socket flags resolve from the current
+directory. See [Logging](configuration.md#logging-logging) for filters.
 
 `spill create` creates torrent files locally, `spill inspect` reads metainfo or
 magnet links, and `spill verify` checks existing payload without a daemon.
@@ -24,7 +28,8 @@ Client commands talk to a running daemon over its Unix socket. Without `--socket
 - macOS: `~/Library/Application Support/spill/spill.sock`.
 
 Pass `--socket` (or export `SPILL_SOCKET`) if your config sets a different
-`control_socket`. `--socket` is accepted only for daemon client commands.
+`control_socket`. `--socket` is accepted for `spill serve` (overriding
+`control_socket`) and daemon client commands.
 
 `--json` prints raw JSON response data instead of human-readable text, one
 document per line. Use it for scripts. `--socket` and `--json` can appear
@@ -71,7 +76,7 @@ IDs; `list` text mode displays a 12-character prefix for compact columns.
 
 | Command | What it does |
 |---|---|
-| `serve [--config PATH] [--check]` | Run the daemon in the foreground, or validate config and exit with `--check`. |
+| `serve [--config PATH] [--check] [OPTIONS]` | Run the daemon in the foreground, or validate effective config and exit with `--check`. Supports `--listen`, `--web`, `--no-web`, `--download-dir`, `--state-dir`, `--socket`, `--active-downloads`, and `--active-seeds`. |
 | `health` | Plain-text daemon health: version, listeners, inbound peer observations, port mapping, debug log status/path, and admission state. Use `--json` for structured output. See [Health](#health). |
 | `set-bandwidth [--download BPS] [--upload BPS]` | Change one or both daemon-wide caps without restarting torrents. At least one flag is required; omitted caps stay unchanged; `0` means unlimited. Restart restores configured values. |
 | `export-catalog PATH` | Export a consistent SQLite catalog snapshot to a new absolute path (local CLI only; not exposed over HTTP). See [Catalog backup and restore](#catalog-backup-and-restore). |

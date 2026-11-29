@@ -133,7 +133,7 @@ def write_config(path, *, state, destination, control_socket, host, trackers=Tru
                  active_downloads=1, active_seeds=1, download_limit=None,
                  peers=None, write_queue_bytes=None, peer_encryption="allowed"):
     values = {"state_dir": str(state), "download_dir": str(destination),
-              "control_socket": str(control_socket), "listen": f"{host}:0",
+              "control_socket": str(control_socket), "listen": f"{host}:0", "web_listen": "",
               "allow_local_network": True, "port_mapping": False,
               "active_downloads": active_downloads, "active_seeds": active_seeds,
               "dht_bootstrap": list(bootstrap), "utp": utp, "peer_encryption": peer_encryption}

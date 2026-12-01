@@ -87,10 +87,7 @@ pub fn run_config(args: &ConfigArgs, json: bool) -> io::Result<()> {
             }
             write_file(&path, DEFAULT_CONFIG)?;
             if json {
-                println!(
-                    "{}",
-                    serde_json::json!({"path": path, "created": true})
-                );
+                println!("{}", serde_json::json!({"path": path, "created": true}));
             } else {
                 println!("Wrote default configuration to {}", path.display());
                 println!(
@@ -182,7 +179,9 @@ pub fn run_service(args: &ServiceArgs, json: bool) -> io::Result<()> {
                     println!("Web UI:                 {url}");
                 }
                 if started {
-                    println!("\nService is running. Check status with `spill health` or `spill logs`.");
+                    println!(
+                        "\nService is running. Check status with `spill health` or `spill logs`."
+                    );
                 } else {
                     println!("\nService file written (--no-start).");
                 }
@@ -194,22 +193,31 @@ pub fn run_service(args: &ServiceArgs, json: bool) -> io::Result<()> {
         }
         ServiceCommand::Uninstall => {
             let unit_path = service_path();
-            disable_service(&unit_path)?;
-            let removed = match std::fs::remove_file(&unit_path) {
-                Ok(()) => true,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                Err(error) => return Err(error),
+            let exists = unit_path.exists();
+            let stopped = disable_service(&unit_path, exists)?;
+            let removed = if exists {
+                match std::fs::remove_file(&unit_path) {
+                    Ok(()) => true,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                false
             };
             #[cfg(not(target_os = "macos"))]
-            let _ = Command::new("systemctl")
-                .args(["--user", "daemon-reload"])
-                .status();
+            if removed {
+                run_checked("systemctl", &["--user", "daemon-reload"])?;
+            }
             if json {
                 println!(
                     "{}",
-                    serde_json::json!({"uninstalled": true, "service_path": unit_path, "removed": removed})
+                    serde_json::json!({
+                        "uninstalled": removed || stopped,
+                        "service_path": unit_path,
+                        "removed": removed,
+                    })
                 );
-            } else if removed {
+            } else if removed || stopped {
                 println!("Uninstalled user service: {}", unit_path.display());
                 println!("Config, state, and downloaded files were kept.");
             } else {
@@ -221,7 +229,8 @@ pub fn run_service(args: &ServiceArgs, json: bool) -> io::Result<()> {
 }
 
 fn current_exe() -> io::Result<PathBuf> {
-    std::env::current_exe().map_err(|e| io::Error::other(format!("cannot locate spill binary: {e}")))
+    std::env::current_exe()
+        .map_err(|e| io::Error::other(format!("cannot locate spill binary: {e}")))
 }
 
 fn resolve_config_path(config: Option<&Path>) -> io::Result<PathBuf> {
@@ -304,11 +313,21 @@ fn enable_service(_unit_path: &Path, _state_dir: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn disable_service(_unit_path: &Path) -> io::Result<()> {
-    let _ = Command::new("systemctl")
-        .args(["--user", "disable", "--now", "spill"])
-        .status();
-    Ok(())
+fn disable_service(_unit_path: &Path, exists: bool) -> io::Result<bool> {
+    if !exists {
+        let active = Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", "spill"])
+            .output();
+        return match active {
+            Ok(out) if out.status.success() => {
+                run_checked("systemctl", &["--user", "stop", "spill"])?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        };
+    }
+    run_checked("systemctl", &["--user", "disable", "--now", "spill"])?;
+    Ok(true)
 }
 
 #[cfg(target_os = "macos")]
@@ -389,13 +408,30 @@ fn enable_service(plist_path: &Path, state_dir: &Path) -> io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn disable_service(plist_path: &Path) -> io::Result<()> {
+fn disable_service(plist_path: &Path, exists: bool) -> io::Result<bool> {
     let domain = launchd_domain();
-    let plist = plist_path.display().to_string();
-    let _ = Command::new("launchctl")
-        .args(["bootout", &domain, &plist])
-        .status();
-    Ok(())
+    let target = format!("{domain}/rs.spill.daemon");
+    let probe = Command::new("launchctl")
+        .args(["print", &target])
+        .output()
+        .map_err(|e| io::Error::other(format!("cannot run launchctl print {target}: {e}")))?;
+    if !probe.status.success() {
+        let stderr = String::from_utf8_lossy(&probe.stderr);
+        if stderr.contains("Could not find service") || probe.status.code() == Some(113) {
+            return Ok(false);
+        }
+        return Err(io::Error::other(format!(
+            "launchctl print {target} failed: {}",
+            stderr.trim()
+        )));
+    }
+    if exists {
+        let plist = plist_path.display().to_string();
+        run_checked("launchctl", &["bootout", &domain, &plist])?;
+    } else {
+        run_checked("launchctl", &["bootout", &target])?;
+    }
+    Ok(true)
 }
 
 fn run_checked(program: &str, args: &[&str]) -> io::Result<()> {

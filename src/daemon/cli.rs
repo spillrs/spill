@@ -147,8 +147,8 @@ pub enum Operation {
     Wait {
         #[arg(required = true)]
         ids: Vec<String>,
-        /// Abort after this many seconds if torrents are not yet complete.
-        #[arg(long, value_name = "SECS")]
+        /// Abort after this many seconds (1..=31536000) if torrents are not yet complete.
+        #[arg(long, value_name = "SECS", value_parser = parse_timeout)]
         timeout: Option<u64>,
     },
     /// Show one torrent's progress, settings, accounting, peers, and sources.
@@ -243,6 +243,18 @@ pub async fn query(path: &Path, request: &Request) -> Result<Response, Error> {
     serde_json::from_slice(&bytes)
         .map_err(|e| Error::Transport(format!("{}: invalid response: {e}", path.display())))
 }
+fn parse_timeout(raw: &str) -> Result<u64, String> {
+    let secs: u64 = raw
+        .parse()
+        .map_err(|_| format!("invalid timeout '{raw}' (expected integer seconds 1..=31536000)"))?;
+    if !(1..=31_536_000).contains(&secs) {
+        return Err(format!(
+            "timeout must be between 1 and 31536000 seconds, got {secs}"
+        ));
+    }
+    Ok(secs)
+}
+
 fn parse_rate(raw: &str) -> Result<u64, String> {
     let trimmed = raw.trim();
     let trimmed = trimmed
@@ -269,7 +281,11 @@ fn parse_rate(raw: &str) -> Result<u64, String> {
         "k" | "kb" | "kib" => 1024.0,
         "m" | "mb" | "mib" => 1024.0 * 1024.0,
         "g" | "gb" | "gib" => 1024.0 * 1024.0 * 1024.0,
-        _ => return Err(format!("invalid rate unit in '{raw}' (use B, K/KiB, M/MiB, G/GiB)")),
+        _ => {
+            return Err(format!(
+                "invalid rate unit in '{raw}' (use B, K/KiB, M/MiB, G/GiB)"
+            ));
+        }
     };
     let bytes = (value * scale).round();
     if !bytes.is_finite() || bytes > u64::MAX as f64 {
@@ -905,19 +921,11 @@ async fn run_add(
     }
 }
 
-async fn run_wait(
-    socket: &Path,
-    ids: Vec<String>,
-    timeout: Option<u64>,
-    json: bool,
-) -> Result<(), Error> {
-    let deadline = timeout.map(|secs| tokio::time::Instant::now() + Duration::from_secs(secs));
-    let interrupted = crate::interrupt();
-    tokio::pin!(interrupted);
+async fn wait_complete(socket: &Path, ids: &[String]) -> Result<Vec<Value>, Error> {
     loop {
         let mut snapshots = Vec::with_capacity(ids.len());
         let mut all_complete = true;
-        for id in &ids {
+        for id in ids {
             let response = query(socket, &Request::Get { id: id.clone() }).await?;
             if response.code != 0 {
                 return Err(Error::Remote(
@@ -934,32 +942,48 @@ async fn run_wait(
             snapshots.push(response.data);
         }
         if all_complete {
-            if json {
-                if snapshots.len() == 1 {
-                    println!("{}", snapshots.into_iter().next().unwrap());
-                } else {
-                    println!("{}", Value::Array(snapshots));
-                }
-            } else {
-                for row in &snapshots {
-                    let id = row["id"].as_str().unwrap_or("");
-                    let name = clean(row["name"].as_str().unwrap_or("magnet"));
-                    println!("completed {id} ({name})");
-                }
+            return Ok(snapshots);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn run_wait(
+    socket: &Path,
+    ids: Vec<String>,
+    timeout: Option<u64>,
+    json: bool,
+) -> Result<(), Error> {
+    let interrupted = crate::interrupt();
+    tokio::pin!(interrupted);
+    let snapshots = tokio::select! {
+        _ = &mut interrupted => return Err(Error::Interrupted),
+        result = async {
+            match timeout {
+                Some(secs) => tokio::time::timeout(
+                    Duration::from_secs(secs),
+                    wait_complete(socket, &ids),
+                )
+                .await
+                .map_err(|_| Error::Remote(1, "timed out waiting for torrents to complete".into()))?,
+                None => wait_complete(socket, &ids).await,
             }
-            return Ok(());
+        } => result?,
+    };
+    if json {
+        if snapshots.len() == 1 {
+            println!("{}", snapshots.into_iter().next().unwrap());
+        } else {
+            println!("{}", Value::Array(snapshots));
         }
-        if deadline.is_some_and(|limit| tokio::time::Instant::now() >= limit) {
-            return Err(Error::Remote(
-                1,
-                "timed out waiting for torrents to complete".into(),
-            ));
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {},
-            _ = &mut interrupted => return Err(Error::Interrupted),
+    } else {
+        for row in &snapshots {
+            let id = row["id"].as_str().unwrap_or("");
+            let name = clean(row["name"].as_str().unwrap_or("magnet"));
+            println!("completed {id} ({name})");
         }
     }
+    Ok(())
 }
 
 async fn run_logs(socket: &Path, follow: bool, json: bool) -> Result<(), Error> {

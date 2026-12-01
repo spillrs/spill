@@ -204,9 +204,7 @@ impl Config {
             if !path.is_absolute() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!(
-                        "{name} must be an absolute path (or start with ~/ when HOME is set)"
-                    ),
+                    format!("{name} must be an absolute path (or start with ~/ when HOME is set)"),
                 ));
             }
         }

@@ -211,7 +211,7 @@ async fn web_url_add_requires_auth_and_applies_private_torrent_policy() {
     )
     .await;
     let index = http(address, "GET", "/", None, b"").await;
-    assert!(index.contains("Magnet link or torrent URL"));
+    assert!(index.contains("Magnet links or torrent URLs"));
     let token = index
         .split("const token='")
         .nth(1)

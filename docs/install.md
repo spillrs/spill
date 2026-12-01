@@ -17,10 +17,10 @@ atomically. It does not use sudo, change shell profiles, or start a service. If
 run `"$HOME/.local/bin/spill"` directly.
 
 Requires `curl`, `tar`, and `sha256sum` or `shasum`. Customize the version or
-directory with environment variables or flags:
+directory with flags (or pass `SPILL_INSTALL_DIR` / `SPILL_VERSION` to `sh`):
 
 ```sh
-SPILL_INSTALL_DIR=/usr/local/bin curl -fsSL https://spill.rs/install.sh | sh
+curl -fsSL https://spill.rs/install.sh | sh -s -- --install-dir "$HOME/bin"
 ```
 
 Or inspect and pin the script before running it:
@@ -80,7 +80,7 @@ fetches the prebuilt release archive directly:
 cargo binstall spill
 ```
 
-To build from source on Linux or macOS, install Rust 1.88+ (stable) and a C
+To build from source on Linux or macOS, install current stable Rust and a C
 compiler (SQLite is bundled; no other system libraries are needed):
 
 ```sh
@@ -168,7 +168,7 @@ set `web_listen = ""` in the config and restart the service; see
 ## macOS
 
 For Cargo/source installs, install Apple's command-line tools
-(`xcode-select --install`) and stable Rust 1.88+. Neither is needed for a
+(`xcode-select --install`) and current stable Rust. Neither is needed for a
 release binary. State and the control socket live in
 `~/Library/Application Support/spill`, and downloads in `~/Downloads`.
 

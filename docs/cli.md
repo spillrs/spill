@@ -99,7 +99,7 @@ IDs; `list` text mode displays a 12-character prefix for compact columns.
 | `config init [--output PATH] [--force]` | Write a commented starter config to the platform user config path (or `-` for stdout). |
 | `service install [--config PATH] [--no-start]` | Create a default config if missing, write the user systemd unit (Linux) or LaunchAgent plist (macOS) pointing to the current `spill` binary, and start it. |
 | `service print [--config PATH]` | Print the generated user-service definition to stdout without modifying files or service state. |
-| `service uninstall` | Stop, disable, and remove the user-level background service while keeping config, state, and downloaded files. |
+| `service uninstall` | Stop, disable, and remove the user-level background service while keeping config, state, and downloaded files. On Linux, this checks with the user service manager even if the unit file is missing, and reports an error if it cannot verify the service status. |
 | `create TARGET [OPTIONS]` | Create a v1, v2 or hybrid `.torrent` from a file or directory, without a daemon. See [Creating torrents](#creating-torrents). |
 | `inspect SOURCE` | Inspect a local `.torrent`, a quoted magnet link, or `-` for metainfo on stdin, without a daemon or network access. Prints a summary in text mode or full JSON with `--json`. See [Inspecting torrents and magnets](#inspecting-torrents-and-magnets). |
 | `verify FILE.torrent --path DIR` | Read-only, offline check of complete payload (`--output` is accepted as an alias for `--path`). Stops at the first failure. See [Verifying local payload](#verifying-local-payload). |

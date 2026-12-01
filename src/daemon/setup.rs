@@ -4,7 +4,7 @@ use clap::Subcommand;
 use std::{
     io,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output},
 };
 
 #[cfg(target_os = "macos")]
@@ -193,7 +193,7 @@ pub fn run_service(args: &ServiceArgs, json: bool) -> io::Result<()> {
         }
         ServiceCommand::Uninstall => {
             let unit_path = service_path();
-            let exists = unit_path.exists();
+            let exists = unit_path.try_exists()?;
             let stopped = disable_service(&unit_path, exists)?;
             let removed = if exists {
                 match std::fs::remove_file(&unit_path) {
@@ -315,15 +315,16 @@ fn enable_service(_unit_path: &Path, _state_dir: &Path) -> io::Result<()> {
 #[cfg(not(target_os = "macos"))]
 fn disable_service(_unit_path: &Path, exists: bool) -> io::Result<bool> {
     if !exists {
-        let active = Command::new("systemctl")
-            .args(["--user", "is-active", "--quiet", "spill"])
-            .output();
-        return match active {
-            Ok(out) if out.status.success() => {
+        let args = ["--user", "is-active", "--quiet", "spill"];
+        let output = run_command("systemctl", &args)?;
+        return match output.status.code() {
+            Some(0) => {
                 run_checked("systemctl", &["--user", "stop", "spill"])?;
                 Ok(true)
             }
-            _ => Ok(false),
+            // is-active uses 3 for inactive and 4 for unknown units.
+            Some(3 | 4) if output.stderr.is_empty() => Ok(false),
+            _ => Err(command_failure("systemctl", &args, &output)),
         };
     }
     run_checked("systemctl", &["--user", "disable", "--now", "spill"])?;
@@ -434,21 +435,29 @@ fn disable_service(plist_path: &Path, exists: bool) -> io::Result<bool> {
     Ok(true)
 }
 
-fn run_checked(program: &str, args: &[&str]) -> io::Result<()> {
-    let output = Command::new(program).args(args).output().map_err(|e| {
+fn run_command(program: &str, args: &[&str]) -> io::Result<Output> {
+    Command::new(program).args(args).output().map_err(|e| {
         io::Error::other(format!(
             "cannot run {program} {}: {e} (run `spill serve` directly if no user service manager is available)",
             args.join(" ")
         ))
-    })?;
+    })
+}
+
+fn command_failure(program: &str, args: &[&str], output: &Output) -> io::Error {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr.trim();
+    io::Error::other(if detail.is_empty() {
+        format!("{program} {} failed with {}", args.join(" "), output.status)
+    } else {
+        format!("{program} {} failed: {detail}", args.join(" "))
+    })
+}
+
+fn run_checked(program: &str, args: &[&str]) -> io::Result<()> {
+    let output = run_command(program, args)?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        return Err(io::Error::other(if detail.is_empty() {
-            format!("{program} {} failed with {}", args.join(" "), output.status)
-        } else {
-            format!("{program} {} failed: {detail}", args.join(" "))
-        }));
+        return Err(command_failure(program, args, &output));
     }
     Ok(())
 }

@@ -8,14 +8,8 @@ use axum::{
     response::{Html, IntoResponse},
     routing::{get, post},
 };
-use std::{
-    io::{self, SeekFrom},
-    path::PathBuf,
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncSeekExt},
-    sync::watch,
-};
+use std::{io, path::PathBuf};
+use tokio::sync::watch;
 
 static WEB: &[(&str, &str, &[u8])] = &[
     (
@@ -249,34 +243,8 @@ async fn logs(State(app): State<App>, headers: HeaderMap) -> axum::response::Res
             supervisor.config.state_dir.join("debug.log"),
         )
     };
-    let result = async {
-        let (text, truncated) = if enabled {
-            match tokio::fs::File::open(path).await {
-                Ok(mut file) => {
-                    let length = file.metadata().await?.len();
-                    let start = length - length.min(64 * 1024);
-                    file.seek(SeekFrom::Start(start)).await?;
-                    let mut bytes = Vec::new();
-                    file.take(length - start).read_to_end(&mut bytes).await?;
-                    let first = if start > 0 {
-                        bytes
-                            .iter()
-                            .position(|&b| b == b'\n')
-                            .map_or(bytes.len(), |i| i + 1)
-                    } else {
-                        0
-                    };
-                    (
-                        String::from_utf8_lossy(&bytes[first..]).into_owned(),
-                        start > 0,
-                    )
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (String::new(), false),
-                Err(error) => return Err(error.into()),
-            }
-        } else {
-            (String::new(), false)
-        };
+    let result: Result<serde_json::Value, crate::control::Error> = async {
+        let (text, truncated) = crate::logging::read_tail(enabled, &path).await?;
         Ok(serde_json::json!({"enabled":enabled,"text":text,"truncated":truncated}))
     }
     .await;

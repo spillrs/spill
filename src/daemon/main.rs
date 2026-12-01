@@ -4,6 +4,7 @@ mod cli;
 mod config;
 mod control;
 mod create;
+mod download;
 mod encoding;
 mod extract;
 #[path = "../http.rs"]
@@ -14,6 +15,7 @@ mod metainfo_url;
 mod observation;
 mod remote_storage;
 mod settings;
+mod setup;
 mod supervisor;
 mod verify;
 mod web;
@@ -27,6 +29,17 @@ use std::{
     time::Duration,
 };
 use tokio::{sync::Mutex, task::JoinSet};
+
+fn print_error(error: impl std::fmt::Display, code: u8, json: bool) {
+    if json {
+        eprintln!(
+            "{}",
+            serde_json::json!({"error": error.to_string(), "code": code})
+        );
+    } else {
+        eprintln!("{error}");
+    }
+}
 
 fn main() -> ExitCode {
     let matches = match cli::Cli::command().try_get_matches() {
@@ -53,17 +66,27 @@ fn main() -> ExitCode {
             cli::Command::Client(_) | cli::Command::Serve(_)
         )
     {
-        eprintln!("--socket is only valid for 'spill serve' and daemon client commands");
+        print_error(
+            "--socket is only valid for 'spill serve' and daemon client commands",
+            2,
+            cli.json,
+        );
         return ExitCode::from(2);
     }
     if json_flag && matches!(&cli.command, cli::Command::Serve(args) if !args.check) {
-        eprintln!("--json is not supported with 'spill serve' (pass --check to validate config)");
+        print_error(
+            "--json is not supported with 'spill serve' (pass --check to validate config)",
+            2,
+            true,
+        );
         return ExitCode::from(2);
     }
     let offline = match &cli.command {
         cli::Command::Create(args) => Some(create::run(args, cli.json)),
         cli::Command::Inspect(args) => Some(inspect::run(args, cli.json)),
         cli::Command::Verify(args) => Some(verify::run(args, cli.json)),
+        cli::Command::Config(args) => Some(setup::run_config(args, cli.json)),
+        cli::Command::Service(args) => Some(setup::run_service(args, cli.json)),
         cli::Command::RestoreCatalog {
             snapshot,
             state_dir,
@@ -77,12 +100,13 @@ fn main() -> ExitCode {
         return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("{error}");
-                ExitCode::from(if error.kind() == io::ErrorKind::InvalidInput {
+                let code = if error.kind() == io::ErrorKind::InvalidInput {
                     2
                 } else {
                     1
-                })
+                };
+                print_error(error, code, cli.json);
+                ExitCode::from(code)
             }
         };
     }
@@ -95,6 +119,8 @@ fn main() -> ExitCode {
             cli::Command::Create(_)
             | cli::Command::Inspect(_)
             | cli::Command::Verify(_)
+            | cli::Command::Config(_)
+            | cli::Command::Service(_)
             | cli::Command::RestoreCatalog { .. } => {
                 unreachable!("offline commands are dispatched before starting the runtime")
             }
@@ -116,18 +142,35 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            cli::Command::Download(args) => match download::run(&args, cli.json).await {
+                Ok(()) => 0,
+                Err(error) => {
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        130
+                    } else {
+                        let code = if error.kind() == io::ErrorKind::InvalidInput {
+                            2
+                        } else {
+                            1
+                        };
+                        print_error(error, code, cli.json);
+                        code
+                    }
+                }
+            },
             cli::Command::Extract(args) => match extract::run(&args, cli.json).await {
                 Ok(()) => 0,
                 Err(error) => {
                     if error.kind() == io::ErrorKind::Interrupted {
                         130
                     } else {
-                        eprintln!("{error}");
-                        match error.kind() {
+                        let code = match error.kind() {
                             io::ErrorKind::InvalidInput => 2,
                             io::ErrorKind::NotFound => 3,
                             _ => 1,
-                        }
+                        };
+                        print_error(error, code, cli.json);
+                        code
                     }
                 }
             },
@@ -135,8 +178,9 @@ fn main() -> ExitCode {
                 Ok(()) => 0,
                 Err(cli::Error::Interrupted) => 130,
                 Err(e) => {
-                    eprintln!("{e}");
-                    e.code()
+                    let code = e.code();
+                    print_error(e, code, cli.json);
+                    code
                 }
             },
         }
@@ -144,7 +188,7 @@ fn main() -> ExitCode {
     ExitCode::from(code)
 }
 
-fn resolve_path(path: &std::path::Path) -> io::Result<std::path::PathBuf> {
+pub(crate) fn resolve_path(path: &std::path::Path) -> io::Result<std::path::PathBuf> {
     if path.is_absolute() {
         Ok(path.to_path_buf())
     } else {
@@ -387,7 +431,17 @@ async fn serve(
     let mut reconcile_failed = false;
     let interrupted = interrupt();
     tokio::pin!(interrupted);
-    tracing::info!(control_socket = %config.control_socket.display(), listen = %config.listen, web_listen = ?config.web_listen, "daemon_ready");
+    let web_url = config
+        .web_listen
+        .map_or_else(|| "disabled".to_owned(), |addr| format!("http://{addr}"));
+    tracing::info!(
+        control_socket = %config.control_socket.display(),
+        download_dir = %config.download_dir.display(),
+        listen = %config.listen,
+        web_ui = %web_url,
+        "daemon_ready"
+    );
+    sd_notify("READY=1");
     let result: io::Result<()> = async {
         loop {
             tokio::select! {
@@ -420,6 +474,7 @@ async fn serve(
         Ok(())
     }.await;
     tracing::info!("daemon_shutdown_requested");
+    sd_notify("STOPPING=1");
     drop(listener);
     let joined = {
         let mut s = control.0.lock().await;
@@ -451,4 +506,24 @@ async fn serve(
     let result = result.and(joined);
     tracing::info!(clean = result.is_ok(), "daemon_shutdown_complete");
     result
+}
+
+fn sd_notify(state: &str) {
+    let Some(socket) = std::env::var_os("NOTIFY_SOCKET").filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let Ok(datagram) = std::os::unix::net::UnixDatagram::unbound() else {
+        return;
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(name) = socket.as_encoded_bytes().strip_prefix(b"@") {
+        use std::os::linux::net::SocketAddrExt;
+        if let Ok(address) = std::os::unix::net::SocketAddr::from_abstract_name(name)
+            && datagram.connect_addr(&address).is_ok()
+        {
+            let _ = datagram.send(state.as_bytes());
+        }
+        return;
+    }
+    let _ = datagram.send_to(state.as_bytes(), socket);
 }

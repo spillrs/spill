@@ -59,11 +59,11 @@ let direction = Number(localStorage.getItem('spill-dir')) === -1 ? -1 : 1;
 let tab = 'overview';
 let detailHeight = Math.max(60, Number(localStorage.getItem('spill-detail-height')) || 245);
 let initialized = false, online = false, restarted = false, busy = false, refreshPromise, pollTimer, health = null, lastUpdated = null;
-let fileCache = null, fileError = '', fileLoading = null, fileRequest = 0, fileOffset = 0, fileUpdated = 0;
+let fileCache = null, fileError = '', fileLoading = null, fileRequest = 0, fileOffset = 0, fileUpdated = 0, fileFilter = '';
 let pendingPriorities = new Map();
 function resetFiles() {
   fileCache = null; fileError = ''; fileLoading = null;
-  fileOffset = 0; fileUpdated = 0; fileRequest++;
+  fileOffset = 0; fileUpdated = 0; fileFilter = ''; fileRequest++;
   pendingPriorities.clear();
 }
 function resetDetail() {
@@ -164,11 +164,13 @@ function transferRow(row) {
   const remaining = Math.max(0, (row.wanted_bytes || 0) - (row.wanted_verified_bytes || 0));
   const etaSeconds = remaining && down > 0 ? remaining / down : Infinity;
   const name = row.name || row.id;
+  const basis = row.data_bytes || row.total_bytes || 0;
+  const ratio = basis ? (row.uploaded_bytes || 0) / basis : 0;
   return {...row, name, metadata_pending:row.total_bytes === null,
     nameLower:name.toLowerCase(), idLower:row.id.toLowerCase(),
     v1Lower:row.v1 ? row.v1.toLowerCase() : '', v2Lower:row.v2 ? row.v2.toLowerCase() : '',
     dirLower:row.output_dir ? row.output_dir.toLowerCase() : '',
-    down, up:row.transfer?.upload_bytes_per_second || 0, peers:row.transfer?.active_peers || 0,
+    ratio, down, up:row.transfer?.upload_bytes_per_second || 0, peers:row.transfer?.active_peers || 0,
     etaSeconds, eta:Number.isFinite(etaSeconds) ? duration(1000 * etaSeconds) : '—'};
 }
 async function refreshDetail() {
@@ -252,13 +254,18 @@ async function refreshFiles(force = false) {
 }
 function currentFilePage() {
   if (!fileCache || fileCache.id !== focused) return null;
-  const end = Math.min(fileOffset + 100, fileCache.files.length);
+  const needle = fileFilter.trim().toLowerCase();
+  const list = needle
+    ? fileCache.files.filter(f => (f.final_path ?? f.path).toLowerCase().includes(needle))
+    : fileCache.files;
+  if (fileOffset >= list.length) fileOffset = 0;
+  const end = Math.min(fileOffset + 100, list.length);
   return {
     id: fileCache.id, offset: fileOffset,
     destination: fileCache.destination,
-    files: fileCache.files.slice(fileOffset, end),
-    total_files: fileCache.files.length,
-    next_offset: end < fileCache.files.length ? end : null
+    files: list.slice(fileOffset, end),
+    total_files: list.length,
+    next_offset: end < list.length ? end : null
   };
 }
 function policy(t) {
@@ -291,8 +298,9 @@ function patchTorrentRows(tbody, rows) {
       <td><div class="progress-wrap"><div class="progress-meta"><span>${p == null ? '—' : p.toFixed(1)+'%'}</span></div><div class="progress-track"><i style="width:${p || 0}%"></i></div></div></td>
       <td class="status-cell" title="${esc(tip)}"><span class="status ${t.last_error ? 'has-error' : esc(t.state)}">${t.last_error ? icon('alert')+'Error' : esc(t.state)}</span>${warn ? ` <span class="tracker-warning" role="img" aria-label="Warning">${icon('alert')}</span>` : ''}</td>
       <td class="mono total" title="${esc(t.downloaded_bytes)} bytes, lifetime">${bytes(t.downloaded_bytes)}</td><td class="mono total" title="${esc(t.uploaded_bytes)} bytes, lifetime">${bytes(t.uploaded_bytes)}</td>
+      <td class="mono">${t.metadata_pending ? '—' : t.ratio.toFixed(2)}</td>
       <td class="mono speed-down">${rate(t.down)}</td><td class="mono speed-up">${rate(t.up)}</td><td class="mono">${t.peers}</td><td class="mono">${esc(t.eta)}</td>
-      <td><span class="discovery-bits" title="Allowed by policy; not activity telemetry">${policy(t)}</span></td>`;
+      <td class="col-discovery"><span class="discovery-bits" title="Allowed by policy; not activity telemetry">${policy(t)}</span></td>`;
     let entry = rowCache.get(t.id);
     if (!entry) {
       const tr = document.createElement('tr');
@@ -354,7 +362,8 @@ function render() {
   } else if (!online) {
     empty.textContent = 'Disconnected. Retrying the daemon connection…';
   } else if (!torrents.length) {
-    empty.textContent = 'No torrents yet. Add a torrent to get started.';
+    empty.innerHTML = `No torrents yet. <button type="button" class="primary" id="empty-add">${icon('plus')}Add torrent</button><span class="empty-hint">Or drag and drop .torrent files anywhere on this page.</span>`;
+    $('#empty-add').onclick = () => openAddDialog();
   } else {
     empty.textContent = 'No torrents match. Try another filter or search.';
   }
@@ -376,6 +385,17 @@ function render() {
   $('#download-stat').textContent = initialized ? rate(totalDown) : '—';
   $('#upload-stat').textContent = initialized ? rate(totalUp) : '—';
   $('#peers-stat').textContent = initialized ? totalPeers : '—';
+  const capBadge = $('#session-cap-badge');
+  const dlCap = health?.bandwidth?.download_limit || 0, ulCap = health?.bandwidth?.upload_limit || 0;
+  if (dlCap > 0 || ulCap > 0) {
+    const parts = [];
+    if (dlCap > 0) parts.push(`↓ ${rate(dlCap)}`);
+    if (ulCap > 0) parts.push(`↑ ${rate(ulCap)}`);
+    capBadge.textContent = `Cap ${parts.join(' · ')}`;
+    capBadge.hidden = false;
+  } else {
+    capBadge.hidden = true;
+  }
   document.querySelectorAll('[data-sort]').forEach(button => {
     const active = button.dataset.sort === sortKey;
     button.closest('th').setAttribute('aria-sort', active ? (direction === 1 ? 'ascending' : 'descending') : 'none');
@@ -436,7 +456,7 @@ function renderDetail() {
       if (online && !fileError) void refreshFiles();
     } else {
       replaceContent($('#detail-body'), (fileError ? telemetryNote('File refresh failed: '+fileError) : '') +
-        (!online ? telemetryNote('Disconnected. Showing last file snapshot.') : '') + renderFileManifest(page, pendingPriorities));
+        (!online ? telemetryNote('Disconnected. Showing last file snapshot.') : '') + renderFileManifest(page, pendingPriorities, fileFilter));
     }
   }
   else {
@@ -627,6 +647,19 @@ $('#detail-body').onchange = e => {
     });
   }
 };
+$('#detail-body').oninput = e => {
+  const input = e.target.closest('[data-file-filter]');
+  if (!input) return;
+  fileFilter = input.value;
+  fileOffset = 0;
+  const cursor = input.selectionStart;
+  renderDetail();
+  const next = $('#detail-body [data-file-filter]');
+  if (next) {
+    next.focus({preventScroll:true});
+    if (cursor != null) next.setSelectionRange(cursor, cursor);
+  }
+};
 $('#close-detail').onclick = () => { focused = null; resetFiles(); resetDetail(); $('#inspector').hidden = true; };
 ['pause','resume','recheck','reannounce'].forEach(op => $('#'+op+'-button').onclick = () => action(op));
 function syncAddStorage() {
@@ -636,7 +669,11 @@ function syncAddStorage() {
   $('#output').hidden = remote;
 }
 $('#use-remote').onchange = syncAddStorage;
-function openAddDialog(droppedFile = null) {
+function formatUploadLabel(files) {
+  if (!files || !files.length) return 'Drop .torrent files here or choose files';
+  return files.length === 1 ? files[0].name : `${files.length} .torrent files selected`;
+}
+function openAddDialog(droppedFiles = null) {
   $('#add-form').reset();
   showDialogError('#add-error', '');
   for (const [id,key] of [['allow-trackers','trackers'],['allow-dht','dht'],['allow-pex','pex'],['allow-web','web_seeds']]) {
@@ -646,26 +683,26 @@ function openAddDialog(droppedFile = null) {
   $('#use-remote').checked = false;
   syncAddStorage();
   $('#output').placeholder = addDefaults.download_dir ? `${addDefaults.download_dir} (daemon default)` : 'Daemon default (or absolute path)';
-  $('#upload-label').textContent = 'Drop a .torrent file here or choose a file';
-  if (droppedFile) {
+  $('#upload-label').textContent = formatUploadLabel(null);
+  if (droppedFiles && droppedFiles.length) {
     const dt = new DataTransfer();
-    dt.items.add(droppedFile);
+    for (const file of droppedFiles) dt.items.add(file);
     $('#torrent-file').files = dt.files;
-    $('#upload-label').textContent = droppedFile.name;
+    $('#upload-label').textContent = formatUploadLabel(dt.files);
   }
   if (!$('#add-dialog').open) $('#add-dialog').showModal();
 }
 $('#add-button').onclick = () => openAddDialog();
 $('#cancel-add').onclick = () => $('#add-dialog').close();
-$('#add-dialog').onclose = () => { $('#add-form').reset(); showDialogError('#add-error', ''); $('#upload-label').textContent = 'Drop a .torrent file here or choose a file'; };
+$('#add-dialog').onclose = () => { $('#add-form').reset(); showDialogError('#add-error', ''); $('#upload-label').textContent = formatUploadLabel(null); };
 $('#magnet').oninput = () => {
-  if ($('#magnet').value.trim()) { $('#torrent-file').value = ''; $('#upload-label').textContent = 'Drop a .torrent file here or choose a file'; }
+  if ($('#magnet').value.trim()) { $('#torrent-file').value = ''; $('#upload-label').textContent = formatUploadLabel(null); }
   showDialogError('#add-error', '');
 };
 $('#torrent-file').onchange = () => {
-  const file = $('#torrent-file').files[0];
-  if (file) { $('#magnet').value = ''; $('#upload-label').textContent = file.name; }
-  else $('#upload-label').textContent = 'Drop a .torrent file here or choose a file';
+  const files = $('#torrent-file').files;
+  if (files.length) { $('#magnet').value = ''; $('#upload-label').textContent = formatUploadLabel(files); }
+  else $('#upload-label').textContent = formatUploadLabel(null);
   showDialogError('#add-error', '');
 };
 const uploadArea = $('#upload-area');
@@ -673,30 +710,49 @@ uploadArea.ondragover = e => { e.preventDefault(); uploadArea.classList.add('dra
 uploadArea.ondragleave = () => uploadArea.classList.remove('dragover');
 uploadArea.ondrop = e => {
   e.preventDefault(); uploadArea.classList.remove('dragover');
-  const file = e.dataTransfer?.files?.[0];
-  if (file) {
-    const dt = new DataTransfer(); dt.items.add(file);
+  const files = [...(e.dataTransfer?.files || [])];
+  if (files.length) {
+    const dt = new DataTransfer();
+    for (const file of files) dt.items.add(file);
     $('#torrent-file').files = dt.files;
     $('#magnet').value = '';
-    $('#upload-label').textContent = file.name;
+    $('#upload-label').textContent = formatUploadLabel(dt.files);
     showDialogError('#add-error', '');
   }
 };
+let dragDepth = 0;
+document.addEventListener('dragenter', e => {
+  if (!e.dataTransfer?.types?.includes('Files') || $('#add-dialog').open) return;
+  dragDepth++;
+  $('#drop-overlay').hidden = false;
+});
+document.addEventListener('dragleave', () => {
+  if (dragDepth > 0) dragDepth--;
+  if (dragDepth === 0) $('#drop-overlay').hidden = true;
+});
 document.addEventListener('dragover', e => { if (e.dataTransfer?.types?.includes('Files')) e.preventDefault(); });
 document.addEventListener('drop', e => {
+  dragDepth = 0;
+  $('#drop-overlay').hidden = true;
   if (uploadArea.contains(e.target)) return;
-  const file = e.dataTransfer?.files?.[0];
-  if (!file || !file.name.toLowerCase().endsWith('.torrent')) return;
+  const files = [...(e.dataTransfer?.files || [])].filter(f => f.name.toLowerCase().endsWith('.torrent'));
+  if (!files.length) return;
   e.preventDefault();
-  if (online && !busy) openAddDialog(file);
+  if (online && !busy) openAddDialog(files);
 });
 $('#add-form').onsubmit = e => {
   e.preventDefault();
   showDialogError('#add-error', '');
-  const file = $('#torrent-file').files[0], source = $('#magnet').value.trim();
-  if (!!file === !!source) { showDialogError('#add-error', 'Choose one .torrent file, magnet link, or HTTP(S) torrent URL.'); return; }
-  const magnet = /^magnet:/i.test(source);
-  if (!file && !magnet && !/^https?:\/\//i.test(source)) { showDialogError('#add-error', 'Enter a magnet link or HTTP(S) torrent URL.'); return; }
+  const files = [...$('#torrent-file').files];
+  const lines = $('#magnet').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  if (Boolean(files.length) === Boolean(lines.length)) {
+    showDialogError('#add-error', 'Choose .torrent files, or enter magnet links / HTTP(S) torrent URLs.'); return;
+  }
+  for (const line of lines) {
+    if (!/^magnet:/i.test(line) && !/^https?:\/\//i.test(line)) {
+      showDialogError('#add-error', `Invalid entry (expected magnet: or http(s)://): ${line}`); return;
+    }
+  }
   const remote = addDefaults.remote_storage && $('#use-remote').checked;
   const output_dir = remote ? null : ($('#output').value.trim() || null);
   if (output_dir && !output_dir.startsWith('/')) { showDialogError('#add-error', 'Download location must be an absolute daemon-side path.'); return; }
@@ -704,29 +760,47 @@ $('#add-form').onsubmit = e => {
   const settings = {trackers:$('#allow-trackers').checked, dht:$('#allow-dht').checked,
     pex:$('#allow-pex').checked, web_seeds:$('#allow-web').checked};
   mutate(async () => {
-    let result;
+    const added = [], errors = [];
     const submit = $('#add-form button[type="submit"]');
     submit.disabled = true;
-    submit.textContent = !file && !magnet ? 'Downloading torrent…' : 'Adding…';
+    submit.textContent = !files.length && lines.some(l => /^https?:/i.test(l)) ? 'Downloading torrent…' : 'Adding…';
     try {
-      if (file) {
-        if (!file.size || file.size > 16*1024*1024) throw new Error('Torrent file must be nonempty and at most 16 MiB.');
-        const options = new URLSearchParams();
-        if (output_dir) options.set('output_dir',output_dir);
-        if (remote) options.set('remote','true');
-        options.set('paused',String(paused));
-        options.set('settings',JSON.stringify(settings));
-        result = await request('/api/upload?'+options,file,true);
+      if (files.length) {
+        for (const file of files) {
+          try {
+            if (!file.size || file.size > 16*1024*1024) throw new Error('Torrent file must be nonempty and at most 16 MiB.');
+            const options = new URLSearchParams();
+            if (output_dir) options.set('output_dir',output_dir);
+            if (remote) options.set('remote','true');
+            options.set('paused',String(paused));
+            options.set('settings',JSON.stringify(settings));
+            const result = await request('/api/upload?'+options,file,true);
+            added.push(result.id);
+          } catch (err) {
+            errors.push(`${file.name}: ${err.message}`);
+          }
+        }
       } else {
-        result = await api('add',{[magnet ? 'magnet' : 'url']:source,output_dir,remote,paused,settings});
+        for (const line of lines) {
+          try {
+            const magnet = /^magnet:/i.test(line);
+            const result = await api('add',{[magnet ? 'magnet' : 'url']:line,output_dir,remote,paused,settings});
+            added.push(result.id);
+          } catch (err) {
+            errors.push(`${line.slice(0, 48)}: ${err.message}`);
+          }
+        }
       }
     } finally {
       submit.disabled = false;
       submit.textContent = 'Add torrent';
     }
-    selected = new Set([result.id]); focused = result.id; resetFiles(); resetDetail(); filter = 'all'; localStorage.setItem('spill-filter', 'all'); query = ''; $('#search').value = '';
+    if (!added.length) { showDialogError('#add-error', errors.join('; ')); return; }
+    const lastId = added[added.length - 1];
+    selected = new Set(added); focused = lastId; resetFiles(); resetDetail(); filter = 'all'; localStorage.setItem('spill-filter', 'all'); query = ''; $('#search').value = '';
     $('#inspector').hidden = false; $('#add-dialog').close();
-    notify('Torrent added.');
+    const total = files.length || lines.length;
+    notify((added.length === 1 && total === 1 ? 'Torrent added.' : `${added.length}/${total} torrents added.`) + (errors.length ? ' '+errors.join('; ') : ''));
   }, '#add-error');
 };
 const rangeControls = [['seed-ratio',10],['seed-time',168]];
@@ -784,6 +858,7 @@ function openLimits(torrent) {
   $('#limits-dialog').showModal();
 }
 $('#open-session-limits').onclick = () => openLimits();
+$('#session-cap-badge').onclick = () => { if (online && !busy && health?.bandwidth) openLimits(); };
 $('#limits-button').onclick = () => {
   const torrent = torrentsById.get(focused);
   if (torrent) openLimits(torrent);
@@ -821,11 +896,11 @@ $('#remove-button').onclick = () => {
   removeIds = [...selected];
   showDialogError('#remove-error', '');
   const shown = new Set(visible().map(t => t.id));
-  let hidden = 0, hasRemote = false, allRemote = removeIds.length > 0;
+  let hidden = 0, allRemote = removeIds.length > 0;
   for (const id of removeIds) {
     if (!shown.has(id)) hidden++;
     const t = torrentsById.get(id);
-    if (t?.remote) hasRemote = true; else allRemote = false;
+    if (!t?.remote) allRemote = false;
   }
   $('#remove-description').textContent = `Remove ${removeIds.length} selected ${removeIds.length === 1 ? 'torrent' : 'torrents'}?${hidden ? ` ${hidden} are hidden by the current filter or search.` : ''} ${allRemote ? 'Remote S3 bucket objects are never deleted.' : 'Downloaded files are kept by default.'}`;
   const preview = removeIds.slice(0, 50).map(id => {
@@ -835,7 +910,7 @@ $('#remove-button').onclick = () => {
   if (removeIds.length > 50) preview.push(`<li><small>… and ${removeIds.length - 50} more</small></li>`);
   $('#remove-transfers').innerHTML = preview.join('');
   $('#delete-data').checked = false;
-  $('#delete-data-label').hidden = hasRemote;
+  $('#delete-data-label').hidden = allRemote;
   syncDeleteState();
   $('#remove-dialog').showModal();
 };
@@ -845,12 +920,13 @@ $('#confirm-remove').onclick = () => {
   mutate(async () => {
     let count = 0; const errors = [];
     for (const id of ids) {
-      try { await api('remove',{id,delete_payload}); count++; }
+      const t = torrentsById.get(id);
+      try { await api('remove',{id,delete_payload: delete_payload && !t?.remote}); count++; }
       catch (e) { errors.push(`${torrentName(id)}: ${e.message}`); }
     }
     if (errors.length && count === 0) { showDialogError('#remove-error', errors.join('; ')); return; }
     $('#remove-dialog').close();
-    notify(`${count}/${ids.length} removed; files ${delete_payload ? 'deleted (adopted files kept)' : 'kept'}.${errors.length ? ' '+errors.join('; ') : ''}`);
+    notify(`${count}/${ids.length} removed; files ${delete_payload ? 'deleted (adopted files and remote S3 kept)' : 'kept'}.${errors.length ? ' '+errors.join('; ') : ''}`);
   }, '#remove-error');
 };
 const resizer = $('#detail-resizer');
@@ -873,7 +949,7 @@ document.addEventListener('keydown', e => {
   if (e.key === '/' && !['INPUT','TEXTAREA'].includes(e.target.tagName)) { e.preventDefault(); $('#search').focus(); }
   else if (e.key === 'Escape') {
     if (document.activeElement === $('#search')) { query = ''; $('#search').value = ''; $('#search').blur(); pruneSelection(); render(); }
-    else if (!$('#inspector').hidden) { focused = null; resetFiles(); $('#inspector').hidden = true; }
+    else if (!$('#inspector').hidden) { focused = null; resetFiles(); resetDetail(); $('#inspector').hidden = true; }
   }
 });
 $('#server-address').textContent = window.location.host;

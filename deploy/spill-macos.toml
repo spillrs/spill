@@ -1,5 +1,5 @@
-# Copy to ~/Library/Application Support/spill/spill.toml.
-# Omitted paths use the macOS defaults. Overrides must be absolute, without ~.
+# Copy to ~/Library/Application Support/spill/spill.toml (or run `spill config init`).
+# Omitted paths use the macOS defaults. Overrides must be absolute or start with ~/.
 # state_dir = "/Users/YOU/Library/Application Support/spill"
 # control_socket = "/Users/YOU/Library/Application Support/spill/spill.sock"
 # download_dir = "/Users/YOU/Downloads"

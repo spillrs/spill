@@ -2,6 +2,9 @@
 
 ```text
 spill [--socket PATH] serve [--config PATH] [--check] [OPTIONS]
+spill [--json] download SOURCE [-o DIR] [--allow-local-network] [--no-port-mapping]
+spill [--json] config init [--output PATH] [--force]
+spill [--json] service install [--config PATH] [--no-start] | print [--config PATH] | uninstall
 spill [--json] create [OPTIONS] TARGET
 spill [--json] inspect SOURCE
 spill [--json] verify FILE.torrent --path DIR
@@ -17,10 +20,12 @@ starting the daemon. Quick flags (`--listen ADDR`, `--web ADDR`, `--no-web`,
 `--download-dir DIR`, `--state-dir DIR`, `--socket PATH`,
 `--active-downloads N`, `--active-seeds N`) override values from `--config` or
 built-in defaults; relative directory and socket flags resolve from the current
-directory. See [Logging](configuration.md#logging-logging) for filters.
+directory. When started under systemd with `Type=notify`, `spill serve` signals
+readiness over `NOTIFY_SOCKET`. See [Logging](configuration.md#logging-logging)
+for filters.
 
-`spill create` creates torrent files locally, `spill inspect` reads metainfo or
-magnet links, and `spill verify` checks existing payload without a daemon.
+`spill download`, `spill config`, `spill service`, `spill create`,
+`spill inspect`, and `spill verify` work without a running daemon.
 Client commands talk to a running daemon over its Unix socket. Without `--socket`
 (or the `SPILL_SOCKET` environment variable), client commands use:
 
@@ -33,8 +38,9 @@ Pass `--socket` (or export `SPILL_SOCKET`) if your config sets a different
 `control_socket`) and daemon client commands.
 
 `--json` prints raw JSON response data instead of human-readable text, one
-document per line. Use it for scripts. `--socket` and `--json` can appear
-before or after the client command. For `create`, `--json` prints the output path,
+document per line, and prints errors on stderr as `{"error":"…","code":N}`. Use
+it for scripts and automation. `--socket` and `--json` can appear before or
+after the client command. For `create`, `--json` prints the output path,
 `info_hash` (stable ID), `format` (`v1`, `v2` or `hybrid`), `v1` and `v2`
 (lowercase hex or null), `total_bytes`, and `piece_count`; progress stays on stderr.
 
@@ -61,16 +67,17 @@ IDs; `list` text mode displays a 12-character prefix for compact columns.
 
 | Command | What it does |
 |---|---|
-| `add SOURCE [--output DIR \| --remote] [--paused] [--set KEY=JSON]...` | Add a local `.torrent` file (or `-` for stdin), `magnet:` link, or HTTP(S) torrent URL. Relative `--output` paths resolve from the current directory; defaults to `download_dir`. `--remote` stores verified pieces in the configured [`[remote_storage]`](configuration.md#remote-s3-storage-remote_storage) bucket instead of local files (cannot be combined with `--output`). `--paused` prevents startup; repeated `--set` overrides daemon defaults before startup. Prints the torrent ID (one line in text mode). Existing torrents are errors except for magnet `so` selection updates; see [File selection](torrents.md#file-selection). |
-| `list [--watch]` | Compact table of torrents: 12-char ID, state, selected progress and `%`, rates, peers, name, and any `Error:` / `Tracker:` lines. `--watch` refreshes every second until Ctrl-C. |
+| `add SOURCE... [--output DIR \| --remote] [--paused] [--set KEY=VALUE]...` | Add one or more local `.torrent` files (or `-` for stdin), `magnet:` links, or HTTP(S) torrent URLs. Relative `--output` paths resolve from the current directory; defaults to `download_dir`. `--remote` stores verified pieces in the configured [`[remote_storage]`](configuration.md#remote-s3-storage-remote_storage) bucket instead of local files (cannot be combined with `--output`). `--paused` prevents startup; repeated `--set` overrides daemon defaults before startup. Prints each torrent ID (one per line in text mode). Existing torrents are errors except for magnet `so` selection updates; see [File selection](torrents.md#file-selection). |
+| `list [--watch]` | Compact table of torrents: 12-char ID, state, selected progress and `%`, rates, peers, ETA, name, and any `Error:` / `Tracker:` lines. `--watch` refreshes every second until Ctrl-C. |
+| `wait ID... [--timeout SECS]` | Poll the daemon until every specified torrent reaches completion. Exits non-zero immediately if a torrent records `last_error`, disappears, or exceeds `--timeout`. |
 | `status` | Daemon health followed by the torrent table (both included in `--json`). |
 | `get ID` | Concise summary for one torrent in text mode; complete JSON (settings, accounting, peers, trackers, DHT, storage) with `--json`. |
-| `set ID KEY=JSON ...` | Change per-torrent settings. Values are JSON: numbers, `true`/`false`, arrays, or sparse priority maps. See [Changing settings with `set`](#changing-settings-with-set). |
+| `set ID KEY=VALUE ...` | Change per-torrent settings. Values are JSON (numbers, `true`/`false`, arrays, sparse priority maps) or human rate/duration shorthands (`2MiB`, `500K`, `24h`, `7d`). See [Changing settings with `set`](#changing-settings-with-set). |
 | `files ID` | Aligned table of files in torrent order: index, size, priority, path (marking `[padding]` entries). Requires metadata. |
-| `pause ID...` | Stop one or more torrents and keep them paused across restarts. |
-| `resume ID...` | Allow one or more paused torrents to run again (they may wait for a free slot). |
+| `pause ID... \| --all` | Stop one or more torrents (or all torrents) and keep them paused across restarts. |
+| `resume ID... \| --all` | Allow one or more paused torrents (or all torrents) to run again (they may wait for a free slot). |
 | `recheck ID...` | Verify every piece against the data on disk, then leave the torrent paused. Use after moving or editing files, or after an unclean power loss. |
-| `reannounce ID...` | Announce to the tracker again as soon as the tracker's `min interval` allows. Fails if trackers are disabled or the torrent is not running. A magnet still resolving metadata announces again once resolution finishes. |
+| `reannounce ID... \| --all` | Announce to the tracker again as soon as the tracker's `min interval` allows. Fails if trackers are disabled or the torrent is not running. A magnet still resolving metadata announces again once resolution finishes. |
 | `remove ID... [--delete-payload]` | Remove one or more torrents. Files are kept unless `--delete-payload` is given; reports whether created payload was deleted or adopted files were kept. See [Torrents](torrents.md#removing-torrents). |
 
 ### Daemon
@@ -78,15 +85,21 @@ IDs; `list` text mode displays a 12-character prefix for compact columns.
 | Command | What it does |
 |---|---|
 | `serve [--config PATH] [--check] [OPTIONS]` | Run the daemon in the foreground, or validate effective config and exit with `--check`. Supports `--listen`, `--web`, `--no-web`, `--download-dir`, `--state-dir`, `--socket`, `--active-downloads`, and `--active-seeds`. |
-| `health` | Plain-text daemon health: version, listeners, inbound peer observations, port mapping, debug log status/path, and admission state. Use `--json` for structured output. See [Health](#health). |
-| `set-bandwidth [--download BPS] [--upload BPS]` | Change one or both daemon-wide caps without restarting torrents. At least one flag is required; omitted caps stay unchanged; `0` means unlimited. Restart restores configured values. |
+| `health` | Plain-text daemon health: version, web UI URL, download/state directories, listeners, inbound peer observations, port mapping, debug log status/path, and admission state. Use `--json` for structured output. See [Health](#health). |
+| `logs [-f\|--follow]` | Print the recent 64 KiB tail of `<state_dir>/debug.log` (with `-f`, poll for new lines until Ctrl-C). |
+| `set-bandwidth [--download RATE] [--upload RATE]` | Change one or both daemon-wide caps without restarting torrents. Accepts bytes/s or human units (`2MiB`, `500K`). At least one flag is required; omitted caps stay unchanged; `0` means unlimited. Restart restores configured values. |
 | `export-catalog PATH` | Export a consistent SQLite catalog snapshot to a new absolute path (local CLI only; not exposed over HTTP). See [Catalog backup and restore](#catalog-backup-and-restore). |
 | `shutdown` | Stop the daemon cleanly. |
 
-### Offline tools
+### Standalone & setup tools (no daemon required)
 
 | Command | What it does |
 |---|---|
+| `download SOURCE [-o DIR] [--allow-local-network] [--no-port-mapping]` | One-shot download of a local `.torrent` (or `-`), magnet link, or HTTP(S) torrent URL into `DIR` (default `.`), then exit cleanly. |
+| `config init [--output PATH] [--force]` | Write a commented starter config to the platform user config path (or `-` for stdout). |
+| `service install [--config PATH] [--no-start]` | Create a default config if missing, write the user systemd unit (Linux) or LaunchAgent plist (macOS) pointing to the current `spill` binary, and start it. |
+| `service print [--config PATH]` | Print the generated user-service definition to stdout without modifying files or service state. |
+| `service uninstall` | Stop, disable, and remove the user-level background service while keeping config, state, and downloaded files. |
 | `create TARGET [OPTIONS]` | Create a v1, v2 or hybrid `.torrent` from a file or directory, without a daemon. See [Creating torrents](#creating-torrents). |
 | `inspect SOURCE` | Inspect a local `.torrent`, a quoted magnet link, or `-` for metainfo on stdin, without a daemon or network access. Prints a summary in text mode or full JSON with `--json`. See [Inspecting torrents and magnets](#inspecting-torrents-and-magnets). |
 | `verify FILE.torrent --path DIR` | Read-only, offline check of complete payload (`--output` is accepted as an alias for `--path`). Stops at the first failure. See [Verifying local payload](#verifying-local-payload). |
@@ -117,8 +130,9 @@ Keys are the [`[defaults]` keys](configuration.md#torrent-defaults-defaults)
 (also listed by `spill set --help`):
 
 ```sh
+spill set ID download_limit=2MiB upload_limit=512KiB
 spill set ID download_limit=1048576 upload_limit=524288
-spill set ID seed_ratio=2 seed_time=86400
+spill set ID seed_ratio=2 seed_time=24h
 spill set ID trackers=true dht=false pex=false web_seeds=true
 spill set ID 'file_priorities={"1":"skip","0":"high"}'
 spill set ID 'file_priorities=["high","skip","normal"]'
@@ -126,6 +140,7 @@ spill set ID 'file_priorities=[]'      # back to all files
 ```
 
 - Quote values that contain braces, brackets, or spaces so your shell passes them intact.
+- `download_limit` and `upload_limit` accept raw bytes/second or binary units (`B`, `K`/`KiB`, `M`/`MiB`, `G`/`GiB`, with optional `/s`). `seed_time` accepts raw seconds or duration units (`s`, `m`, `h`, `d`).
 - Changing only `download_limit` or `upload_limit` applies live without
   restarting a running torrent and is saved across daemon restarts. Other changes
   stop and restart a running torrent with the new settings. A paused torrent stays paused.
@@ -145,7 +160,7 @@ spill set ID 'file_priorities=[]'      # back to all files
 | 2 | Invalid input (bad arguments, invalid config, bad values, ambiguous ID, invalid torrent) |
 | 3 | No torrent matches the ID |
 | 4 | Cannot reach the daemon (not running, shutting down, wrong socket, permission denied) |
-| 130 | `list --watch` interrupted with Ctrl-C |
+| 130 | Interrupted with Ctrl-C (`list --watch`, `wait`, `logs -f`, `download`, `extract`) |
 
 In `get` JSON, `transfer.peers[].transport` is `"tcp"`, `"utp"` or `"http"`
 (for web seeds). `transfer.peers[].encryption` is `"rc4"` or `"plaintext"`
@@ -160,11 +175,12 @@ or negotiating discovery contacts, not established peers. These diagnostics are 
 
 ## Health
 
-`spill health` prints readable fields, including the running daemon's version;
+`spill health` prints readable fields, including the running daemon's version,
+web UI address, and configured directories;
 `spill health --json` returns the complete health object. The control/HTTP API
 stays JSON. Existing fields include `version` (the running daemon's version),
-`pid`, `running`, `listen`, `advertised_port`,
-`port_mapping` and `admission_closed`.
+`pid`, `running`, `listen`, `web_listen`, `download_dir`, `state_dir`,
+`advertised_port`, `port_mapping` and `admission_closed`.
 The text output includes local discovery readiness and its last error. LSD
 failures do not stop the daemon. Interfaces are checked every minute; sockets
 are rebuilt only on changes or errors, including retrying unavailable interfaces

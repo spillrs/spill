@@ -11,12 +11,19 @@ spill --version
 ```
 
 The script installs the latest published release to `~/.local/bin`, checks its
-SHA-256 checksum, and replaces the binary atomically. It does not use sudo,
-change shell profiles, or start a service. If `spill` is not found, follow the
-printed PATH instructions or run `"$HOME/.local/bin/spill"` directly.
+SHA-256 checksum, verifies the binary runs on this host, and replaces it
+atomically. It does not use sudo, change shell profiles, or start a service. If
+`spill` is not found, follow the printed shell-specific `PATH` instructions or
+run `"$HOME/.local/bin/spill"` directly.
 
-Requires `curl`, `tar`, and `sha256sum` or `shasum`. Supported platforms and
-binary compatibility are listed below. Inspect or pin the script installation:
+Requires `curl`, `tar`, and `sha256sum` or `shasum`. Customize the version or
+directory with environment variables or flags:
+
+```sh
+SPILL_INSTALL_DIR=/usr/local/bin curl -fsSL https://spill.rs/install.sh | sh
+```
+
+Or inspect and pin the script before running it:
 
 ```sh
 curl -fsSL https://spill.rs/install.sh -o install.sh
@@ -31,24 +38,22 @@ not a compromised release publisher. For upgrades, also read [Upgrading](#upgrad
 
 Download an archive and `SHA256SUMS` from the
 [GitHub Releases](https://github.com/spillrs/spill/releases) page. Archives
-contain only `spill`; no Rust toolchain is needed.
+contain only `spill`; no Rust toolchain or system libraries are needed.
 
 | Platform | Archive target | Compatibility |
 |---|---|---|
-| Linux x86_64 | `x86_64-unknown-linux-gnu` | glibc 2.39 or newer (Ubuntu 24.04 baseline) |
-| Linux ARM64 | `aarch64-unknown-linux-gnu` | glibc 2.39 or newer (Ubuntu 24.04 baseline) |
+| Linux x86_64 | `x86_64-unknown-linux-musl` | Static binary (works across glibc and musl distros) |
+| Linux ARM64 | `aarch64-unknown-linux-musl` | Static binary (works across glibc and musl distros) |
 | macOS Apple Silicon | `aarch64-apple-darwin` | Built targeting macOS 11 or newer |
+| macOS Intel | `x86_64-apple-darwin` | Built targeting macOS 11 or newer |
 
-Linux binaries are dynamically linked against glibc, not musl; Alpine and
-older distributions should build from source. No Intel macOS binary is
-provided; use Cargo or build from source instead. SQLite and the web assets
-are embedded in the binary.
+SQLite and the web assets are embedded in the single `spill` binary.
 
 Choose a released version and the target from the table:
 
 ```sh
 version=VERSION # replace with a release version, without the v prefix
-target=x86_64-unknown-linux-gnu
+target=x86_64-unknown-linux-musl
 archive="spill-${version}-${target}.tar.gz"
 base="https://github.com/spillrs/spill/releases/download/v${version}"
 curl -fLO "$base/$archive"
@@ -61,33 +66,28 @@ sudo install -m 0755 spill /usr/local/bin/spill
 
 On macOS, use `shasum -a 256 -c -` instead of `sha256sum -c -`.
 The macOS binary is initially unsigned and unnotarized. If Gatekeeper blocks
-it, verify the checksum and provenance first, then remove its quarantine
-attribute with `xattr -d com.apple.quarantine spill` before installing. Do not
-disable Gatekeeper globally. Checksums detect corruption, not a compromised
-release account.
-
-Service/config examples are not in the binary archives; download `deploy/` from
-the matching [source tag](https://github.com/spillrs/spill/tags), for example:
-
-```sh
-version="$(spill --version | awk '{print $2}')"
-curl -fsSL "https://github.com/spillrs/spill/archive/refs/tags/v${version}.tar.gz" \
-  | tar -xz --strip-components=1 "spill-${version}/deploy"
-```
+a browser-downloaded archive, verify the checksum and provenance first, then
+remove its quarantine attribute with `xattr -d com.apple.quarantine spill`
+before installing. Do not disable Gatekeeper globally. Checksums detect
+corruption, not a compromised release account.
 
 ## Install from crates.io
 
-spill supports Linux and macOS and needs a current stable Rust toolchain
-(see `rust-toolchain.toml`). SQLite is bundled; no system libraries are
-required beyond a C compiler.
+With [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall), Cargo
+fetches the prebuilt release archive directly:
+
+```sh
+cargo binstall spill
+```
+
+To build from source on Linux or macOS, install Rust 1.88+ (stable) and a C
+compiler (SQLite is bundled; no other system libraries are needed):
 
 ```sh
 cargo install spill --locked
 ```
 
 This installs `spill` into Cargo's binary directory, usually `~/.cargo/bin`.
-The service examples below expect `/usr/local/bin/spill`; either install the
-binary there or change the executable path in the service definition.
 
 ## Build from source
 
@@ -100,7 +100,7 @@ sudo install -m 0755 target/release/spill /usr/local/bin/spill
 ```
 
 The single `spill` binary runs the daemon with `spill serve`; other commands,
-such as `spill list`, control the running daemon.
+such as `spill list` or `spill download`, control the daemon or work offline.
 
 ## Run it once
 
@@ -108,7 +108,8 @@ such as `spill list`, control the running daemon.
 spill serve
 ```
 
-Without `--config`, spill uses built-in defaults:
+Without `--config`, spill uses built-in defaults (common overrides also work as
+`serve` flags, such as `--download-dir DIR`, `--web ADDR`, or `--no-web`):
 
 | What | Default |
 |---|---|
@@ -116,103 +117,90 @@ Without `--config`, spill uses built-in defaults:
 | Downloads | `~/Downloads` |
 | Control socket | Linux: `$XDG_RUNTIME_DIR/spill.sock`, otherwise `~/.local/state/spill/spill.sock`; macOS: `~/Library/Application Support/spill/spill.sock` |
 | Peer port | `0.0.0.0:6881`, TCP and UDP |
-| Web interface | off |
+| Web interface | `http://127.0.0.1:8080` (loopback only; `--no-web` or `web_listen = ""` disables it) |
 
 Stop it with Ctrl-C, `SIGTERM` or `spill shutdown`. Shutdown waits for
 every torrent to stop cleanly and saves its progress.
 
-To use a config file, pass `--config PATH` (paths *inside* the TOML must be
-absolute): `spill serve --config /path/to/spill.toml`. Validate a config without
-starting the daemon using `spill serve --config /path/to/spill.toml --check`.
-See [Configuration](configuration.md) for every key.
+To create a starter config file, run `spill config init` (or pass
+`--output PATH`, or `-` for stdout). Validate edits without starting the daemon
+using `spill serve --config PATH --check`. See [Configuration](configuration.md)
+for every key.
 
 Next: follow the [Quickstart](quickstart.md) to add and manage your first torrent,
 or continue below to run spill as a background service.
 
+## Run in the background (recommended)
+
+Stop any manually running `spill serve`, then register the built-in user service
+using the current `spill` binary (works for script, Cargo, and manual installs):
+
+```sh
+spill service install
+```
+
+This creates a starter config if one does not exist yet
+(`~/.config/spill/spill.toml` on Linux,
+`~/Library/Application Support/spill/spill.toml` on macOS), writes the user
+service definition referencing your current `spill` binary, and starts it:
+
+- **Linux:** writes `~/.config/systemd/user/spill.service` (`Type=notify`) and
+  enables/starts it via `systemctl --user`. To keep it running after logout, run
+  `loginctl enable-linger "$USER"`.
+- **macOS:** writes `~/Library/LaunchAgents/rs.spill.daemon.plist` and loads it
+  via `launchctl bootstrap`. Allow incoming connections if the macOS firewall
+  prompts for spill.
+
+Useful flags and related commands:
+
+```sh
+spill service print                     # inspect the generated unit/plist without installing
+spill service install --config PATH     # use a specific config file
+spill service install --no-start        # write the service file without starting it
+spill service uninstall                 # stop/remove the service (keeps config, state, and downloads)
+```
+
+Check health and recent logs with `spill health` and `spill logs` (or
+`journalctl --user -u spill -f` on Linux). On shared machines you do not trust,
+set `web_listen = ""` in the config and restart the service; see
+[Web security model](web.md#security-model).
+
 ## macOS
 
 For Cargo/source installs, install Apple's command-line tools
-(`xcode-select --install`) and stable Rust. Neither is needed for a release
-binary. The binary can run directly with `spill serve`; no systemd or extra
-libraries are needed.
-State and the control socket live in `~/Library/Application Support/spill`,
-and downloads in `~/Downloads`.
+(`xcode-select --install`) and stable Rust 1.88+. Neither is needed for a
+release binary. State and the control socket live in
+`~/Library/Application Support/spill`, and downloads in `~/Downloads`.
 
-To run at login, install the launchd user agent. Stop any manually running
-spill first, and unload any other spill service using the same state directory.
-The plist is a manual-install template: its executable and `@HOME@` paths must
-be replaced, not installed unchanged. Obtain `deploy/` from the matching source
-tag, then run from that source directory:
+Use `spill service install` above to install and load the LaunchAgent
+automatically, or `spill service print` to inspect the plist before installing.
+Detailed logs append to `~/Library/Application Support/spill/debug.log`, and
+launchd stderr goes to `~/Library/Application Support/spill/spill.log`.
+Retention and rotation of both files are managed externally; restart the agent
+after renaming either file so it reopens the path. See
+[Troubleshooting](troubleshooting.md) for firewall and file-limit settings. The
+Linux-only `tests/interop` harnesses are not supported on macOS.
 
-```sh
-mkdir -p "$HOME/Library/Application Support/spill" "$HOME/Library/LaunchAgents"
-cp deploy/spill-macos.toml "$HOME/Library/Application Support/spill/spill.toml"
-agent="$HOME/Library/LaunchAgents/rs.spill.daemon.plist"
-cp deploy/spill.plist "$agent"
-plutil -replace ProgramArguments.0 -string "$(command -v spill)" "$agent"
-plutil -replace ProgramArguments.3 -string "$HOME/Library/Application Support/spill/spill.toml" "$agent"
-plutil -replace StandardOutPath -string "$HOME/Library/Application Support/spill/spill.log" "$agent"
-plutil -replace StandardErrorPath -string "$HOME/Library/Application Support/spill/spill.log" "$agent"
-launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/rs.spill.daemon.plist"
-tail -F "$HOME/Library/Application Support/spill/debug.log"
-```
+## Run as a Linux user service
 
-The commands set the executable to your installed `spill`, including script
-and Cargo installations. launchd does not expand `~`, so the commands substitute
-absolute paths. Edit the TOML before loading if needed; its example enables
-the web interface on `127.0.0.1:8080` (see [Web security model](web.md#security-model)).
-The agent restarts after failure, not clean shutdown. Detailed logs append to
-`debug.log` in the state directory. The plist's separate `spill.log` captures
-operational stderr, including early startup failures before `debug.log` is created. Retention and rotation of both files are managed
-externally; restart the agent after renaming either file so it reopens the path.
-See [Logging](configuration.md#logging-logging) for filters. To unload it:
-
-```sh
-launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/rs.spill.daemon.plist"
-```
-
-Allow incoming connections when the macOS application firewall prompts for
-spill. See [Troubleshooting](troubleshooting.md) for firewall and file-limit
-settings. The Linux-only `tests/interop` harnesses are not supported on macOS.
-
-## Run as a Linux user service (recommended)
-
-Obtain `deploy/` from the matching source tag (see the snippet under
-[Install a release binary](#install-a-release-binary)) and run from the directory
-containing `deploy/`:
-
-```sh
-mkdir -p ~/.config/spill ~/.config/systemd/user
-cp deploy/spill-user.toml ~/.config/spill/spill.toml
-sed "s|/usr/local/bin/spill|$(command -v spill)|" deploy/spill-user.service \
-  > ~/.config/systemd/user/spill.service
-```
-
-Review `~/.config/spill/spill.toml` **before** starting the service:
-- Built-in default paths are commented out in the template; any path you uncomment
-  must be absolute (`~` is not expanded).
-- The web interface listens on `127.0.0.1:8080` by default. Set `web_listen = ""`
-  on shared machines you do not trust; see [Web security model](web.md#security-model).
-- Validate edits with `spill serve --config ~/.config/spill/spill.toml --check`.
-
-Then enable and start the unit:
-
-```sh
-systemctl --user daemon-reload
-systemctl --user enable --now spill
-journalctl --user -u spill -f
-```
-
-The user unit lets spill create its configured state directory and socket,
-without separate systemd-managed state or runtime directories.
+Use `spill service install` above to write `~/.config/systemd/user/spill.service`
+and enable it automatically, or `spill service print` to inspect it first.
 To keep the daemon running after you log out, enable lingering with
-`loginctl enable-linger $USER`.
+`loginctl enable-linger "$USER"`.
 
 ## Run as a Linux system service
 
-`spill.service` and `spill.toml` in the same directory run spill as a dedicated
-`spill` account with state in `/var/lib/spill` and the control socket at
-`/run/spill/control.sock`:
+For a dedicated `spill` system account with state in `/var/lib/spill` and the
+control socket at `/run/spill/control.sock`, obtain `deploy/` from the matching
+[source tag](https://github.com/spillrs/spill/tags):
+
+```sh
+version="$(spill --version | awk '{print $2}')"
+curl -fsSL "https://github.com/spillrs/spill/archive/refs/tags/v${version}.tar.gz" \
+  | tar -xz --strip-components=1 "spill-${version}/deploy"
+```
+
+Then install the unit and config:
 
 ```sh
 sudo useradd --system --user-group --home /var/lib/spill --shell /usr/sbin/nologin spill

@@ -18,14 +18,14 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     name = "spill",
     version,
     about = "A modern torrent client built in Rust",
-    after_help = "Run `spill serve` in one terminal, then use client commands in another.\n`spill create`, `spill inspect` and `spill verify` work offline. Torrent IDs and full-hash aliases accept unambiguous prefixes.\nUse --json for automation. Guide: https://spill.rs/docs/ | Rust engine: https://docs.rs/spill"
+    after_help = "Run `spill serve` in one terminal (or `spill service install` to run in the background), then control it from another terminal or http://127.0.0.1:8080.\n`spill download`, `spill create`, `spill inspect` and `spill verify` work without a daemon. Torrent IDs and full-hash aliases accept unambiguous prefixes.\nUse --json for automation. Guide: https://spill.rs/docs/ | Rust engine: https://docs.rs/spill"
 )]
 pub struct Cli {
     #[arg(long, global = true)]
     /// Unix control socket path (client commands default to SPILL_SOCKET or platform default; serve overrides control_socket).
     pub socket: Option<PathBuf>,
     #[arg(long, global = true)]
-    /// Print response data as JSON for automation.
+    /// Print response data (and errors) as JSON for automation.
     pub json: bool,
     #[command(subcommand)]
     pub command: Command,
@@ -64,6 +64,12 @@ pub struct ServeArgs {
 pub enum Command {
     /// Run the single-user daemon in the foreground.
     Serve(ServeArgs),
+    /// Download a torrent or magnet directly and exit without a running daemon.
+    Download(crate::download::Arguments),
+    /// Generate a starter configuration file.
+    Config(crate::setup::ConfigArgs),
+    /// Install, print, or remove the user background service (systemd / launchd).
+    Service(crate::setup::ServiceArgs),
     /// Create a .torrent from a file or directory without a running daemon.
     Create(crate::create::Arguments),
     /// Inspect a .torrent file or magnet link without a running daemon.
@@ -83,9 +89,10 @@ pub enum Command {
 }
 #[derive(Subcommand)]
 pub enum Operation {
-    /// Add a local .torrent file (or - for stdin), magnet link, or HTTP(S) torrent URL.
+    /// Add one or more local .torrent files (or - for stdin), magnet links, or HTTP(S) torrent URLs.
     Add {
-        source: String,
+        #[arg(required = true)]
+        sources: Vec<String>,
         /// Output directory (relative paths resolve from the current directory); defaults to download_dir.
         #[arg(long)]
         output: Option<PathBuf>,
@@ -95,19 +102,25 @@ pub enum Operation {
         /// Add paused, without starting discovery or payload I/O.
         #[arg(long)]
         paused: bool,
-        /// Initial per-torrent setting as KEY=JSON; may be repeated.
-        #[arg(long = "set", value_name = "KEY=JSON")]
+        /// Initial per-torrent setting as KEY=VALUE (JSON, or rate/duration shorthand); may be repeated.
+        #[arg(long = "set", value_name = "KEY=VALUE")]
         settings: Vec<String>,
     },
-    /// Stop one or more torrents and keep them paused across restarts.
+    /// Stop one or more torrents (or --all) and keep them paused across restarts.
     Pause {
-        #[arg(required = true)]
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
         ids: Vec<String>,
+        /// Apply to every torrent in the daemon.
+        #[arg(long)]
+        all: bool,
     },
-    /// Allow one or more paused torrents to run when a slot is available.
+    /// Allow one or more paused torrents (or --all) to run when a slot is available.
     Resume {
-        #[arg(required = true)]
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
         ids: Vec<String>,
+        /// Apply to every torrent in the daemon.
+        #[arg(long)]
+        all: bool,
     },
     /// Remove one or more torrents, keeping downloaded files unless explicitly deleted.
     Remove {
@@ -124,14 +137,25 @@ pub enum Operation {
     },
     /// Announce again when the tracker permits it.
     Reannounce {
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        ids: Vec<String>,
+        /// Apply to every torrent in the daemon.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Wait until one or more torrents complete (exits non-zero on error or timeout).
+    Wait {
         #[arg(required = true)]
         ids: Vec<String>,
+        /// Abort after this many seconds if torrents are not yet complete.
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
     },
     /// Show one torrent's progress, settings, accounting, peers, and sources.
     Get { id: String },
-    /// Change per-torrent settings using KEY=JSON values.
+    /// Change per-torrent settings using KEY=VALUE (JSON, or human rate/duration units).
     #[command(
-        after_help = "Keys:\n  download_limit=<u64>       Download cap in bytes/s (0 = unlimited)\n  upload_limit=<u64>         Upload cap in bytes/s (0 = unlimited)\n  seed_ratio=<f64>           Stop seeding at upload/size ratio (0 = off)\n  seed_time=<u64>            Stop seeding after active seconds (0 = off)\n  file_priorities=<arr|obj>  [\"skip\",\"normal\",\"high\"] or {\"0\":\"skip\"}\n  trackers=<bool>            Allow tracker announces\n  dht=<bool>                 Allow DHT and local discovery\n  pex=<bool>                 Allow peer exchange\n  web_seeds=<bool>           Allow HTTP(S) web seeds"
+        after_help = "Keys:\n  download_limit=<bytes/s>   Download cap, e.g. 2MiB, 500K, 1048576 (0 = unlimited)\n  upload_limit=<bytes/s>     Upload cap, e.g. 1MiB, 500K, 1048576 (0 = unlimited)\n  seed_ratio=<f64>           Stop seeding at upload/size ratio (0 = off)\n  seed_time=<duration>       Stop seeding after active time, e.g. 24h, 7d, 86400 (0 = off)\n  file_priorities=<arr|obj>  [\"skip\",\"normal\",\"high\"] or {\"0\":\"skip\"}\n  trackers=<bool>            Allow tracker announces\n  dht=<bool>                 Allow DHT and local discovery\n  pex=<bool>                 Allow peer exchange\n  web_seeds=<bool>           Allow HTTP(S) web seeds"
     )]
     Set {
         id: String,
@@ -149,13 +173,19 @@ pub enum Operation {
     Files { id: String },
     /// Show daemon health, listeners, inbound peers, port mapping, and admission state.
     Health,
+    /// Print the recent daemon debug.log (use -f to follow).
+    Logs {
+        /// Poll for new log output until interrupted.
+        #[arg(short, long)]
+        follow: bool,
+    },
     /// Change daemon-wide payload caps until restart.
     SetBandwidth {
-        /// Download cap in bytes per second; 0 means unlimited.
-        #[arg(long, required_unless_present = "upload")]
+        /// Download cap in bytes/s or human units (e.g. 2MiB, 500K); 0 means unlimited.
+        #[arg(long, value_parser = parse_rate, required_unless_present = "upload")]
         download: Option<u64>,
-        /// Upload cap in bytes per second; 0 means unlimited.
-        #[arg(long, required_unless_present = "download")]
+        /// Upload cap in bytes/s or human units (e.g. 1MiB, 500K); 0 means unlimited.
+        #[arg(long, value_parser = parse_rate, required_unless_present = "download")]
         upload: Option<u64>,
     },
     /// Export a consistent catalog snapshot to a new absolute path.
@@ -213,14 +243,92 @@ pub async fn query(path: &Path, request: &Request) -> Result<Response, Error> {
     serde_json::from_slice(&bytes)
         .map_err(|e| Error::Transport(format!("{}: invalid response: {e}", path.display())))
 }
+fn parse_rate(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    let trimmed = trimmed
+        .strip_suffix("/sec")
+        .or_else(|| trimmed.strip_suffix("/SEC"))
+        .or_else(|| trimmed.strip_suffix("/s"))
+        .or_else(|| trimmed.strip_suffix("/S"))
+        .unwrap_or(trimmed);
+    if let Ok(value) = trimmed.parse::<u64>() {
+        return Ok(value);
+    }
+    let split = trimmed
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .ok_or_else(|| format!("invalid rate '{raw}'"))?;
+    let (number, unit) = trimmed.split_at(split);
+    let value: f64 = number
+        .parse()
+        .map_err(|_| format!("invalid rate '{raw}'"))?;
+    if !value.is_finite() || value < 0.0 {
+        return Err(format!("invalid rate '{raw}'"));
+    }
+    let scale: f64 = match unit.trim().to_ascii_lowercase().as_str() {
+        "b" => 1.0,
+        "k" | "kb" | "kib" => 1024.0,
+        "m" | "mb" | "mib" => 1024.0 * 1024.0,
+        "g" | "gb" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        _ => return Err(format!("invalid rate unit in '{raw}' (use B, K/KiB, M/MiB, G/GiB)")),
+    };
+    let bytes = (value * scale).round();
+    if !bytes.is_finite() || bytes > u64::MAX as f64 {
+        return Err(format!("rate out of range: '{raw}'"));
+    }
+    Ok(bytes as u64)
+}
+
+fn parse_duration_secs(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if let Ok(value) = trimmed.parse::<u64>() {
+        return Ok(value);
+    }
+    let split = trimmed
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .ok_or_else(|| format!("invalid duration '{raw}'"))?;
+    let (number, unit) = trimmed.split_at(split);
+    let value: f64 = number
+        .parse()
+        .map_err(|_| format!("invalid duration '{raw}'"))?;
+    if !value.is_finite() || value < 0.0 {
+        return Err(format!("invalid duration '{raw}'"));
+    }
+    let scale: f64 = match unit.trim().to_ascii_lowercase().as_str() {
+        "s" | "sec" | "secs" => 1.0,
+        "m" | "min" | "mins" => 60.0,
+        "h" | "hr" | "hrs" => 3600.0,
+        "d" | "day" | "days" => 86_400.0,
+        _ => return Err(format!("invalid duration unit in '{raw}' (use s, m, h, d)")),
+    };
+    let seconds = (value * scale).round();
+    if !seconds.is_finite() || seconds > u64::MAX as f64 {
+        return Err(format!("duration out of range: '{raw}'"));
+    }
+    Ok(seconds as u64)
+}
+
 fn parse_values(settings: Vec<String>) -> Result<Map<String, Value>, Error> {
     let mut parsed = Map::new();
     for setting in settings {
-        let (key, value) = setting
+        let (key, raw) = setting
             .split_once('=')
-            .ok_or_else(|| Error::Usage(format!("expected KEY=JSON, got '{setting}'")))?;
-        let value = serde_json::from_str(value)
-            .map_err(|e| Error::Usage(format!("invalid JSON value for {key}: {e}")))?;
+            .ok_or_else(|| Error::Usage(format!("expected KEY=VALUE, got '{setting}'")))?;
+        let value = match serde_json::from_str::<Value>(raw) {
+            Ok(Value::String(text)) if matches!(key, "download_limit" | "upload_limit") => {
+                Value::from(parse_rate(&text).map_err(Error::Usage)?)
+            }
+            Ok(Value::String(text)) if key == "seed_time" => {
+                Value::from(parse_duration_secs(&text).map_err(Error::Usage)?)
+            }
+            Ok(value) => value,
+            Err(_) if matches!(key, "download_limit" | "upload_limit") => {
+                Value::from(parse_rate(raw).map_err(Error::Usage)?)
+            }
+            Err(_) if key == "seed_time" => {
+                Value::from(parse_duration_secs(raw).map_err(Error::Usage)?)
+            }
+            Err(e) => return Err(Error::Usage(format!("invalid JSON value for {key}: {e}"))),
+        };
         if parsed.insert(key.into(), value).is_some() {
             return Err(Error::Usage(format!("duplicate key {key}")));
         }
@@ -267,15 +375,19 @@ fn human_duration(seconds: u64) -> String {
 }
 fn list_text(rows: &[Value]) {
     println!(
-        "{:<12}  {:<11}  {:>25}  {:>10}  {:>10}  {:>5}  NAME",
-        "ID", "STATE", "PROGRESS", "DOWN", "UP", "PEERS"
+        "{:<12}  {:<11}  {:>25}  {:>10}  {:>10}  {:>5}  {:>8}  NAME",
+        "ID", "STATE", "PROGRESS", "DOWN", "UP", "PEERS", "ETA"
     );
+    if rows.is_empty() && io::stdout().is_terminal() {
+        println!("(no torrents — run 'spill add <file-or-magnet>' or open the web UI)");
+        return;
+    }
     for row in rows {
         let id = row["id"].as_str().unwrap_or("");
         let short = &id[..id.len().min(12)];
         let state = row["state"].as_str().unwrap_or("?");
-        let progress = if row["total_bytes"].is_null() {
-            "-".to_owned()
+        let (progress, remaining) = if row["total_bytes"].is_null() {
+            ("-".to_owned(), 0)
         } else {
             let wanted = row["wanted_bytes"]
                 .as_u64()
@@ -290,10 +402,13 @@ fn list_text(rows: &[Value]) {
             } else {
                 (100.0 * verified as f64 / wanted as f64).min(99.9)
             };
-            format!(
-                "{} / {} ({pct:.1}%)",
-                human_bytes(verified),
-                human_bytes(wanted)
+            (
+                format!(
+                    "{} / {} ({pct:.1}%)",
+                    human_bytes(verified),
+                    human_bytes(wanted)
+                ),
+                wanted.saturating_sub(verified),
             )
         };
         let down = row["transfer"]["download_bytes_per_second"]
@@ -303,10 +418,15 @@ fn list_text(rows: &[Value]) {
             .as_f64()
             .unwrap_or(0.0);
         let peers = row["transfer"]["active_peers"].as_u64().unwrap_or(0);
+        let eta = if row["completed"] == true || remaining == 0 || down <= 0.0 {
+            "-".to_owned()
+        } else {
+            human_duration((remaining as f64 / down).round() as u64)
+        };
         let name = clean(row["name"].as_str().unwrap_or("magnet"));
         let tag = if row["remote"] == true { " [s3]" } else { "" };
         println!(
-            "{short:<12}  {state:<11}  {progress:>25}  {:>10}  {:>10}  {peers:>5}  {name}{tag}",
+            "{short:<12}  {state:<11}  {progress:>25}  {:>10}  {:>10}  {peers:>5}  {eta:>8}  {name}{tag}",
             human_rate(down),
             human_rate(up)
         );
@@ -449,6 +569,20 @@ fn health_text(data: &Value) {
     println!("{:<26} {}", "Version:", data["version"].as_str().unwrap());
     println!("{:<26} {}", "PID:", data["pid"]);
     println!("{:<26} {}", "Running torrents:", data["running"]);
+    println!(
+        "{:<26} {}",
+        "Web UI:",
+        match data["web_listen"].as_str() {
+            Some(addr) => format!("http://{addr}"),
+            None => "disabled".into(),
+        }
+    );
+    if let Some(dir) = data["download_dir"].as_str() {
+        println!("{:<26} {}", "Downloads:", clean(dir));
+    }
+    if let Some(dir) = data["state_dir"].as_str() {
+        println!("{:<26} {}", "State dir:", clean(dir));
+    }
     println!(
         "{:<26} {}",
         "Admission:",
@@ -624,6 +758,25 @@ fn build_add_request(
     })
 }
 
+async fn resolve_ids(socket: &Path, ids: Vec<String>, all: bool) -> Result<Vec<String>, Error> {
+    if !all {
+        return Ok(ids);
+    }
+    let response = query(socket, &Request::List { summary: true }).await?;
+    if response.code != 0 {
+        return Err(Error::Remote(
+            response.code,
+            response.error.unwrap_or_default(),
+        ));
+    }
+    Ok(response.data["torrents"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+        .collect())
+}
+
 async fn run_batch(
     socket: &Path,
     ids: Vec<String>,
@@ -641,7 +794,14 @@ async fn run_batch(
             if single {
                 return Err(err);
             }
-            eprintln!("{id}: {err}");
+            if json {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"id": id, "error": err.to_string(), "code": err.code()})
+                );
+            } else {
+                eprintln!("{id}: {err}");
+            }
             if first_error.is_none() {
                 first_error = Some(err);
             }
@@ -668,6 +828,198 @@ async fn run_batch(
     }
 }
 
+async fn run_add(
+    socket: &Path,
+    sources: Vec<String>,
+    output: Option<PathBuf>,
+    remote: bool,
+    paused: bool,
+    settings: Vec<String>,
+    json: bool,
+) -> Result<(), Error> {
+    let single = sources.len() == 1;
+    let mut results = Vec::with_capacity(sources.len());
+    let mut first_error = None;
+    for source in sources {
+        let request = match build_add_request(
+            source.clone(),
+            output.clone(),
+            remote,
+            paused,
+            settings.clone(),
+        ) {
+            Ok(request) => request,
+            Err(err) if single => return Err(err),
+            Err(err) => {
+                if json {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({"source": source, "error": err.to_string(), "code": err.code()})
+                    );
+                } else {
+                    eprintln!("{source}: {err}");
+                }
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+                continue;
+            }
+        };
+        let response = query(socket, &request).await?;
+        if response.code != 0 {
+            let err = Error::Remote(response.code, response.error.unwrap_or_default());
+            if single {
+                return Err(err);
+            }
+            if json {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"source": source, "error": err.to_string(), "code": err.code()})
+                );
+            } else {
+                eprintln!("{source}: {err}");
+            }
+            if first_error.is_none() {
+                first_error = Some(err);
+            }
+            continue;
+        }
+        if json {
+            results.push(response.data);
+        } else {
+            println!("{}", response.data["id"].as_str().unwrap_or(""));
+        }
+    }
+    if json {
+        if single {
+            if let Some(data) = results.into_iter().next() {
+                println!("{data}");
+            }
+        } else {
+            println!("{}", Value::Array(results));
+        }
+    }
+    match first_error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+async fn run_wait(
+    socket: &Path,
+    ids: Vec<String>,
+    timeout: Option<u64>,
+    json: bool,
+) -> Result<(), Error> {
+    let deadline = timeout.map(|secs| tokio::time::Instant::now() + Duration::from_secs(secs));
+    let interrupted = crate::interrupt();
+    tokio::pin!(interrupted);
+    loop {
+        let mut snapshots = Vec::with_capacity(ids.len());
+        let mut all_complete = true;
+        for id in &ids {
+            let response = query(socket, &Request::Get { id: id.clone() }).await?;
+            if response.code != 0 {
+                return Err(Error::Remote(
+                    response.code,
+                    response.error.unwrap_or_default(),
+                ));
+            }
+            if let Some(error) = response.data["last_error"].as_str() {
+                return Err(Error::Remote(1, format!("{id}: {}", clean(error))));
+            }
+            if response.data["completed"] != true {
+                all_complete = false;
+            }
+            snapshots.push(response.data);
+        }
+        if all_complete {
+            if json {
+                if snapshots.len() == 1 {
+                    println!("{}", snapshots.into_iter().next().unwrap());
+                } else {
+                    println!("{}", Value::Array(snapshots));
+                }
+            } else {
+                for row in &snapshots {
+                    let id = row["id"].as_str().unwrap_or("");
+                    let name = clean(row["name"].as_str().unwrap_or("magnet"));
+                    println!("completed {id} ({name})");
+                }
+            }
+            return Ok(());
+        }
+        if deadline.is_some_and(|limit| tokio::time::Instant::now() >= limit) {
+            return Err(Error::Remote(
+                1,
+                "timed out waiting for torrents to complete".into(),
+            ));
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+            _ = &mut interrupted => return Err(Error::Interrupted),
+        }
+    }
+}
+
+async fn run_logs(socket: &Path, follow: bool, json: bool) -> Result<(), Error> {
+    use std::io::Write;
+    let interrupted = crate::interrupt();
+    tokio::pin!(interrupted);
+    let mut previous = String::new();
+    loop {
+        let response = query(socket, &Request::Logs).await?;
+        if response.code != 0 {
+            return Err(Error::Remote(
+                response.code,
+                response.error.unwrap_or_default(),
+            ));
+        }
+        if json {
+            println!("{}", response.data);
+            if !follow {
+                return Ok(());
+            }
+        } else if response.data["enabled"] != true {
+            eprintln!("File logging is disabled (set logging.file_enabled = true and restart).");
+            return Ok(());
+        } else {
+            let text = response.data["text"].as_str().unwrap_or("");
+            if !follow {
+                print!("{text}");
+                let _ = io::stdout().flush();
+                return Ok(());
+            }
+            let delta = if previous.is_empty() {
+                text
+            } else if let Some(rest) = text.strip_prefix(&previous) {
+                rest
+            } else {
+                // Find the longest suffix of previous matching a prefix of text after rolling window shifts.
+                let mut overlap = 0;
+                for (index, _) in previous.char_indices() {
+                    let suffix = &previous[index..];
+                    if text.starts_with(suffix) {
+                        overlap = suffix.len();
+                        break;
+                    }
+                }
+                &text[overlap..]
+            };
+            if !delta.is_empty() {
+                print!("{delta}");
+                let _ = io::stdout().flush();
+            }
+            previous.clear();
+            previous.push_str(text);
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+            _ = &mut interrupted => return Err(Error::Interrupted),
+        }
+    }
+}
+
 pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Result<(), Error> {
     let socket = socket
         .or_else(|| {
@@ -677,7 +1029,17 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
         })
         .unwrap_or_else(config::socket);
     match command {
-        Operation::Pause { ids } => {
+        Operation::Add {
+            sources,
+            output,
+            remote,
+            paused,
+            settings,
+        } => {
+            return run_add(&socket, sources, output, remote, paused, settings, json).await;
+        }
+        Operation::Pause { ids, all } => {
+            let ids = resolve_ids(&socket, ids, all).await?;
             return run_batch(
                 &socket,
                 ids,
@@ -687,7 +1049,8 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
             )
             .await;
         }
-        Operation::Resume { ids } => {
+        Operation::Resume { ids, all } => {
+            let ids = resolve_ids(&socket, ids, all).await?;
             return run_batch(
                 &socket,
                 ids,
@@ -707,7 +1070,8 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
             )
             .await;
         }
-        Operation::Reannounce { ids } => {
+        Operation::Reannounce { ids, all } => {
+            let ids = resolve_ids(&socket, ids, all).await?;
             return run_batch(
                 &socket,
                 ids,
@@ -741,12 +1105,17 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
             )
             .await;
         }
+        Operation::Wait { ids, timeout } => {
+            return run_wait(&socket, ids, timeout, json).await;
+        }
+        Operation::Logs { follow } => {
+            return run_logs(&socket, follow, json).await;
+        }
         _ => {}
     }
 
     let watch = matches!(command, Operation::List { watch: true });
     let kind = match &command {
-        Operation::Add { .. } => "add",
         Operation::Get { .. } => "get",
         Operation::Set { .. } => "set",
         Operation::List { .. } => "list",
@@ -756,16 +1125,9 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
         Operation::SetBandwidth { .. } => "set-bandwidth",
         Operation::ExportCatalog { .. } => "export-catalog",
         Operation::Shutdown => "shutdown",
-        _ => unreachable!("batch ops handled above"),
+        _ => unreachable!("batch/streaming ops handled above"),
     };
     let request = match command {
-        Operation::Add {
-            source,
-            output,
-            remote,
-            paused,
-            settings,
-        } => build_add_request(source, output, remote, paused, settings)?,
         Operation::Get { id } => Request::Get { id },
         Operation::Set { id, values } => Request::Set {
             id,
@@ -781,7 +1143,7 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
         },
         Operation::ExportCatalog { path } => Request::ExportCatalog { path },
         Operation::Shutdown => Request::Shutdown,
-        _ => unreachable!("batch ops handled above"),
+        _ => unreachable!("batch/streaming ops handled above"),
     };
 
     let interrupted = crate::interrupt();
@@ -801,7 +1163,6 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
             println!("{}", response.data);
         } else {
             match kind {
-                "add" => println!("{}", response.data["id"].as_str().unwrap_or("")),
                 "get" => get_text(&response.data),
                 "list" => list_text(
                     response.data["torrents"]

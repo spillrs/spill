@@ -17,13 +17,16 @@ then open <http://127.0.0.1:8081> locally. The local port need not match the rem
 ## The page
 
 - **Torrent table:** Search across name, ID, SHA-1/SHA-256 hash, and output path;
-  sort by any metric (including peers and ETA); multi-select with checkboxes,
+  sort by any metric (including ratio, peers, and ETA); multi-select with checkboxes,
   `Shift+Click`, or `Ctrl/Cmd+Click`; filter by All torrents, Downloading
   (including `starting` and `metadata`), Checking (`checking`/`recovering`),
   Seeding, Paused, Queued, and Needs attention (errors, retrying, tracker/metadata
   warnings). Press `/` to focus search and `Escape` to clear search or close details.
-- **Adding torrents:** Paste a magnet link or HTTP(S) torrent URL, or choose /
-  drag-and-drop a `.torrent` file (anywhere on the page or onto the upload box).
+  On narrower viewports, the static Discovery column hides automatically to keep
+  transfer metrics visible without horizontal scrolling.
+- **Adding torrents:** Paste one or more magnet links or HTTP(S) torrent URLs
+  (one per line), or choose / drag-and-drop one or more `.torrent` files
+  (anywhere on the page or onto the upload box).
   When [`[remote_storage]`](configuration.md#remote-s3-storage-remote_storage) is
   configured, the Add dialog also offers a **Store pieces in remote S3 bucket**
   toggle (for magnets, URLs, and uploaded `.torrent` files).
@@ -31,7 +34,7 @@ then open <http://127.0.0.1:8081> locally. The local port need not match the rem
   private metainfo always disables DHT and PEX.
 - **Actions:** Pause, resume, recheck (local torrents only; leaves torrent paused),
   reannounce, and remove. The remove confirmation defaults to keeping files;
-  checking delete only removes files created by spill (adopted seeds and remote
+  checking delete only removes local files created by spill (adopted seeds and remote
   S3 bucket objects are never deleted).
 - **Inspector tabs:**
   - **Overview:** Stable ID, full hashes, storage type (`Local disk` or
@@ -39,8 +42,8 @@ then open <http://127.0.0.1:8081> locally. The local port need not match the rem
     lifetime accounting, active caps/seeding goals, S3 request/retry counters
     for remote torrents, and per-swarm completion delivery.
   - **Files:** Shows the local destination directory (with final file paths) or
-    the S3 bucket/prefix/endpoint banner for remote torrents, plus a paginated
-    file manifest with batch priority editing (`All normal`, `Skip all`,
+    the S3 bucket/prefix/endpoint banner for remote torrents, plus a searchable,
+    paginated file manifest with batch priority editing (`All normal`, `Skip all`,
     `Save changes`, `Discard`) so multiple edits restart the torrent once instead
     of per file. Virtual padding entries are marked and locked to `skip`.
   - **Peers:** Active peers with direction (`inbound`/`outbound`), transport
@@ -53,7 +56,8 @@ then open <http://127.0.0.1:8081> locally. The local port need not match the rem
   and is available only over the local Unix control socket.
 - **Session limits & Torrent limits:** Edit daemon-wide caps (**Session limits**,
   reset on daemon restart) or per-torrent caps (**Torrent limits**, saved across
-  restarts) in MiB/s without restarting transfers. **Seeding rules** edits upload
+  restarts) in MiB/s without restarting transfers. Active non-zero session caps
+  appear as a clickable badge in the overview bar. **Seeding rules** edits upload
   ratio (against data size) and active seeding hours.
 - **Daemon status & Logs:** Click the footer indicator for listeners, inbound
   public peer counts and recency, LSD, port mapping status/errors, session caps,
@@ -90,6 +94,12 @@ the `X-Spill-Token` header, and return `Cache-Control: no-store`. For local
 scripts on the same machine, prefer `spill --json` or the
 [Unix control socket](cli.md#control-protocol), which need no token extraction.
 
+Every JSON response uses the control envelope `{"code":N,"data":…,"error":…}`.
+Authentication/origin failures return HTTP `401`/`403` and malformed request
+bodies return HTTP `400`; dispatched control operations return HTTP `200`, so
+callers must check `"code" == 0` in the JSON body (nonzero codes match CLI exit
+codes: `1` operation failed, `2` invalid input, `3` not found, `4` unavailable).
+
 When calling the HTTP API from a script, read the current token from
 `<meta name="spill-token" content="…">` on `GET /` (it rotates on every daemon
 restart):
@@ -110,7 +120,7 @@ curl -s http://127.0.0.1:8080/api \
 
 Operations: `add` (magnets or torrent URLs), `get`, `set`, `list`, `status`,
 `files`, `pause`, `resume`, `recheck`, `reannounce`, `remove`, `health`,
-`set_bandwidth`, `shutdown`. `list` and `status` accept optional `"summary": true`
+`logs`, `set_bandwidth`, `shutdown`. `list` and `status` accept optional `"summary": true`
 to omit per-peer, tracker, DHT, web-seed, and storage arrays (the web UI polls
 `status` with `"summary": true` and fetches `get` for the focused torrent).
 

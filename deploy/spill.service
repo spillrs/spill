@@ -4,7 +4,7 @@ Wants=network-online.target
 After=network-online.target
 
 [Service]
-Type=simple
+Type=notify
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=spill

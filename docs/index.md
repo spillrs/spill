@@ -3,15 +3,16 @@
 A modern torrent client built in Rust.
 
 Run spill as a single-user daemon on Linux and macOS, controlled through the
-CLI or an optional local web interface. Or embed the same engine in your Rust
+CLI or built-in local web interface. Or embed the same engine in your Rust
 application without running a separate daemon.
 
 ## Run the client
 
 [Install spill](install.md), then follow the [quickstart](quickstart.md) to
-start the daemon and add your first torrent. Use the
-[CLI and JSON output](cli.md) for interactive control and automation, or enable
-the [local web interface and HTTP API](web.md).
+start the daemon (or register it with `spill service install`) and add your
+first torrent. Use the [CLI and JSON output](cli.md) for interactive control
+and automation, or open the [local web interface and HTTP API](web.md) at
+`http://127.0.0.1:8080`.
 
 ## Embed the engine
 

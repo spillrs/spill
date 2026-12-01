@@ -81,6 +81,38 @@ pub fn socket() -> PathBuf {
         .unwrap_or_else(|| home().join(".local/state/spill"))
         .join("spill.sock")
 }
+#[cfg(target_os = "macos")]
+pub fn default_config_path() -> PathBuf {
+    state_dir().join("spill.toml")
+}
+#[cfg(not(target_os = "macos"))]
+pub fn default_config_path() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".config"))
+        .join("spill/spill.toml")
+}
+pub fn expand_tilde(path: &Path) -> io::Result<PathBuf> {
+    let Ok(rest) = path.strip_prefix("~") else {
+        return Ok(path.to_path_buf());
+    };
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot expand '~': HOME must be set to an absolute path",
+            )
+        })?;
+    Ok(if rest.as_os_str().is_empty() {
+        home
+    } else {
+        home.join(rest)
+    })
+}
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -119,11 +151,15 @@ impl Config {
                         "config exceeds 64 KiB",
                     ));
                 }
-                toml::from_str(
+                let mut config: Self = toml::from_str(
                     std::str::from_utf8(&bytes)
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
                 )
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                config.state_dir = expand_tilde(&config.state_dir)?;
+                config.download_dir = expand_tilde(&config.download_dir)?;
+                config.control_socket = expand_tilde(&config.control_socket)?;
+                Ok(config)
             }
             None => Ok(Self::default()),
         }
@@ -169,7 +205,7 @@ impl Config {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
-                        "{name} must be an absolute path (tilde is not expanded; set HOME or specify {name})"
+                        "{name} must be an absolute path (or start with ~/ when HOME is set)"
                     ),
                 ));
             }

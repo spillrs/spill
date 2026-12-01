@@ -319,3 +319,35 @@ fn run_writer(mut file: File, receiver: mpsc::Receiver<Message>, health: Arc<Hea
         }
     }
 }
+
+pub(crate) async fn read_tail(enabled: bool, path: &Path) -> io::Result<(String, bool)> {
+    use std::io::SeekFrom;
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    if !enabled {
+        return Ok((String::new(), false));
+    }
+    match tokio::fs::File::open(path).await {
+        Ok(mut file) => {
+            let length = file.metadata().await?.len();
+            let start = length - length.min(64 * 1024);
+            file.seek(SeekFrom::Start(start)).await?;
+            let mut bytes = Vec::new();
+            file.take(length - start).read_to_end(&mut bytes).await?;
+            let first = if start > 0 {
+                bytes
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(bytes.len(), |i| i + 1)
+            } else {
+                0
+            };
+            Ok((
+                String::from_utf8_lossy(&bytes[first..]).into_owned(),
+                start > 0,
+            ))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((String::new(), false)),
+        Err(error) => Err(error),
+    }
+}

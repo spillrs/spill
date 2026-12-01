@@ -1,6 +1,6 @@
-# Copy to ~/.config/spill/spill.toml; paths must be absolute.
+# Copy to ~/.config/spill/spill.toml (or run `spill config init`).
 # Omitted paths default to ~/.local/state/spill, ~/Downloads, and
-# $XDG_RUNTIME_DIR/spill.sock (or ~/.local/state/spill/spill.sock).
+# $XDG_RUNTIME_DIR/spill.sock (or ~/.local/state/spill/spill.sock). Leading ~/ is expanded.
 # state_dir = "/home/YOU/.local/state/spill"
 # download_dir = "/home/YOU/Downloads"
 # control_socket = "/run/user/1000/spill.sock"

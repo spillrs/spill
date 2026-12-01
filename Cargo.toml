@@ -2,6 +2,7 @@
 name = "spill"
 version = "0.8.0"
 edition = "2024"
+rust-version = "1.88"
 publish = ["crates-io"]
 description = "A modern torrent client built in Rust"
 license = "Apache-2.0"
@@ -28,6 +29,17 @@ include = [
     "docs/**",
     "examples/**",
 ]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-{ target }.tar.gz"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-x86_64-unknown-linux-musl.tar.gz"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-aarch64-unknown-linux-musl.tar.gz"
 
 [features]
 default = ["daemon"]

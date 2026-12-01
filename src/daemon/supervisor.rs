@@ -669,6 +669,9 @@ impl Supervisor {
     }
     pub async fn health(&self) -> Value {
         json!({"version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"running":self.running.len(),"listen":self.session.local_addr(),
+            "web_listen":self.config.web_listen,
+            "download_dir":self.config.download_dir,
+            "state_dir":self.config.state_dir,
             "advertised_port":self.session.advertised_port(),
             "port_mapping":self.session.port_mapping(),"admission_closed":self.session.admission_closed(),
             "network":self.session.network_status().await,

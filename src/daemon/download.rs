@@ -1,0 +1,169 @@
+//! One-shot standalone torrent download without starting or configuring a daemon.
+use spill::engine::{
+    Destination, DhtOptions, Limits, NetworkOptions, RunPolicy, Session, TorrentOptions,
+    TorrentSource, session::port_map::Gateway,
+};
+use std::{
+    io::{self, IsTerminal, Read, Write},
+    path::PathBuf,
+};
+
+#[derive(clap::Args)]
+pub struct Arguments {
+    /// Local .torrent file (or - for stdin), magnet link, or HTTP(S) torrent URL.
+    source: String,
+    /// Directory to save downloaded files (created if missing; defaults to current directory).
+    #[arg(short, long, value_name = "DIR", default_value = ".")]
+    output: PathBuf,
+    /// Allow connecting to peers or trackers on private/loopback networks and enable LSD.
+    #[arg(long)]
+    allow_local_network: bool,
+    /// Disable automatic NAT-PMP / UPnP port mapping.
+    #[arg(long)]
+    no_port_mapping: bool,
+}
+
+pub async fn run(args: &Arguments, json: bool) -> io::Result<()> {
+    let source = load_source(&args.source, args.allow_local_network).await?;
+    let output_dir = crate::resolve_path(&crate::config::expand_tilde(&args.output)?)?;
+    tokio::fs::create_dir_all(&output_dir).await?;
+    let session = Session::bind(
+        NetworkOptions {
+            dht: Some(DhtOptions::default()),
+            allow_local_network: args.allow_local_network,
+            lsd: args.allow_local_network,
+            port_mapping: (!args.no_port_mapping).then_some(Gateway::Discover),
+            ..Default::default()
+        },
+        Limits::default(),
+    )
+    .await?;
+    let mut options = TorrentOptions::new(source, Destination::Open(output_dir.clone()));
+    options.run = RunPolicy::UntilComplete;
+    let mut torrent = match session.admit(options) {
+        Ok(handle) => handle,
+        Err(error) => {
+            let _ = session.shutdown().await;
+            return Err(error);
+        }
+    };
+    let info_hash = torrent.info_hash().to_string();
+    let interactive = !json && io::stderr().is_terminal();
+    let interrupted = crate::interrupt();
+    tokio::pin!(interrupted);
+    let mut cancelled = false;
+    loop {
+        tokio::select! {
+            changed = torrent.changed() => {
+                let p = torrent.snapshot().progress;
+                if interactive {
+                    render_progress(&p);
+                }
+                if !changed || p.completed {
+                    break;
+                }
+            }
+            signal = &mut interrupted => {
+                signal?;
+                cancelled = true;
+                let _ = torrent.stop().await;
+                break;
+            }
+        }
+    }
+    if interactive {
+        let _ = writeln!(io::stderr());
+    }
+    let outcome = torrent.outcome().await;
+    let final_progress = torrent.snapshot().progress;
+    let shutdown = session.shutdown().await;
+    if cancelled {
+        shutdown?;
+        return Err(io::Error::from(io::ErrorKind::Interrupted));
+    }
+    outcome.require_complete().and(shutdown)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "info_hash": info_hash,
+                "output_dir": output_dir,
+                "verified_bytes": final_progress.wanted_verified_bytes,
+                "wanted_bytes": final_progress.wanted_bytes,
+                "completed": true,
+            })
+        );
+    } else {
+        println!(
+            "Downloaded {} ({}) to {}",
+            info_hash,
+            crate::cli::human_bytes(final_progress.wanted_verified_bytes),
+            output_dir.display()
+        );
+    }
+    Ok(())
+}
+
+async fn load_source(source: &str, allow_local_network: bool) -> io::Result<TorrentSource> {
+    if source
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("magnet:"))
+    {
+        return TorrentSource::from_magnet(source);
+    }
+    let bytes = if source
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+        || source
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    {
+        crate::metainfo_url::fetch(source, allow_local_network).await?
+    } else {
+        let mut bytes = Vec::new();
+        let limit = spill::engine::profile::MAX_META as u64 + 1;
+        if source == "-" {
+            io::stdin().take(limit).read_to_end(&mut bytes)?;
+        } else {
+            std::fs::File::open(source)?
+                .take(limit)
+                .read_to_end(&mut bytes)?;
+        }
+        if bytes.len() > spill::engine::profile::MAX_META {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "metainfo exceeds 16 MiB",
+            ));
+        }
+        bytes
+    };
+    TorrentSource::from_metainfo_bytes(&bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+}
+
+fn render_progress(p: &spill::engine::TorrentProgress) {
+    let mut stderr = io::stderr().lock();
+    if p.metadata_ready && p.wanted_bytes > 0 {
+        let pct = if p.completed {
+            100.0
+        } else {
+            (100.0 * p.wanted_verified_bytes as f64 / p.wanted_bytes as f64).min(99.9)
+        };
+        let _ = write!(
+            stderr,
+            "\r\x1b[2K{:?}  {} / {} ({pct:.1}%)  {}/s  peers {}",
+            p.phase,
+            crate::cli::human_bytes(p.wanted_verified_bytes),
+            crate::cli::human_bytes(p.wanted_bytes),
+            crate::cli::human_bytes(p.download_bytes_per_second.round() as u64),
+            p.active_peers,
+        );
+    } else {
+        let _ = write!(
+            stderr,
+            "\r\x1b[2K{:?}  awaiting metadata  peers {}",
+            p.phase, p.active_peers
+        );
+    }
+    let _ = stderr.flush();
+}

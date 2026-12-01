@@ -2,7 +2,7 @@
 Description=spill torrent daemon
 
 [Service]
-Type=simple
+Type=notify
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=spill

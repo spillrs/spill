@@ -58,35 +58,44 @@ jobs:
       matrix:
         include:
           - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
+            musl: true
           - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+            target: aarch64-unknown-linux-musl
+            musl: true
           - runner: macos-15
             target: aarch64-apple-darwin
+            musl: false
+          - runner: macos-15
+            target: x86_64-apple-darwin
+            musl: false
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
     env:
       MACOSX_DEPLOYMENT_TARGET: '11.0'
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Install musl toolchain
+        if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
       - name: Update stable Rust
-        run: rustup update stable --no-self-update
-      - name: Verify native toolchain
+        run: rustup update stable --no-self-update && rustup target add "${{ matrix.target }}"
+      - name: Build
         env:
           TARGET: ${{ matrix.target }}
-        run: test "$(rustc -vV | awk '/^host:/ {print $2}')" = "$TARGET"
-      - name: Build
-        run: cargo build --release --locked
+        run: cargo build --release --locked --target "$TARGET"
       - name: Package binary
         env:
           VERSION: ${{ needs.verify.outputs.version }}
           TARGET: ${{ matrix.target }}
         run: |
           mkdir dist
-          tar -czf "dist/spill-${VERSION}-${TARGET}.tar.gz" -C target/release spill
+          tar -czf "dist/spill-${VERSION}-${TARGET}.tar.gz" -C "target/${TARGET}/release" spill
       - uses: actions/upload-artifact@v4
         with:
           name: spill-${{ matrix.target }}

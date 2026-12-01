@@ -89,17 +89,18 @@ function renderPeerTelemetry(t) {
       `<span title="${esc(diagnostics)}">${state}</span>`];
   }));
 }
-function renderFileManifest(page, pending) {
+function renderFileManifest(page, pending, filterText = '') {
   const dirty = pending.size;
   const d = page.destination;
   const remote = d?.kind === 's3';
   const location = remote
     ? telemetryNote(d.bucket ? `Bucket: s3://${d.bucket}/${d.prefix ? d.prefix+'/' : ''} · Endpoint: ${d.endpoint}` : 'Remote S3 destination details are unavailable.')
     : d ? telemetryNote(`Local directory: ${d.directory}`) : '';
-  const controls = `<div class="file-actions"><button class="secondary" data-file-bulk="normal" ${busy || !online ? 'disabled' : ''}>All normal</button><button class="secondary" data-file-bulk="skip" ${busy || !online ? 'disabled' : ''}>Skip all</button>` +
+  const controls = `<div class="file-actions"><input type="text" class="file-search" data-file-filter data-focus-key="files-filter" value="${esc(filterText)}" placeholder="Filter files…" aria-label="Filter files"><button class="secondary" data-file-bulk="normal" ${busy || !online ? 'disabled' : ''}>All normal</button><button class="secondary" data-file-bulk="skip" ${busy || !online ? 'disabled' : ''}>Skip all</button>` +
     (dirty ? `<button class="primary" data-file-save ${busy || !online ? 'disabled' : ''}>Save changes (${dirty})</button><button class="secondary" data-file-discard ${busy ? 'disabled' : ''}>Discard</button>` : '') +
     `</div>`;
-  return location + controls + telemetryTable([remote ? 'Torrent file' : 'Final path','Size','Priority'], page.files.map(f => {
+  const summary = page.total_files ? `${page.offset+1}–${page.offset+page.files.length} of ${page.total_files}` : '0 files';
+  return location + controls + (page.files.length ? telemetryTable([remote ? 'Torrent file' : 'Final path','Size','Priority'], page.files.map(f => {
     const current = pending.has(f.index) ? pending.get(f.index) : f.priority;
     const shownPath = f.final_path ?? f.path;
     const label = f.padding ? `${shownPath} [padding]` : shownPath;
@@ -110,8 +111,8 @@ function renderFileManifest(page, pending) {
         ? `<span class="neutral-bool">skip (padding)</span>`
         : `<select ${busy || !online ? 'disabled' : ''} data-file-priority="${f.index}" data-focus-key="priority-${f.index}" aria-label="Priority for ${esc(f.path)}">${['skip','normal','high'].map(p => `<option value="${p}" ${p === current ? 'selected' : ''}>${p}</option>`).join('')}</select>`
     ];
-  })) +
-    `<div class="file-pagination"><button class="secondary" data-file-page="previous" data-focus-key="files-previous" ${page.offset > 0 ? '' : 'disabled'}>Previous</button><span>${page.total_files ? page.offset+1 : 0}–${page.offset+page.files.length} of ${page.total_files}</span><button class="secondary" data-file-page="next" data-focus-key="files-next" ${page.next_offset === null ? 'disabled' : ''}>Next</button><button class="secondary" data-file-page="refresh" data-focus-key="files-refresh">Refresh</button></div>`;
+  })) : telemetryNote('No files match the current filter.')) +
+    `<div class="file-pagination"><button class="secondary" data-file-page="previous" data-focus-key="files-previous" ${page.offset > 0 ? '' : 'disabled'}>Previous</button><span>${summary}</span><button class="secondary" data-file-page="next" data-focus-key="files-next" ${page.next_offset === null ? 'disabled' : ''}>Next</button><button class="secondary" data-file-page="refresh" data-focus-key="files-refresh">Refresh</button></div>`;
 }
 function renderSourceTelemetry(t) {
   const trackers = t.transfer?.trackers || [];

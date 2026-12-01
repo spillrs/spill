@@ -1,7 +1,9 @@
 # Configuration
 
-spill reads a TOML 1.1 file only when started with `spill serve --config PATH`.
-Without it, every key below takes its default. CLI flags on `spill serve`
+spill reads a TOML 1.1 file only when started with `spill serve --config PATH`
+(or via the service registered by `spill service install`). Without it, every
+key below takes its default. Generate a commented starter file with
+`spill config init`. CLI flags on `spill serve`
 (`--listen`, `--web`, `--no-web`, `--download-dir`, `--state-dir`, `--socket`,
 `--active-downloads`, `--active-seeds`) override values from the config file or
 defaults. The file is limited to 64 KiB. Validate edits without touching a
@@ -9,7 +11,8 @@ running daemon using `spill serve --config PATH --check`.
 
 Rules that apply to the whole file:
 
-- Paths inside the TOML must be absolute. TOML does not expand `~` or environment variables.
+- `state_dir`, `download_dir`, and `control_socket` must be absolute paths, or
+  start with `~/` (expanded against `HOME`). Environment variables are not expanded.
 - Unknown keys are errors, so typos are caught at startup.
 - Invalid values exit with code 2 before starting the runtime.
 - `[defaults]` is copied into each torrent when it is added. Changing it later

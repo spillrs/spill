@@ -27,6 +27,7 @@ document.documentElement.dataset.theme=localStorage.getItem('spill-theme')||(mat
 <symbol id="refresh" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-2 8M20 4v6h-6"/></symbol><symbol id="trash" viewBox="0 0 24 24"><path d="M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/></symbol>
 <symbol id="file" viewBox="0 0 24 24"><path d="M14 3H6v18h12V7Zm0 0v5h4M9 12h6m-6 4h6"/></symbol><symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
 <symbol id="peers" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M3 20v-2a6 6 0 0 1 12 0v2m1-15a3 3 0 0 1 0 6m3 9v-2a6 6 0 0 0-3-5"/></symbol><symbol id="link" viewBox="0 0 24 24"><path d="m10 14 4-4m-5-1 3-3a4 4 0 0 1 6 6l-3 3m-6-6-3 3a4 4 0 0 0 6 6l3-3"/></symbol>
+<symbol id="radio" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8a6 6 0 0 1 0 8.4M7.8 16.2a6 6 0 0 1 0-8.4M19.1 4.9a10 10 0 0 1 0 14.2M4.9 19.1a10 10 0 0 1 0-14.2"/></symbol>
 </defs></svg>
 <div class="app">
 <aside class="sidebar">
@@ -39,13 +40,14 @@ document.documentElement.dataset.theme=localStorage.getItem('spill-theme')||(mat
 <div class="stat"><div class="stat-label"><svg class="download-color" aria-hidden="true"><use href="#down"/></svg>Download</div><div class="stat-value" id="download-stat">—</div></div>
 <div class="stat"><div class="stat-label"><svg class="upload-color" aria-hidden="true"><use href="#up"/></svg>Upload</div><div class="stat-value" id="upload-stat">—</div></div>
 <div class="stat"><div class="stat-label"><svg aria-hidden="true"><use href="#peers"/></svg>Connected peers</div><div class="stat-value" id="peers-stat">—</div></div>
+<button type="button" class="cap-badge" id="session-cap-badge" hidden title="Active session rate limits · Click to edit"></button>
 </div></section>
 <section class="content" aria-label="Torrent library">
 <div class="toolbar"><div class="toolbar-left"><span class="toolbar-title" id="list-title">All torrents</span><div class="divider"></div><div class="tool-buttons">
 <button class="icon-button" id="resume-button" title="Resume selected" aria-label="Resume selected"><svg aria-hidden="true"><use href="#play"/></svg></button>
 <button class="icon-button" id="pause-button" title="Pause selected" aria-label="Pause selected"><svg aria-hidden="true"><use href="#pause"/></svg></button>
 <button class="icon-button" id="recheck-button" title="Recheck selected (leaves torrent paused)" aria-label="Recheck selected"><svg aria-hidden="true"><use href="#refresh"/></svg></button>
-<button class="icon-button" id="reannounce-button" title="Reannounce selected" aria-label="Reannounce selected"><svg aria-hidden="true"><use href="#link"/></svg></button>
+<button class="icon-button" id="reannounce-button" title="Reannounce selected to tracker" aria-label="Reannounce selected"><svg aria-hidden="true"><use href="#radio"/></svg></button>
 <button class="icon-button" id="remove-button" title="Remove selected" aria-label="Remove selected"><svg aria-hidden="true"><use href="#trash"/></svg></button>
 </div></div><label class="search"><svg aria-hidden="true"><use href="#search-icon"/></svg><input id="search" placeholder="Search name, hash, path…" aria-label="Search torrents"><kbd>/</kbd></label></div>
 <div class="table-scroll"><table><thead><tr>
@@ -56,11 +58,12 @@ document.documentElement.dataset.theme=localStorage.getItem('spill-theme')||(mat
 <th><button data-sort="state">Status <span id="sort-state"></span></button></th>
 <th><button data-sort="downloaded_bytes">Downloaded <span id="sort-downloaded_bytes"></span></button></th>
 <th><button data-sort="uploaded_bytes">Uploaded <span id="sort-uploaded_bytes"></span></button></th>
+<th><button data-sort="ratio">Ratio <span id="sort-ratio"></span></button></th>
 <th><button data-sort="down" aria-label="Download rate">↓ /s <span id="sort-down"></span></button></th>
 <th><button data-sort="up" aria-label="Upload rate">↑ /s <span id="sort-up"></span></button></th>
 <th><button data-sort="peers">Peers <span id="sort-peers"></span></button></th>
 <th><button data-sort="eta">ETA <span id="sort-eta"></span></button></th>
-<th>Discovery</th>
+<th class="col-discovery">Discovery</th>
 </tr></thead><tbody id="torrents"></tbody></table><div id="empty" class="empty" hidden>Loading torrents…</div></div>
 <div class="table-footer"><span id="visible-count">0 torrents</span></div>
 </section>
@@ -73,9 +76,10 @@ document.documentElement.dataset.theme=localStorage.getItem('spill-theme')||(mat
 </section>
 <footer class="bottom-bar"><div class="left"><button id="daemon-button" aria-haspopup="dialog" aria-label="Daemon status: connecting"><span class="connection-dot" aria-hidden="true"></span><span id="daemon-version">spill</span></button><span class="optional" id="server-address"></span></div><span id="connection-status" role="status">Connecting…</span></footer>
 </main></div>
-<dialog id="add-dialog" aria-labelledby="add-title"><form id="add-form"><h2 id="add-title">Add torrent</h2><p>Add a magnet link, HTTP(S) torrent URL, or .torrent file. URLs are fetched by the daemon.</p>
-<label class="field" for="magnet">Magnet link or torrent URL</label><input type="text" id="magnet" placeholder="magnet:?xt=urn:btih:… or https://…">
-<label class="upload-area" id="upload-area"><svg aria-hidden="true"><use href="#file"/></svg><span id="upload-label">Drop a .torrent file here or choose a file</span><input type="file" id="torrent-file" accept=".torrent"></label>
+<div class="drop-overlay" id="drop-overlay" hidden><div><svg aria-hidden="true"><use href="#file"/></svg>Drop .torrent files to add</div></div>
+<dialog id="add-dialog" aria-labelledby="add-title"><form id="add-form"><h2 id="add-title">Add torrent</h2><p>Paste magnet links or HTTP(S) torrent URLs (one per line), or choose .torrent files. URLs are fetched by the daemon.</p>
+<label class="field" for="magnet">Magnet links or torrent URLs</label><textarea id="magnet" rows="2" placeholder="magnet:?xt=urn:btih:… or https://…"></textarea>
+<label class="upload-area" id="upload-area"><svg aria-hidden="true"><use href="#file"/></svg><span id="upload-label">Drop .torrent files here or choose files</span><input type="file" id="torrent-file" accept=".torrent" multiple></label>
 <label class="field" for="output" id="output-label">Download location</label><input type="text" id="output" placeholder="Daemon default (or absolute path)">
 <div class="options" id="remote-storage-option" hidden><label><input type="checkbox" id="use-remote"> Store pieces in remote S3 bucket</label></div>
 <div class="options"><label><input type="checkbox" id="start-now" checked> Start immediately</label></div>
@@ -83,7 +87,7 @@ document.documentElement.dataset.theme=localStorage.getItem('spill-theme')||(mat
 <p class="telemetry-note">Discovery follows daemon policy. Unresolved magnets may disclose their hash before privacy is known.</p>
 <p class="torrent-error" id="add-error" role="alert" hidden></p>
 <div class="actions"><button type="button" class="secondary" id="cancel-add">Cancel</button><button class="primary" type="submit">Add torrent</button></div></form></dialog>
-<dialog id="remove-dialog" aria-labelledby="remove-title" aria-describedby="remove-description"><h2 id="remove-title">Remove from spill?</h2><p id="remove-description"></p><ul class="remove-transfers" id="remove-transfers"></ul><label id="delete-data-label"><input type="checkbox" id="delete-data"> Also delete files created by spill (adopted files are kept)</label><p class="torrent-error" id="remove-error" role="alert" hidden></p><div class="actions"><button class="secondary" id="cancel-remove" autofocus>Keep torrents</button><button class="primary danger" id="confirm-remove">Remove</button></div></dialog>
+<dialog id="remove-dialog" aria-labelledby="remove-title" aria-describedby="remove-description"><h2 id="remove-title">Remove from spill?</h2><p id="remove-description"></p><ul class="remove-transfers" id="remove-transfers"></ul><label id="delete-data-label"><input type="checkbox" id="delete-data"> Also delete local files created by spill (adopted files and remote S3 objects are kept)</label><p class="torrent-error" id="remove-error" role="alert" hidden></p><div class="actions"><button class="secondary" id="cancel-remove" autofocus>Keep torrents</button><button class="primary danger" id="confirm-remove">Remove</button></div></dialog>
 <dialog id="seeding-dialog" aria-labelledby="seeding-title"><form id="seeding-form"><h2 id="seeding-title"><svg aria-hidden="true"><use href="#seed"/></svg>Seeding rules</h2><p>Pause this torrent when either goal is reached. Set a goal to 0 to leave it off.</p>
 <div class="setting-card"><div class="setting-heading"><label for="seed-ratio"><svg aria-hidden="true"><use href="#up"/></svg>Upload ratio</label><div class="unit-input"><input id="seed-ratio" type="number" min="0" step="any" required aria-describedby="ratio-help"><span>×</span></div></div><input id="seed-ratio-range" type="range" min="0" max="10" step="0.1" aria-label="Upload ratio goal"><div class="range-hint">0 · Off<span id="ratio-help">Uploaded ÷ torrent data size</span></div></div>
 <div class="setting-card"><div class="setting-heading"><label for="seed-time"><svg aria-hidden="true"><use href="#clock"/></svg>Seeding time</label><div class="unit-input"><input id="seed-time" type="number" min="0" step="any" required aria-describedby="seed-time-help"><span>hours</span></div></div><input id="seed-time-range" type="range" min="0" max="168" step="0.5" aria-label="Active seeding hours goal"><div class="range-hint">0 · Off<span>Active time only</span></div></div>

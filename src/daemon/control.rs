@@ -98,6 +98,7 @@ pub enum Request {
     ExportCatalog {
         path: PathBuf,
     },
+    Logs,
     Shutdown,
 }
 #[derive(Debug, Serialize, Deserialize)]
@@ -247,6 +248,15 @@ impl Control {
         }
         match request {
             Request::Health => Ok(supervisor.health().await),
+            Request::Logs => {
+                let (enabled, path) = (
+                    supervisor.config.logging.file_enabled,
+                    supervisor.config.state_dir.join("debug.log"),
+                );
+                drop(supervisor);
+                let (text, truncated) = crate::logging::read_tail(enabled, &path).await?;
+                Ok(json!({"enabled": enabled, "text": text, "truncated": truncated}))
+            }
             Request::ExportCatalog { path } => {
                 let source = supervisor.config.state_dir.join("catalog.sqlite");
                 drop(supervisor);

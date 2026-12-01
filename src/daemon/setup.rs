@@ -1,0 +1,418 @@
+//! Self-contained config and user-service setup for single-binary installs.
+use crate::config::{self, Config};
+use clap::Subcommand;
+use std::{
+    io,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+#[cfg(target_os = "macos")]
+const DEFAULT_CONFIG: &str = include_str!("../../deploy/spill-macos.toml");
+#[cfg(not(target_os = "macos"))]
+const DEFAULT_CONFIG: &str = include_str!("../../deploy/spill-user.toml");
+
+#[derive(clap::Args)]
+pub struct ConfigArgs {
+    #[command(subcommand)]
+    pub command: ConfigCommand,
+}
+
+#[derive(Subcommand)]
+pub enum ConfigCommand {
+    /// Write a commented default config file (or - for stdout).
+    Init {
+        /// Output path; defaults to the platform user config path, or - for stdout.
+        #[arg(long, value_name = "PATH")]
+        output: Option<PathBuf>,
+        /// Overwrite an existing config file.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(clap::Args)]
+pub struct ServiceArgs {
+    #[command(subcommand)]
+    pub command: ServiceCommand,
+}
+
+#[derive(Subcommand)]
+pub enum ServiceCommand {
+    /// Install and start a user-level background service (systemd on Linux, launchd on macOS).
+    Install {
+        /// Config file for the service; defaults to the platform user config (created if absent).
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+        /// Write the service file without loading or starting it.
+        #[arg(long)]
+        no_start: bool,
+    },
+    /// Print the generated user-service definition to stdout without modifying anything.
+    Print {
+        /// Config file path to reference in the generated service definition.
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+    },
+    /// Stop, disable, and remove the user-level background service (keeps config, state, and downloads).
+    Uninstall,
+}
+
+pub fn run_config(args: &ConfigArgs, json: bool) -> io::Result<()> {
+    match &args.command {
+        ConfigCommand::Init { output, force } => {
+            if output.as_deref() == Some(Path::new("-")) {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"path": null, "content": DEFAULT_CONFIG})
+                    );
+                } else {
+                    print!("{DEFAULT_CONFIG}");
+                }
+                return Ok(());
+            }
+            let path = match output {
+                Some(path) => crate::resolve_path(&config::expand_tilde(path)?)?,
+                None => config::default_config_path(),
+            };
+            if path.exists() && !*force {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "{} already exists (pass --force to overwrite)",
+                        path.display()
+                    ),
+                ));
+            }
+            write_file(&path, DEFAULT_CONFIG)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"path": path, "created": true})
+                );
+            } else {
+                println!("Wrote default configuration to {}", path.display());
+                println!(
+                    "Validate edits with: spill serve --config {} --check",
+                    shell_quote(&path)
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+pub fn run_service(args: &ServiceArgs, json: bool) -> io::Result<()> {
+    match &args.command {
+        ServiceCommand::Print { config } => {
+            let exe = current_exe()?;
+            let config_path = resolve_config_path(config.as_deref())?;
+            let state_dir = if config_path.exists() {
+                Config::read(Some(&config_path))?.state_dir
+            } else {
+                Config::default().state_dir
+            };
+            let content = render_service(&exe, &config_path, &state_dir);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "service_path": service_path(),
+                        "config_path": config_path,
+                        "binary": exe,
+                        "content": content,
+                    })
+                );
+            } else {
+                print!("{content}");
+            }
+            Ok(())
+        }
+        ServiceCommand::Install { config, no_start } => {
+            let exe = current_exe()?;
+            let config_path = resolve_config_path(config.as_deref())?;
+            let created_config = if config_path.exists() {
+                false
+            } else if config.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("config file not found: {}", config_path.display()),
+                ));
+            } else {
+                write_file(&config_path, DEFAULT_CONFIG)?;
+                true
+            };
+            let loaded = Config::read(Some(&config_path))?;
+            loaded.validate()?;
+            let unit_path = service_path();
+            let content = render_service(&exe, &config_path, &loaded.state_dir);
+            write_file(&unit_path, &content)?;
+            let started = if *no_start {
+                false
+            } else {
+                enable_service(&unit_path, &loaded.state_dir)?;
+                true
+            };
+            let web_url = loaded.web_listen.map(|addr| format!("http://{addr}"));
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "installed": true,
+                        "started": started,
+                        "service_path": unit_path,
+                        "config_path": config_path,
+                        "created_config": created_config,
+                        "binary": exe,
+                        "download_dir": loaded.download_dir,
+                        "web_url": web_url,
+                    })
+                );
+            } else {
+                println!("Installed user service: {}", unit_path.display());
+                println!(
+                    "Config:                 {}{}",
+                    config_path.display(),
+                    if created_config { " (created)" } else { "" }
+                );
+                println!("Binary:                 {}", exe.display());
+                println!("Downloads:              {}", loaded.download_dir.display());
+                if let Some(url) = &web_url {
+                    println!("Web UI:                 {url}");
+                }
+                if started {
+                    println!("\nService is running. Check status with `spill health` or `spill logs`.");
+                } else {
+                    println!("\nService file written (--no-start).");
+                }
+                #[cfg(not(target_os = "macos"))]
+                println!("Keep running after logout: loginctl enable-linger \"$USER\"");
+                println!("Uninstall later:        spill service uninstall");
+            }
+            Ok(())
+        }
+        ServiceCommand::Uninstall => {
+            let unit_path = service_path();
+            disable_service(&unit_path)?;
+            let removed = match std::fs::remove_file(&unit_path) {
+                Ok(()) => true,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error),
+            };
+            #[cfg(not(target_os = "macos"))]
+            let _ = Command::new("systemctl")
+                .args(["--user", "daemon-reload"])
+                .status();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"uninstalled": true, "service_path": unit_path, "removed": removed})
+                );
+            } else if removed {
+                println!("Uninstalled user service: {}", unit_path.display());
+                println!("Config, state, and downloaded files were kept.");
+            } else {
+                println!("No user service installed at {}", unit_path.display());
+            }
+            Ok(())
+        }
+    }
+}
+
+fn current_exe() -> io::Result<PathBuf> {
+    std::env::current_exe().map_err(|e| io::Error::other(format!("cannot locate spill binary: {e}")))
+}
+
+fn resolve_config_path(config: Option<&Path>) -> io::Result<PathBuf> {
+    match config {
+        Some(path) => crate::resolve_path(&config::expand_tilde(path)?),
+        None => Ok(config::default_config_path()),
+    }
+}
+
+fn write_file(path: &Path, content: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, content)
+}
+
+fn shell_quote(path: &Path) -> String {
+    let text = path.display().to_string();
+    if text
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b':'))
+    {
+        text
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn service_path() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| config::home().join(".config"))
+        .join("systemd/user/spill.service")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn systemd_quote(path: &Path) -> String {
+    let text = path.display().to_string();
+    let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+    if text.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\')) {
+        format!("\"{escaped}\"")
+    } else {
+        escaped
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn render_service(exe: &Path, config_path: &Path, _state_dir: &Path) -> String {
+    format!(
+        "[Unit]\n\
+         Description=spill torrent daemon\n\n\
+         [Service]\n\
+         Type=notify\n\
+         StandardOutput=journal\n\
+         StandardError=journal\n\
+         SyslogIdentifier=spill\n\
+         SyslogLevelPrefix=true\n\
+         ExecStart={} serve --config {}\n\
+         UMask=0077\n\
+         Restart=on-failure\n\
+         RestartSec=10\n\
+         TimeoutStopSec=120\n\
+         KillSignal=SIGTERM\n\
+         NoNewPrivileges=true\n\
+         MemoryAccounting=true\n\n\
+         [Install]\n\
+         WantedBy=default.target\n",
+        systemd_quote(exe),
+        systemd_quote(config_path),
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn enable_service(_unit_path: &Path, _state_dir: &Path) -> io::Result<()> {
+    run_checked("systemctl", &["--user", "daemon-reload"])?;
+    run_checked("systemctl", &["--user", "enable", "--now", "spill"])?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn disable_service(_unit_path: &Path) -> io::Result<()> {
+    let _ = Command::new("systemctl")
+        .args(["--user", "disable", "--now", "spill"])
+        .status();
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn service_path() -> PathBuf {
+    config::home().join("Library/LaunchAgents/rs.spill.daemon.plist")
+}
+
+#[cfg(target_os = "macos")]
+fn xml_escape(path: &Path) -> String {
+    path.display()
+        .to_string()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+#[cfg(target_os = "macos")]
+fn render_service(exe: &Path, config_path: &Path, state_dir: &Path) -> String {
+    let log = state_dir.join("spill.log");
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n\
+             <key>Label</key>\n\
+             <string>rs.spill.daemon</string>\n\
+             <key>ProgramArguments</key>\n\
+             <array>\n\
+                 <string>{}</string>\n\
+                 <string>serve</string>\n\
+                 <string>--config</string>\n\
+                 <string>{}</string>\n\
+             </array>\n\
+             <key>Umask</key>\n\
+             <integer>63</integer>\n\
+             <key>RunAtLoad</key>\n\
+             <true/>\n\
+             <key>KeepAlive</key>\n\
+             <dict>\n\
+                 <key>SuccessfulExit</key>\n\
+                 <false/>\n\
+             </dict>\n\
+             <key>ExitTimeOut</key>\n\
+             <integer>120</integer>\n\
+             <key>StandardOutPath</key>\n\
+             <string>{}</string>\n\
+             <key>StandardErrorPath</key>\n\
+             <string>{}</string>\n\
+             <key>SoftResourceLimits</key>\n\
+             <dict>\n\
+                 <key>NumberOfFiles</key>\n\
+                 <integer>10240</integer>\n\
+             </dict>\n\
+         </dict>\n\
+         </plist>\n",
+        xml_escape(exe),
+        xml_escape(config_path),
+        xml_escape(&log),
+        xml_escape(&log),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn launchd_domain() -> String {
+    format!("gui/{}", rustix::process::getuid().as_raw())
+}
+
+#[cfg(target_os = "macos")]
+fn enable_service(plist_path: &Path, state_dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(state_dir)?;
+    let domain = launchd_domain();
+    let plist = plist_path.display().to_string();
+    let _ = Command::new("launchctl")
+        .args(["bootout", &domain, &plist])
+        .status();
+    run_checked("launchctl", &["bootstrap", &domain, &plist])
+}
+
+#[cfg(target_os = "macos")]
+fn disable_service(plist_path: &Path) -> io::Result<()> {
+    let domain = launchd_domain();
+    let plist = plist_path.display().to_string();
+    let _ = Command::new("launchctl")
+        .args(["bootout", &domain, &plist])
+        .status();
+    Ok(())
+}
+
+fn run_checked(program: &str, args: &[&str]) -> io::Result<()> {
+    let output = Command::new(program).args(args).output().map_err(|e| {
+        io::Error::other(format!(
+            "cannot run {program} {}: {e} (run `spill serve` directly if no user service manager is available)",
+            args.join(" ")
+        ))
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        return Err(io::Error::other(if detail.is_empty() {
+            format!("{program} {} failed with {}", args.join(" "), output.status)
+        } else {
+            format!("{program} {} failed: {detail}", args.join(" "))
+        }));
+    }
+    Ok(())
+}

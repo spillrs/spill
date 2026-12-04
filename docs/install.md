@@ -148,8 +148,8 @@ service definition referencing your current `spill` binary, and starts it:
   enables/starts it via `systemctl --user`. To keep it running after logout, run
   `loginctl enable-linger "$USER"`.
 - **macOS:** writes `~/Library/LaunchAgents/rs.spill.daemon.plist` and loads it
-  via `launchctl bootstrap`. Allow incoming connections if the macOS firewall
-  prompts for spill.
+  via `launchctl bootstrap`. Reinstalling unloads the existing agent first if it
+  is loaded. Allow incoming connections if the macOS firewall prompts for spill.
 
 Useful flags and related commands:
 

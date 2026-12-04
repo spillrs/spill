@@ -194,7 +194,7 @@ pub fn run_service(args: &ServiceArgs, json: bool) -> io::Result<()> {
         ServiceCommand::Uninstall => {
             let unit_path = service_path();
             let exists = unit_path.try_exists()?;
-            let stopped = disable_service(&unit_path, exists)?;
+            let stopped = disable_service(exists)?;
             let removed = if exists {
                 match std::fs::remove_file(&unit_path) {
                     Ok(()) => true,
@@ -313,7 +313,7 @@ fn enable_service(_unit_path: &Path, _state_dir: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn disable_service(_unit_path: &Path, exists: bool) -> io::Result<bool> {
+fn disable_service(exists: bool) -> io::Result<bool> {
     if !exists {
         let args = ["--user", "is-active", "--quiet", "spill"];
         let output = run_command("systemctl", &args)?;
@@ -402,37 +402,44 @@ fn enable_service(plist_path: &Path, state_dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(state_dir)?;
     let domain = launchd_domain();
     let plist = plist_path.display().to_string();
-    let _ = Command::new("launchctl")
-        .args(["bootout", &domain, &plist])
-        .status();
+    let target = format!("{domain}/rs.spill.daemon");
+    if unload_launchd_service(&target)? {
+        // bootout can return before launchd finishes removing the job.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(125);
+        while launchd_service_loaded(&target)? {
+            if std::time::Instant::now() >= deadline {
+                return Err(io::Error::other(format!("timed out unloading {target}")));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
     run_checked("launchctl", &["bootstrap", &domain, &plist])
 }
 
 #[cfg(target_os = "macos")]
-fn disable_service(plist_path: &Path, exists: bool) -> io::Result<bool> {
-    let domain = launchd_domain();
-    let target = format!("{domain}/rs.spill.daemon");
-    let probe = Command::new("launchctl")
-        .args(["print", &target])
-        .output()
-        .map_err(|e| io::Error::other(format!("cannot run launchctl print {target}: {e}")))?;
-    if !probe.status.success() {
-        let stderr = String::from_utf8_lossy(&probe.stderr);
-        if stderr.contains("Could not find service") || probe.status.code() == Some(113) {
-            return Ok(false);
-        }
-        return Err(io::Error::other(format!(
-            "launchctl print {target} failed: {}",
-            stderr.trim()
-        )));
+fn disable_service(_exists: bool) -> io::Result<bool> {
+    unload_launchd_service(&format!("{}/rs.spill.daemon", launchd_domain()))
+}
+
+#[cfg(target_os = "macos")]
+fn unload_launchd_service(target: &str) -> io::Result<bool> {
+    if !launchd_service_loaded(target)? {
+        return Ok(false);
     }
-    if exists {
-        let plist = plist_path.display().to_string();
-        run_checked("launchctl", &["bootout", &domain, &plist])?;
-    } else {
-        run_checked("launchctl", &["bootout", &target])?;
-    }
+    run_checked("launchctl", &["bootout", target])?;
     Ok(true)
+}
+
+#[cfg(target_os = "macos")]
+fn launchd_service_loaded(target: &str) -> io::Result<bool> {
+    let args = ["print", target];
+    let probe = run_command("launchctl", &args)?;
+    match probe.status.code() {
+        Some(0) => Ok(true),
+        // launchctl distinguishes a missing service (113) from a missing domain (112).
+        Some(113) => Ok(false),
+        _ => Err(command_failure("launchctl", &args, &probe)),
+    }
 }
 
 fn run_command(program: &str, args: &[&str]) -> io::Result<Output> {

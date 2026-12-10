@@ -114,11 +114,9 @@ async fn utp_mux_capacity_is_reclaimed_and_does_not_poison_contacts() {
     let meta = seed_metainfo("x", b"abc", Some(&url));
     let id = daemon.add(&meta, None).await;
     daemon.state(&id, "downloading").await;
-    let address: std::net::SocketAddr = daemon.call(json!({"op":"health"})).await["listen"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
+    let health = daemon.call(json!({"op":"health"})).await;
+    let address: std::net::SocketAddr = health["listen"].as_str().unwrap().parse().unwrap();
+    let mux_limit = health["network"]["utp_connections_limit"].as_u64().unwrap() as u16;
     let hash = *spill::engine::parse_owned(&meta)
         .unwrap()
         .info_hash()
@@ -159,7 +157,7 @@ async fn utp_mux_capacity_is_reclaimed_and_does_not_poison_contacts() {
         ack_nr: 0,
     };
     let filled = tokio::time::Instant::now();
-    for i in 0..34 {
+    for i in 0..mux_limit {
         header.kind = Kind::Syn;
         header.connection_id = 1000 + i * 2;
         header.seq_nr = 7;
@@ -224,7 +222,7 @@ async fn utp_mux_capacity_is_reclaimed_and_does_not_poison_contacts() {
     reply.peer_id = [97; 20];
     fallback.write_all(&reply.encode()).await.unwrap();
     wait_transport(&daemon, &id, "tcp").await;
-    for i in 0..34 {
+    for i in 0..mux_limit {
         header.kind = Kind::Reset;
         header.connection_id = 1001 + i * 2;
         client.send_to(&encode(header, &[]), address).await.unwrap();

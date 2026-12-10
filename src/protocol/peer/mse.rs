@@ -159,6 +159,11 @@ impl Negotiation {
         }
     }
 
+    /// True when feeding `incoming` bytes will run the DH modular exponentiation.
+    pub fn ready_for_dh(&self, incoming: usize) -> bool {
+        matches!(self.phase, Phase::Public) && self.input.len() + incoming >= 96
+    }
+
     /// Consume newly arrived bytes. The responder's lookup maps
     /// `SHA1("req2" || wire_key)` to a registered wire key. It is never called
     /// by the initiator. Surplus input is returned unchanged on completion.

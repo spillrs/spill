@@ -2,9 +2,17 @@ use crate::protocol::peer::mse::{Cipher, Method, Methods, Negotiated, Negotiatio
 use std::{
     io,
     pin::Pin,
+    sync::{Arc, LazyLock},
     task::{Context, Poll},
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    sync::Semaphore,
+};
+
+// Bound blocking DH threads under inbound MSE bursts while keeping 768-bit
+// exponentiation off the async event loop.
+static DH_SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(4)));
 
 fn key_and_padding() -> io::Result<([u8; 20], Vec<u8>)> {
     let mut entropy = [0; 20 + 2 + 512];
@@ -28,7 +36,18 @@ pub(super) async fn initiate<S: AsyncRead + AsyncWrite + Unpin>(
     initial: &[u8],
 ) -> io::Result<Negotiated> {
     let (private, padding) = key_and_padding()?;
-    let (codec, output) = Negotiation::initiator(private, &padding, key, methods, initial);
+    let initial = initial.to_vec();
+    let permit = DH_SLOTS
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("open MSE DH budget");
+    let (codec, output) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        Negotiation::initiator(private, &padding, key, methods, &initial)
+    })
+    .await
+    .map_err(io::Error::other)?;
     exchange(socket, codec, output, |_| None).await
 }
 
@@ -36,7 +55,7 @@ pub(in crate::engine) async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     socket: &mut S,
     mut codec: Negotiation,
     mut output: Vec<u8>,
-    mut lookup: impl FnMut([u8; 20]) -> Option<[u8; 20]>,
+    mut lookup: impl FnMut([u8; 20]) -> Option<[u8; 20]> + Send + 'static,
 ) -> io::Result<Negotiated> {
     let mut bytes = [0; 4096];
     loop {
@@ -48,9 +67,27 @@ pub(in crate::engine) async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
                 crate::protocol::peer::mse::Error::Truncated,
             ));
         }
-        let progress = codec
-            .receive(&bytes[..count], &mut lookup)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let progress = if codec.ready_for_dh(count) {
+            let chunk = bytes[..count].to_vec();
+            let permit = DH_SLOTS
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("open MSE DH budget");
+            let (next_codec, next_lookup, result) = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let result = codec.receive(&chunk, &mut lookup);
+                (codec, lookup, result)
+            })
+            .await
+            .map_err(io::Error::other)?;
+            codec = next_codec;
+            lookup = next_lookup;
+            result
+        } else {
+            codec.receive(&bytes[..count], &mut lookup)
+        }
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         output = progress.output;
         if let Some(negotiated) = progress.negotiated {
             socket.write_all(&output).await?;

@@ -138,7 +138,7 @@ impl Default for Limits {
             // Seeds retain sockets and writer reservations too; keep
             // them bounded rather than allowing unlimited seeding admission.
             torrents: 32,
-            pending_handshakes: 32,
+            pending_handshakes: 128,
             pending_handshakes_per_ip: 2,
             peers: 32 * Profile::DEFAULT.peers,
             pending_dials: 32,
@@ -1028,7 +1028,8 @@ async fn route(
                             (hello.info_hash, None)
                         } else {
                             let codec = crate::engine::peer_io::encryption::responder(encryption.methods())?;
-                            let negotiated = crate::engine::peer_io::encryption::exchange(&mut socket, codec, Vec::new(), |key| routes.lock().unwrap().encrypted.get(&key).copied()).await?;
+                            let lookup = routes.clone();
+                            let negotiated = crate::engine::peer_io::encryption::exchange(&mut socket, codec, Vec::new(), move |key| lookup.lock().unwrap().encrypted.get(&key).copied()).await?;
                             (negotiated.wire_key, Some(Box::new(negotiated)))
                         };
                         Ok::<_, io::Error>((hash, socket, negotiated))
@@ -1100,7 +1101,8 @@ async fn route_utp(
                             Ok((hello.info_hash, None))
                         } else {
                             let codec = crate::engine::peer_io::encryption::responder(encryption.methods())?;
-                            let negotiated = crate::engine::peer_io::encryption::exchange(&mut socket, codec, Vec::new(), |key| routes.lock().unwrap().encrypted.get(&key).copied()).await?;
+                            let lookup = routes.clone();
+                            let negotiated = crate::engine::peer_io::encryption::exchange(&mut socket, codec, Vec::new(), move |key| lookup.lock().unwrap().encrypted.get(&key).copied()).await?;
                             Ok::<_, io::Error>((negotiated.wire_key, Some(Box::new(negotiated))))
                         }
                     };

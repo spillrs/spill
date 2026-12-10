@@ -98,9 +98,15 @@ path_style = false
 ## Caching, memory, and egress tradeoffs
 
 - **Read cache and coalescing:** all remote torrents on a destination share a
-  64 MiB LRU read cache of 512 KiB chunks with in-flight singleflight
-  coalescing. Sequential and multi-peer seeding serves up to 32 blocks per S3
-  GET instead of one GET per 16 KiB block.
+  read cache of 512 KiB chunks with in-flight singleflight coalescing (`64 MiB`
+  in the library; daemon defaults to 5% of host/cgroup memory clamped to
+  `64 MiB`–`256 MiB`, configurable via `read_cache_bytes` up to `1 GiB`).
+  Eviction drops aged-out stale chunks first, then fully consumed chunks, then
+  single-hit probation chunks, before displacing chunks actively being streamed
+  by slower peers; the active tier is capped at 75% of cache capacity and ages
+  out untouched partial chunks after two cache turnovers. Sequential
+  and multi-peer seeding serves up to 32 blocks per S3 GET instead of one GET
+  per 16 KiB block.
 - **Read amplification:** an isolated cold 16 KiB block read fetches up to
   512 KiB from the bucket (up to 32× amplification if neighboring blocks are
   never requested). This cuts request counts on zero-egress stores such as R2,

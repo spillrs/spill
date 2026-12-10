@@ -524,11 +524,28 @@ async fn remote_config_validation_and_catalog_export_restore() {
     assert_eq!(check.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&check.stderr).contains("HTTPS"));
 
+    // Invalid read_cache_bytes rejected by --check.
+    let bad_cache = root.0.join("bad-cache.toml");
+    fs::write(
+        &bad_cache,
+        format!("{base}\n[remote_storage]\nendpoint = \"https://127.0.0.1:4566\"\nregion = \"us-east-1\"\nbucket = \"b\"\nprefix = \"p\"\nguard = \"StableEtag\"\npath_style = true\nread_cache_bytes = 65536\n"),
+    )
+    .unwrap();
+    let check = Command::new(BIN)
+        .args(["serve", "--config"])
+        .arg(&bad_cache)
+        .arg("--check")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(check.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&check.stderr).contains("read_cache_bytes"));
+
     // Valid remote config passes --check even without runtime credentials.
     let good = root.0.join("good-remote.toml");
     fs::write(
         &good,
-        format!("{base}\n[remote_storage]\nendpoint = \"https://127.0.0.1:4566\"\nregion = \"us-east-1\"\nbucket = \"b\"\nprefix = \"p\"\nguard = \"StableEtag\"\npath_style = true\n"),
+        format!("{base}\n[remote_storage]\nendpoint = \"https://127.0.0.1:4566\"\nregion = \"us-east-1\"\nbucket = \"b\"\nprefix = \"p\"\nguard = \"StableEtag\"\npath_style = true\nread_cache_bytes = 134217728\n"),
     )
     .unwrap();
     let check = Command::new(BIN)

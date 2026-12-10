@@ -18,6 +18,7 @@ pub struct Config {
     ca_bundle: Option<PathBuf>,
     assembly_bytes: Option<u32>,
     read_window: Option<usize>,
+    read_cache_bytes: Option<usize>,
 }
 
 impl Config {
@@ -76,6 +77,15 @@ impl Config {
                 "remote_storage.read_window must be between 1 and 32",
             ));
         }
+        if self
+            .read_cache_bytes
+            .is_some_and(|bytes| !(512 * 1024..=1024 * 1024 * 1024).contains(&bytes))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "remote_storage.read_cache_bytes must be between 512 KiB and 1 GiB",
+            ));
+        }
         Ok(())
     }
 
@@ -94,6 +104,7 @@ impl Config {
             self.guard,
             self.assembly_bytes,
             self.read_window,
+            self.read_cache_bytes,
         )
     }
 }
@@ -108,6 +119,7 @@ pub fn open_client(
     guard: GuardMode,
     assembly_bytes: Option<u32>,
     read_window: Option<usize>,
+    read_cache_bytes: Option<usize>,
 ) -> io::Result<ObjectStorage> {
     let required = |key| {
         env::var(key)
@@ -135,8 +147,11 @@ pub fn open_client(
         guard,
     )?;
     let assembly_bytes = assembly_bytes.unwrap_or_else(default_assembly_bytes);
-    let client = client.with_assembly_bytes(assembly_bytes)?;
-    tracing::info!(assembly_bytes, "remote_assembly_budget");
+    let read_cache_bytes = read_cache_bytes.unwrap_or_else(default_read_cache_bytes);
+    let client = client
+        .with_assembly_bytes(assembly_bytes)?
+        .with_read_cache_bytes(read_cache_bytes)?;
+    tracing::info!(assembly_bytes, read_cache_bytes, "remote_storage_budgets");
     match read_window {
         Some(window) => client.with_read_window(window),
         None => Ok(client),
@@ -147,6 +162,13 @@ fn default_assembly_bytes() -> u32 {
     const MIB: u32 = 1024 * 1024;
     memory_ceiling().map_or(96 * MIB, |bytes| {
         (bytes / 20).clamp(2, u64::from(512 * MIB)) as u32
+    })
+}
+
+fn default_read_cache_bytes() -> usize {
+    const MIB: u64 = 1024 * 1024;
+    memory_ceiling().map_or(64 * MIB as usize, |bytes| {
+        (bytes / 20).clamp(64 * MIB, 256 * MIB) as usize
     })
 }
 

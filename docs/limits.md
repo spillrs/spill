@@ -82,11 +82,12 @@ when the connection closes or disables PEX.
 
 - **Memory**: each running torrent reserves `write_queue_bytes` (16 MiB by default)
   for queued writes. Local uploads rely on the OS file cache; remote S3 storage
-  adds a shared 64 MiB read cache of 512 KiB chunks with in-flight request
-  coalescing (note: an isolated cold 16 KiB block read fetches up to 512 KiB
-  from the bucket—up to 32× read amplification if neighboring blocks are not
-  requested). In-flight blocks and peer buffers are additional; the reservation
-  is not a process memory limit.
+  adds a shared read cache of 512 KiB chunks (`64 MiB` in the library; daemon
+  defaults to 5% of memory clamped to `64 MiB`–`256 MiB`, configurable via
+  `read_cache_bytes`) with in-flight request coalescing (note: an isolated cold
+  16 KiB block read fetches up to 512 KiB from the bucket—up to 32× read
+  amplification if neighboring blocks are not requested). In-flight blocks and
+  peer buffers are additional; the reservation is not a process memory limit.
 - **Open files**: fully verified, completed seeds share a pool of up to 512 open
   payload files per session, plus one shared directory handle per distinct output
   root. Initial verification

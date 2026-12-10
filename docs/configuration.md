@@ -74,6 +74,7 @@ path_style = true      # default: false
 # ca_bundle = "/absolute/path/to/ca.pem"
 # assembly_bytes = 201326592
 # read_window = 4
+# read_cache_bytes = 67108864
 ```
 
 Supply credentials through `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and
@@ -91,6 +92,9 @@ HTTPS origin; `prefix` must be dedicated to spill.
 - `read_window`: maximum outstanding S3 GETs per remote torrent (`1`–`32`,
   default `4`). Remote torrents share a limit of 64 outstanding S3 GETs per
   configured destination, and cache piece guards in memory.
+- `read_cache_bytes`: shared chunk read cache budget across all remote torrents
+  on the destination (`512 KiB`–`1 GiB`). Defaults to 5% of host/cgroup memory
+  clamped to `64 MiB`–`256 MiB` (or `64 MiB` if memory cannot be detected).
 
 Permanent S3 errors (HTTP `401`/`403`, `404`, `412`, or binding mismatch) pause
 the torrent with `last_error` instead of retrying indefinitely. Keep regular

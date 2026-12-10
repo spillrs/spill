@@ -29,8 +29,8 @@ const GET_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const GUARD_CACHE_CAPACITY: usize = 65_536;
 const READ_CHUNK_BYTES: u32 = 512 * 1024;
-const READ_CACHE_BYTES: usize = 64 * 1024 * 1024;
-const READ_CACHE_MAX_ENTRIES: usize = 4096;
+const DEFAULT_READ_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_READ_CACHE_BYTES: usize = 1024 * 1024 * 1024;
 
 #[derive(Default)]
 struct GuardCache {
@@ -122,75 +122,279 @@ enum FlightResult {
     Cancelled,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CacheTier {
+    Stale = 0,
+    Completed = 1,
+    Probation = 2,
+    Active = 3,
+}
+
+impl CacheTier {
+    fn classify(served: u32, full_mask: u32) -> Self {
+        if served & full_mask == full_mask {
+            Self::Completed
+        } else if served.count_ones() >= 2 {
+            Self::Active
+        } else {
+            Self::Probation
+        }
+    }
+}
+
+struct CacheEntry {
+    data: Arc<[u8]>,
+    stamp: u64,
+    touched: u64,
+    served: u32,
+    full_mask: u32,
+    tier: CacheTier,
+}
+
 struct ReadCache {
-    entries: HashMap<ChunkKey, (Arc<[u8]>, u64)>,
-    order: VecDeque<(ChunkKey, u64)>,
+    entries: HashMap<ChunkKey, CacheEntry>,
+    queues: [VecDeque<(ChunkKey, u64)>; 4],
     bytes: usize,
+    active_bytes: usize,
+    capacity: usize,
+    active_cap: usize,
+    max_entries: usize,
+    insertions: u64,
+    stale_window: u64,
     tick: u64,
 }
 
 impl ReadCache {
-    fn get(&mut self, key: &ChunkKey) -> Option<Arc<[u8]>> {
-        let (data, stamp) = self.entries.get_mut(key)?;
-        self.tick += 1;
-        *stamp = self.tick;
-        let data = Arc::clone(data);
-        self.order.push_back((key.clone(), self.tick));
-        self.compact_order();
+    fn new(capacity: usize) -> Self {
+        let chunks = (capacity / READ_CHUNK_BYTES as usize).max(1) as u64;
+        Self {
+            entries: HashMap::new(),
+            queues: Default::default(),
+            bytes: 0,
+            active_bytes: 0,
+            capacity,
+            active_cap: capacity * 3 / 4,
+            max_entries: (capacity / crate::engine::profile::BLOCK_LEN as usize).max(64),
+            insertions: 0,
+            stale_window: chunks * 2,
+            tick: 0,
+        }
+    }
+
+    fn get(&mut self, key: &ChunkKey, block_mask: u32) -> Option<Arc<[u8]>> {
+        let (data, promoted) = {
+            let entry = self.entries.get_mut(key)?;
+            let old_tier = entry.tier;
+            let len = entry.data.len();
+            self.tick += 1;
+            entry.stamp = self.tick;
+            entry.touched = self.insertions;
+            entry.served |= block_mask;
+            let new_tier = CacheTier::classify(entry.served, entry.full_mask);
+            entry.tier = new_tier;
+            if old_tier == CacheTier::Active && new_tier != CacheTier::Active {
+                self.active_bytes -= len;
+            } else if old_tier != CacheTier::Active && new_tier == CacheTier::Active {
+                self.active_bytes += len;
+            }
+            let tier = new_tier as usize;
+            let data = Arc::clone(&entry.data);
+            self.queues[tier].push_back((key.clone(), self.tick));
+            self.compact_queue(tier);
+            (data, new_tier == CacheTier::Active)
+        };
+        if promoted {
+            self.demote_active();
+        }
         Some(data)
     }
 
-    fn insert(&mut self, key: ChunkKey, data: Arc<[u8]>) {
-        if data.len() > READ_CACHE_BYTES {
-            return;
-        }
-        if let Some((old, _)) = self.entries.remove(&key) {
-            self.bytes -= old.len();
-        }
-        while self.bytes + data.len() > READ_CACHE_BYTES
-            || self.entries.len() >= READ_CACHE_MAX_ENTRIES
-        {
-            let Some((candidate, stamp)) = self.order.pop_front() else {
-                break;
+    fn record_served(&mut self, key: &ChunkKey, block_mask: u32) {
+        let promoted = {
+            let Some(entry) = self.entries.get_mut(key) else {
+                return;
             };
-            if self
-                .entries
-                .get(&candidate)
-                .is_some_and(|(_, current)| *current == stamp)
-            {
-                let (evicted, _) = self.entries.remove(&candidate).expect("present entry");
-                self.bytes -= evicted.len();
+            let old_tier = entry.tier;
+            let len = entry.data.len();
+            let next = entry.served | block_mask;
+            let new_tier = CacheTier::classify(next, entry.full_mask);
+            self.tick += 1;
+            entry.stamp = self.tick;
+            entry.served = next;
+            entry.touched = self.insertions;
+            entry.tier = new_tier;
+            if old_tier == CacheTier::Active && new_tier != CacheTier::Active {
+                self.active_bytes -= len;
+            } else if old_tier != CacheTier::Active && new_tier == CacheTier::Active {
+                self.active_bytes += len;
             }
+            // Always advance queue position alongside `touched` so `queues[Active]`
+            // stays ordered by recency for `age_active`.
+            let index = new_tier as usize;
+            self.queues[index].push_back((key.clone(), self.tick));
+            self.compact_queue(index);
+            new_tier == CacheTier::Active
+        };
+        if promoted {
+            self.demote_active();
         }
-        self.tick += 1;
-        self.bytes += data.len();
-        self.order.push_back((key.clone(), self.tick));
-        self.entries.insert(key, (data, self.tick));
-        self.compact_order();
     }
 
-    fn compact_order(&mut self) {
-        if self.order.len() > self.entries.len().max(16) * 4 {
-            self.order.retain(|(key, stamp)| {
+    fn insert(&mut self, key: ChunkKey, data: Arc<[u8]>, first_mask: u32) {
+        if data.len() > self.capacity {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes -= old.data.len();
+            if old.tier == CacheTier::Active {
+                self.active_bytes -= old.data.len();
+            }
+        }
+        self.insertions += 1;
+        self.age_stale();
+        while (self.bytes + data.len() > self.capacity || self.entries.len() >= self.max_entries)
+            && self.evict_one()
+        {}
+        let blocks = data
+            .len()
+            .div_ceil(crate::engine::profile::BLOCK_LEN as usize);
+        let full_mask = if blocks >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << blocks) - 1
+        };
+        let tier = CacheTier::classify(first_mask, full_mask);
+        let index = tier as usize;
+        self.tick += 1;
+        self.bytes += data.len();
+        self.queues[index].push_back((key.clone(), self.tick));
+        self.entries.insert(
+            key,
+            CacheEntry {
+                data,
+                stamp: self.tick,
+                touched: self.insertions,
+                served: first_mask,
+                full_mask,
+                tier,
+            },
+        );
+        self.compact_queue(index);
+    }
+
+    fn demote_active(&mut self) {
+        // Bound the active tier so new streams displace abandoned partial reads.
+        while self.active_bytes > self.active_cap {
+            let Some((candidate, stamp)) = self.queues[CacheTier::Active as usize].pop_front()
+            else {
+                break;
+            };
+            let Some(entry) = self.entries.get_mut(&candidate) else {
+                continue;
+            };
+            if entry.tier != CacheTier::Active || entry.stamp != stamp {
+                continue;
+            }
+            self.active_bytes -= entry.data.len();
+            self.tick += 1;
+            entry.tier = CacheTier::Probation;
+            entry.stamp = self.tick;
+            entry.touched = self.insertions;
+            self.queues[CacheTier::Probation as usize].push_back((candidate, self.tick));
+            self.compact_queue(CacheTier::Probation as usize);
+        }
+    }
+
+    fn age_stale(&mut self) {
+        // Move untouched active or probation chunks to Stale after two cache
+        // turnovers so they evict ahead of freshly completed sequential chunks.
+        for tier in [CacheTier::Probation, CacheTier::Active] {
+            while let Some((candidate, stamp)) = self.queues[tier as usize].front() {
+                let Some(entry) = self.entries.get(candidate) else {
+                    self.queues[tier as usize].pop_front();
+                    continue;
+                };
+                if entry.tier != tier || entry.stamp != *stamp {
+                    self.queues[tier as usize].pop_front();
+                    continue;
+                }
+                if self.insertions - entry.touched < self.stale_window {
+                    break;
+                }
+                let (candidate, _) = self.queues[tier as usize]
+                    .pop_front()
+                    .expect("front stale entry");
+                let entry = self.entries.get_mut(&candidate).expect("present entry");
+                if tier == CacheTier::Active {
+                    self.active_bytes -= entry.data.len();
+                }
+                self.tick += 1;
+                entry.tier = CacheTier::Stale;
+                entry.stamp = self.tick;
+                self.queues[CacheTier::Stale as usize].push_back((candidate, self.tick));
+                self.compact_queue(CacheTier::Stale as usize);
+            }
+        }
+    }
+
+    fn evict_one(&mut self) -> bool {
+        // Evict aged-out stale chunks first, then completed chunks, then
+        // probation chunks, before displacing active streams.
+        for tier in [
+            CacheTier::Stale,
+            CacheTier::Completed,
+            CacheTier::Probation,
+            CacheTier::Active,
+        ] {
+            let queue = &mut self.queues[tier as usize];
+            while let Some((candidate, stamp)) = queue.pop_front() {
+                if self
+                    .entries
+                    .get(&candidate)
+                    .is_some_and(|entry| entry.tier == tier && entry.stamp == stamp)
+                {
+                    let evicted = self.entries.remove(&candidate).expect("present entry");
+                    self.bytes -= evicted.data.len();
+                    if evicted.tier == CacheTier::Active {
+                        self.active_bytes -= evicted.data.len();
+                    }
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn compact_queue(&mut self, tier: usize) {
+        if self.queues[tier].len() > self.entries.len().max(16) * 4 {
+            self.queues[tier].retain(|(key, stamp)| {
                 self.entries
                     .get(key)
-                    .is_some_and(|(_, current)| *current == *stamp)
+                    .is_some_and(|entry| entry.tier as usize == tier && entry.stamp == *stamp)
             });
         }
     }
 }
 
-#[derive(Default)]
 struct ReadState {
     cache: ReadCache,
     inflight: HashMap<ChunkKey, tokio::sync::watch::Receiver<Option<FlightResult>>>,
+}
+
+impl ReadState {
+    fn new(cache_bytes: usize) -> Self {
+        Self {
+            cache: ReadCache::new(cache_bytes),
+            inflight: HashMap::new(),
+        }
+    }
 }
 
 struct InflightGuard<'a> {
     reads: &'a Mutex<ReadState>,
     key: Option<ChunkKey>,
     tx: Option<tokio::sync::watch::Sender<Option<FlightResult>>>,
+    first_mask: u32,
 }
 
 impl InflightGuard<'_> {
@@ -203,7 +407,7 @@ impl InflightGuard<'_> {
                 {
                     let mut state = self.reads.lock().unwrap();
                     state.inflight.remove(&key);
-                    state.cache.insert(key, Arc::clone(&data));
+                    state.cache.insert(key, Arc::clone(&data), self.first_mask);
                 }
                 let _ = tx.send(Some(FlightResult::Ok(Arc::clone(&data))));
                 Ok(data)
@@ -245,6 +449,7 @@ struct Inner {
     proof_bytes: Arc<tokio::sync::Semaphore>,
     mode: GuardMode,
     read_window: usize,
+    read_cache_bytes: usize,
     get_slots: tokio::sync::Semaphore,
     put_slots: tokio::sync::Semaphore,
     guards: Mutex<GuardCache>,
@@ -260,6 +465,7 @@ impl fmt::Debug for ObjectStorage {
             .field("path_style", &self.inner.path_style)
             .field("mode", &self.inner.mode)
             .field("read_window", &self.inner.read_window)
+            .field("read_cache_bytes", &self.inner.read_cache_bytes)
             .field("assembly_bytes", &self.inner.assembly.bytes)
             .finish_non_exhaustive()
     }
@@ -338,10 +544,11 @@ impl ObjectStorage {
                 proof_bytes: Arc::new(tokio::sync::Semaphore::new(48 * 1024 * 1024)),
                 mode,
                 read_window: crate::engine::profile::MAX_UPLOAD_READS,
+                read_cache_bytes: DEFAULT_READ_CACHE_BYTES,
                 get_slots: tokio::sync::Semaphore::new(64),
                 put_slots: tokio::sync::Semaphore::new(64),
                 guards: Mutex::default(),
-                reads: Mutex::default(),
+                reads: Mutex::new(ReadState::new(DEFAULT_READ_CACHE_BYTES)),
             }),
         })
     }
@@ -395,6 +602,21 @@ impl ObjectStorage {
         let inner = Arc::get_mut(&mut self.inner)
             .expect("with_read_window must be called before cloning ObjectStorage");
         inner.read_window = window;
+        Ok(self)
+    }
+
+    /// Set the shared chunk read cache byte limit before cloning this client.
+    pub fn with_read_cache_bytes(mut self, bytes: usize) -> io::Result<Self> {
+        if !(READ_CHUNK_BYTES as usize..=MAX_READ_CACHE_BYTES).contains(&bytes) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "remote read cache must be between 512 KiB and 1 GiB",
+            ));
+        }
+        let inner = Arc::get_mut(&mut self.inner)
+            .expect("with_read_cache_bytes must be called before cloning ObjectStorage");
+        inner.read_cache_bytes = bytes;
+        *inner.reads.get_mut().unwrap() = ReadState::new(bytes);
         Ok(self)
     }
 
@@ -576,7 +798,7 @@ impl ObjectStorage {
                 let aligned = offset.is_multiple_of(block_len)
                     && (len == block_len || range.end == stored_len);
                 if !aligned {
-                    if let Some(data) = self.inner.reads.lock().unwrap().cache.get(&chunk_key)
+                    if let Some(data) = self.inner.reads.lock().unwrap().cache.get(&chunk_key, 0)
                         && data.len() >= local_end
                     {
                         return Ok(data[local_start..local_end].to_vec());
@@ -585,6 +807,7 @@ impl ObjectStorage {
                         .fetch_range(key, guard, stored_len, range, stats, false)
                         .await;
                 }
+                let block_mask = 1u32 << (local_start / block_len as usize);
                 return tokio::time::timeout(GET_TIMEOUT, async {
                     enum Flight {
                         Hit(Arc<[u8]>),
@@ -594,7 +817,7 @@ impl ObjectStorage {
                     loop {
                         let flight = {
                             let mut state = self.inner.reads.lock().unwrap();
-                            if let Some(data) = state.cache.get(&chunk_key)
+                            if let Some(data) = state.cache.get(&chunk_key, block_mask)
                                 && data.len() >= local_end
                             {
                                 Flight::Hit(data)
@@ -614,6 +837,12 @@ impl ObjectStorage {
                                 };
                                 match outcome.as_ref().expect("populated flight result") {
                                     FlightResult::Ok(data) if data.len() >= local_end => {
+                                        self.inner
+                                            .reads
+                                            .lock()
+                                            .unwrap()
+                                            .cache
+                                            .record_served(&chunk_key, block_mask);
                                         return Ok(data[local_start..local_end].to_vec());
                                     }
                                     FlightResult::Ok(_) => {
@@ -632,6 +861,7 @@ impl ObjectStorage {
                                     reads: &self.inner.reads,
                                     key: Some(chunk_key.clone()),
                                     tx: Some(tx),
+                                    first_mask: block_mask,
                                 };
                                 let result = self
                                     .fetch_range(

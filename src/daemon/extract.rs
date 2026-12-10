@@ -122,6 +122,7 @@ pub async fn run(args: &Arguments, json: bool) -> io::Result<()> {
                 header.binding.guard_mode,
                 None,
                 None,
+                None,
             )?;
             (storage, header.binding.prefix)
         }

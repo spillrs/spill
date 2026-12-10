@@ -53,7 +53,7 @@ pub(super) struct Peer {
 }
 pub(super) struct Observer {
     status: Status,
-    seeding_since: Option<Instant>,
+    seeding_since: Arc<std::sync::OnceLock<Instant>>,
     endpoints: HashMap<ConnectionId, Peer>,
     history: HashMap<String, (Instant, Option<String>)>,
     map_count: Option<u32>,
@@ -67,17 +67,14 @@ pub(super) struct Observer {
 }
 impl Drop for Observer {
     fn drop(&mut self) {
-        if let Some(since) = self.seeding_since {
-            self.status
-                .send_modify(|s| s.progress.seeding_duration = since.elapsed());
-        }
+        self.freeze_seeding();
     }
 }
 impl Observer {
     pub(super) fn new(status: Status) -> Self {
         Self {
             status,
-            seeding_since: None,
+            seeding_since: Arc::new(std::sync::OnceLock::new()),
             endpoints: HashMap::new(),
             history: HashMap::new(),
             map_count: None,
@@ -89,6 +86,53 @@ impl Observer {
             last_diagnostics: None,
             tracker_exchanges: 0,
         }
+    }
+    pub(super) fn set_seeding_since(&mut self, seeding_since: Arc<std::sync::OnceLock<Instant>>) {
+        self.seeding_since = seeding_since;
+    }
+    pub(super) fn freeze_seeding(&self) {
+        if let Some(since) = self.seeding_since.get() {
+            let elapsed = since.elapsed();
+            self.status.send_modify(|s| {
+                s.progress.seeding_duration = s.progress.seeding_duration.max(elapsed);
+            });
+        }
+    }
+    pub(super) fn needs_report(
+        &self,
+        transfer: &Shell,
+        discovery: &Discovery,
+        status: &Status,
+    ) -> bool {
+        if !transfer.wanted_complete()
+            || !self.endpoints.is_empty()
+            || transfer.uploaded_bytes() != self.uploaded
+        {
+            return true;
+        }
+        let current = status.borrow();
+        if current.progress.download_bytes_per_second != 0.0
+            || current.progress.upload_bytes_per_second != 0.0
+            || transfer.progress().is_ok_and(|p| {
+                p.received_payload_bytes != self.downloaded
+                    || p.verified_bytes != current.progress.verified_bytes
+                    || p.wanted_verified_bytes != current.progress.wanted_verified_bytes
+                    || p.hash_failed_bytes != current.progress.hash_failed_bytes
+                    || p.hash_failed_pieces != current.progress.hash_failed_pieces
+            })
+        {
+            return true;
+        }
+        if current.diagnostics.is_some() {
+            if self.diagnostics_dirty || self.last_diagnostics.is_none() {
+                return true;
+            }
+            let exchanges: u64 = discovery.announces.iter().map(|a| a.exchanges()).sum();
+            if exchanges != self.tracker_exchanges {
+                return true;
+            }
+        }
+        false
     }
     pub(super) fn mark_diagnostics_dirty(&mut self) {
         self.diagnostics_dirty = true;
@@ -107,6 +151,11 @@ impl Observer {
         });
     }
     pub(super) fn remember(&mut self, id: ConnectionId, peer: Peer) {
+        if self.endpoints.is_empty() {
+            // Reset rate window after an idle stretch so the first sample is not
+            // diluted by hours of zero-peer sleep.
+            self.sampled = Instant::now();
+        }
         self.endpoints.insert(id, peer);
         self.diagnostics_dirty = true;
     }
@@ -127,7 +176,7 @@ impl Observer {
     ) -> io::Result<Option<TorrentExit>> {
         match event {
             Event::Complete => {
-                self.seeding_since.get_or_insert_with(Instant::now);
+                self.seeding_since.get_or_init(Instant::now);
                 self.diagnostics_dirty = true;
                 status.send_modify(|s| {
                     s.progress.completed = true;
@@ -232,7 +281,7 @@ impl Observer {
         discovery: &Discovery,
         status: &Status,
     ) -> io::Result<()> {
-        let seeding_duration = self.seeding_since.map(|since| since.elapsed());
+        let seeding_duration = self.seeding_since.get().map(Instant::elapsed);
         let p = transfer.progress()?;
         let uploaded = transfer.uploaded_bytes();
         let elapsed = self.sampled.elapsed().as_secs_f64().max(0.001);
@@ -247,7 +296,7 @@ impl Observer {
             && (self.diagnostics_dirty
                 || tracker_exchanges != self.tracker_exchanges
                 || !self.endpoints.is_empty()
-                || self.seeding_since.is_none()
+                || self.seeding_since.get().is_none()
                 || self
                     .last_diagnostics
                     .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(30)));

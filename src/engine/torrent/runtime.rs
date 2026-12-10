@@ -128,6 +128,7 @@ async fn serve(
         }
         admission.prepare_dials(transfer, network, options)?;
         progress.publish_peers(status);
+        let report_active = progress.needs_report(transfer, network, status);
         let tracker = next_ready(
             network
                 .announces
@@ -170,6 +171,7 @@ async fn serve(
                             let _ = queue.add_tracker(hash, &peers);
                         }
                     }
+                    crate::engine::discovery::Event::StatusChanged => {}
                     crate::engine::discovery::Event::TrackerChanged { previous } => {
                         admission.tracker_changed(transfer, network, progress).await?;
                         while inbound.try_recv().is_ok() {}
@@ -258,7 +260,7 @@ async fn serve(
                 else { std::future::pending::<()>().await; }
             } => {},
             _ = dial_tick.tick(), if dial_active => { discovery_dirty = true; observation_dirty = true; },
-            _ = tick.tick() => progress.report(transfer, network, status)?,
+            _ = tick.tick(), if report_active => progress.report(transfer, network, status)?,
             _ = async {
                 if let Some(deadline) = completion_deadline {
                     tokio::time::sleep_until(deadline).await;
@@ -274,6 +276,7 @@ async fn finish(
     transfer: &mut Shell,
     network: &mut Discovery,
     status: &Status,
+    progress: &Observer,
     piece_count: u32,
     result: io::Result<TorrentExit>,
 ) -> io::Result<()> {
@@ -293,6 +296,7 @@ async fn finish(
     let p = transfer.progress();
     let uploaded = transfer.uploaded_bytes();
     let pieces: std::sync::Arc<[bool]> = (0..piece_count).map(|i| transfer.contains(i)).collect();
+    progress.freeze_seeding();
     status.send_modify(|s| {
         s.progress.phase = TorrentPhase::Stopped;
         s.progress.verified_pieces = pieces.iter().filter(|&&p| p).count() as u32;
@@ -362,6 +366,7 @@ pub(super) async fn run(
     networking: Networking,
     mut stop: watch::Receiver<bool>,
     status: watch::Sender<TorrentStatus>,
+    seeding_since: Arc<std::sync::OnceLock<Instant>>,
 ) -> io::Result<()> {
     let Resources {
         writer: writer_slot,
@@ -454,6 +459,7 @@ pub(super) async fn run(
     let transfer = transfer.as_mut().expect("installed shell");
     transfer.attach_writer(writer_slot.take().expect("startup writer"));
     let progress = progress.get_or_insert_with(|| Observer::new(status.clone()));
+    progress.set_seeding_since(seeding_since);
     progress.retain_peers(transfer);
     let result = drive(
         &mut options,
@@ -469,6 +475,7 @@ pub(super) async fn run(
         transfer,
         network,
         &status,
+        progress,
         options.metainfo.layout().piece_count(),
         result,
     )

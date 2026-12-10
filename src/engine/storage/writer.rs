@@ -270,13 +270,19 @@ impl Writer {
                 let mut live = live::Live::new(&meta);
                 let mut pool_pending = false;
                 let _ = ready_tx.send(Ok(verified.clone()));
-                let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + crate::engine::profile::RESUME_INTERVAL, crate::engine::profile::RESUME_INTERVAL);
-                timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut save_due: Option<tokio::time::Instant> = None;
                 let mut closing = false;
                 let mut pending_hash = None;
                 let mut pending_read = None;
                 let mut pending_command = None;
                 loop {
+                    if dirty {
+                        save_due.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + crate::engine::profile::RESUME_INTERVAL
+                        });
+                    } else {
+                        save_due = None;
+                    }
                     {
                         let mut status = observed.lock().unwrap();
                         status.hashes_in_flight = hashes.len();
@@ -324,8 +330,12 @@ impl Writer {
                         result = reads.join_next(), if !reads.is_empty() => {
                             Command::ReadDone(result.expect("read job").map_err(io::Error::other)?)
                         },
-                        _ = timer.tick() => {
-                            if dirty { save(&storage, &meta, &verified, &checkpoint, fingerprint, inline, &observed).await?; dirty = false; }
+                        _ = async {
+                            tokio::time::sleep_until(save_due.expect("dirty save deadline")).await
+                        }, if save_due.is_some() => {
+                            save(&storage, &meta, &verified, &checkpoint, fingerprint, inline, &observed).await?;
+                            dirty = false;
+                            save_due = None;
                             continue;
                         }
                         () = async {}, if pending_hash.is_some() && hashes.len() < 2 => {

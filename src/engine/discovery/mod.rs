@@ -62,6 +62,7 @@ struct Reply {
 }
 pub(in crate::engine) enum Event {
     Peers(Vec<SocketAddr>),
+    StatusChanged,
     TrackerChanged { previous: usize },
 }
 struct Tracker {
@@ -582,6 +583,7 @@ impl Announcer {
                         }
                         self.trackers.insert(end, failed);
                     }
+                    return Ok(Event::StatusChanged);
                 }
             }
         }

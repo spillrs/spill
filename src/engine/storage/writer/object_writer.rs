@@ -59,11 +59,14 @@ pub(super) async fn run(
     let mut dirty = false;
     let result = async {
         let interval = crate::engine::profile::RESUME_INTERVAL;
-        let mut checkpoint =
-            tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-        checkpoint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut checkpoint_due: Option<tokio::time::Instant> = None;
         let mut closing = false;
         loop {
+            if dirty {
+                checkpoint_due.get_or_insert_with(|| tokio::time::Instant::now() + interval);
+            } else {
+                checkpoint_due = None;
+            }
             {
                 let mut status = observed.lock().unwrap();
                 status.hashes_in_flight = puts.len();
@@ -170,12 +173,13 @@ pub(super) async fn run(
                         },
                     }
                 }
-                _ = checkpoint.tick() => {
-                    if dirty {
-                        operation(observed, "remote_checkpoint");
-                        remote.save(&verified, meta.layers_pending(), &mut jobs.inline).await?;
-                        dirty = false;
-                    }
+                _ = async {
+                    tokio::time::sleep_until(checkpoint_due.expect("dirty remote checkpoint deadline")).await
+                }, if checkpoint_due.is_some() => {
+                    operation(observed, "remote_checkpoint");
+                    remote.save(&verified, meta.layers_pending(), &mut jobs.inline).await?;
+                    dirty = false;
+                    checkpoint_due = None;
                     None
                 }
                 () = cancel_notify.notified(), if !closing => {

@@ -343,6 +343,7 @@ pub struct TorrentHandle {
     reannounce: watch::Sender<()>,
     stop: watch::Sender<bool>,
     status: watch::Receiver<TorrentStatus>,
+    seeding_since: Arc<std::sync::OnceLock<tokio::time::Instant>>,
     join: Arc<JoinBarrier>,
     hash: TorrentIdentity,
     metadata: watch::Receiver<lifecycle::Metadata>,
@@ -434,7 +435,16 @@ impl TorrentHandle {
     }
     /// Current latest-value progress, not a durable checkpoint or event history.
     pub fn snapshot(&self) -> TorrentStatus {
-        self.status.borrow().clone()
+        let mut status = self.status.borrow().clone();
+        if matches!(
+            status.progress.phase,
+            TorrentPhase::Seeding | TorrentPhase::Stopping
+        ) && let Some(since) = self.seeding_since.get()
+        {
+            status.progress.seeding_duration =
+                status.progress.seeding_duration.max(since.elapsed());
+        }
+        status
     }
     /// Observe the latest status; false means the final publication was consumed.
     pub async fn changed(&mut self) -> bool {
@@ -563,9 +573,11 @@ impl TorrentHandle {
         let (reannounce, requests) = watch::channel(());
         let (stop, stopping) = watch::channel(false);
         let (status, observer) = watch::channel(initial);
+        let seeding_since = Arc::new(std::sync::OnceLock::new());
         let resources = Arc::new(Mutex::new(lifecycle::Resources::default()));
         let inner_resources = resources.clone();
         let inner_status = status.clone();
+        let inner_seeding_since = seeding_since.clone();
         let inner_recovery = recovery.clone();
         let (start, installed) = tokio::sync::oneshot::channel();
         let resolution = retirement.clone();
@@ -584,6 +596,7 @@ impl TorrentHandle {
                         requests,
                         stop: stopping,
                         status: inner_status,
+                        seeding_since: inner_seeding_since,
                         metadata,
                         recovery: inner_recovery,
                         inspection,
@@ -636,6 +649,7 @@ impl TorrentHandle {
                 reannounce,
                 stop,
                 status: observer,
+                seeding_since,
                 join: Arc::new(JoinBarrier {
                     _resources: resources,
                     state: Mutex::new(JoinState {

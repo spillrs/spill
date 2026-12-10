@@ -39,6 +39,7 @@ pub(super) struct Context {
     pub requests: watch::Receiver<()>,
     pub stop: watch::Receiver<bool>,
     pub status: watch::Sender<TorrentStatus>,
+    pub seeding_since: Arc<std::sync::OnceLock<tokio::time::Instant>>,
     pub metadata: watch::Sender<Metadata>,
     pub recovery: Arc<std::sync::Mutex<Option<RecoveryState>>>,
     pub inspection: bool,
@@ -353,6 +354,7 @@ pub(super) async fn run(
         context.networking,
         context.stop,
         context.status,
+        context.seeding_since,
     )
     .await
 }

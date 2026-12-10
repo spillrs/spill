@@ -532,3 +532,65 @@ async fn empty_contact_queue_does_not_stall_shared_dial_turns() {
     .await
     .expect("shared dial turn is not blocked by an empty contact queue");
 }
+
+#[tokio::test]
+async fn idle_seed_suspends_periodic_reports_while_seeding_duration_advances() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let root = Temp::new();
+        std::fs::write(root.0.join("x"), b"abc").unwrap();
+        let meta = spill::engine::parse_owned(&seed_metainfo("x", b"abc", None)).unwrap();
+        let session = Session::bind(
+            NetworkOptions {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                allow_local_network: true,
+                utp: false,
+                ..Default::default()
+            },
+            Limits::default(),
+        )
+        .await
+        .unwrap();
+        let mut options = TorrentOptions::new(
+            TorrentSource::Metainfo(meta),
+            Destination::Adopt(root.0.clone()),
+        );
+        options.diagnostics = true;
+        options.settings.dht = false;
+        options.settings.pex = false;
+        options.settings.trackers = false;
+        options.settings.web_seeds = false;
+        let mut handle = session.admit(options).unwrap();
+        // Wait for completion, then let the post-completion diagnostics report flush.
+        handle.wait_complete().await.unwrap();
+        let completed_at = std::time::Instant::now();
+        loop {
+            let snap = handle.snapshot();
+            if snap
+                .diagnostics
+                .as_ref()
+                .and_then(|d| d.sampled_at)
+                .is_some_and(|at| at >= completed_at)
+            {
+                break;
+            }
+            assert!(handle.changed().await);
+        }
+        let t0 = handle.snapshot().progress.seeding_duration;
+        // Over a window longer than the 2-second report interval, no status
+        // publications should occur while idle, yet seeding_duration advances.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(2500), handle.changed())
+                .await
+                .is_err(),
+            "idle 0-peer seed must not publish periodic 2-second reports"
+        );
+        let t1 = handle.snapshot().progress.seeding_duration;
+        assert!(
+            t1 >= t0 + Duration::from_secs(2),
+            "seeding_duration must keep advancing while periodic ticks are suspended"
+        );
+        session.shutdown().await.unwrap();
+    })
+    .await
+    .expect("idle seed suspends periodic reports");
+}

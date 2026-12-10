@@ -403,3 +403,56 @@ async fn offline_magnets_and_disabled_discovery_never_prepare_payload() {
     assert_eq!(std::fs::read_dir(&output.0).unwrap().count(), 0);
     online.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn short_upload_on_idle_seed_reports_bytes_without_diagnostics() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let root = Temp::new();
+        std::fs::write(root.0.join("x"), b"abc").unwrap();
+        let meta = spill::engine::parse_owned(&seed_metainfo("x", b"abc", None)).unwrap();
+        let session = Session::bind(
+            NetworkOptions {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                allow_local_network: true,
+                ..Default::default()
+            },
+            Limits::default(),
+        )
+        .await
+        .unwrap();
+        let mut options = TorrentOptions::new(
+            TorrentSource::Metainfo(meta.clone()),
+            Destination::Open(root.0.clone()),
+        );
+        options.diagnostics = false;
+        options.settings.trackers = false;
+        options.settings.dht = false;
+        options.settings.pex = false;
+        let mut handle = session.admit(options).unwrap();
+        handle.wait_complete().await.unwrap();
+        while handle.snapshot().progress.phase != TorrentPhase::Seeding {
+            assert!(handle.changed().await);
+        }
+        let mut peer = tokio::net::TcpStream::connect(session.local_addr())
+            .await
+            .unwrap();
+        crate::v2_peer::initiate(&mut peer, meta.info_hash().wire_key(), 99, false).await;
+        crate::v2_peer::send(&mut peer, 2, &[]).await;
+        let _ = crate::v2_peer::next(&mut peer, 1).await;
+        let mut request = Vec::with_capacity(12);
+        request.extend_from_slice(&0u32.to_be_bytes());
+        request.extend_from_slice(&0u32.to_be_bytes());
+        request.extend_from_slice(&3u32.to_be_bytes());
+        crate::v2_peer::send(&mut peer, 6, &request).await;
+        assert_eq!(&crate::v2_peer::next(&mut peer, 7).await[9..], b"abc");
+        drop(peer);
+        while handle.snapshot().progress.uploaded_bytes < 3 {
+            assert!(handle.changed().await);
+        }
+        assert_eq!(handle.snapshot().progress.uploaded_bytes, 3);
+        handle.stop().await.unwrap();
+        session.shutdown().await.unwrap();
+    })
+    .await
+    .expect("short upload must be reported after peer disconnects");
+}

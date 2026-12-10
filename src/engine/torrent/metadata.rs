@@ -208,10 +208,15 @@ impl crate::engine::torrent::Network {
                     _=tokio::time::sleep_until(deadline)=>return Err(io::Error::new(io::ErrorKind::TimedOut,"metadata resolution deadline")),
                     event=announce(managers)=>{
                         let (key, event) = event?;
-                        let crate::engine::discovery::Event::Peers(peers) = event else {
-                            unreachable!("private metadata is rejected");
-                        };
-                        let _ = contacts.add_tracker(key, &peers);
+                        match event {
+                            crate::engine::discovery::Event::Peers(peers) => {
+                                let _ = contacts.add_tracker(key, &peers);
+                            }
+                            crate::engine::discovery::Event::StatusChanged => {}
+                            crate::engine::discovery::Event::TrackerChanged { .. } => {
+                                unreachable!("private metadata is rejected");
+                            }
+                        }
                     }
                     result=&mut lookup=>{result?;return Err(invalid("metadata lookup ended"));}
                     Some((key,address))=incoming.recv()=>{let _=contacts.add_dht(key,&[address]);}

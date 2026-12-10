@@ -94,6 +94,7 @@ impl Queue {
             encryption: state.encryption,
             entries: VecDeque::new(),
             known: HashMap::new(),
+            active_punches: 0,
             punches_queued: 0,
             punches_expired: 0,
         };
@@ -192,6 +193,7 @@ pub(in crate::engine) struct Contacts {
     encryption: super::PeerEncryption,
     entries: VecDeque<Entry>,
     known: HashMap<SocketAddr, Known>,
+    active_punches: usize,
     pub(in crate::engine) punches_queued: u64,
     pub(in crate::engine) punches_expired: u64,
 }
@@ -227,6 +229,9 @@ impl Contacts {
     pub(in crate::engine) fn has_entries(&self) -> bool {
         !self.entries.is_empty()
     }
+    pub(in crate::engine) fn has_punches(&self) -> bool {
+        self.active_punches != 0
+    }
     pub(in crate::engine) fn clear(&mut self) {
         let removed = self.entries.len();
         self.entries.clear();
@@ -236,6 +241,33 @@ impl Contacts {
                 .fetch_sub(removed, Ordering::Relaxed);
         }
         self.known.clear();
+        self.active_punches = 0;
+    }
+    pub(in crate::engine) fn clear_ordinary(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let before = self.entries.len();
+        self.entries.retain_mut(|entry| {
+            if entry.source == "holepunch" {
+                entry.restore = None;
+                return true;
+            }
+            let known = self.known.get_mut(&entry.address).expect("queued contact");
+            assert!(!known.punch, "ordinary queued contact marked as punch");
+            if known.utp_failed {
+                known.state = ContactState::Idle;
+            } else {
+                self.known.remove(&entry.address);
+            }
+            false
+        });
+        let removed = before - self.entries.len();
+        if removed > 0 {
+            self.queue
+                .queued_entries
+                .fetch_sub(removed, Ordering::Relaxed);
+        }
     }
     pub(in crate::engine) fn try_utp(&self, address: SocketAddr) -> bool {
         let known = &self.known[&address];
@@ -277,6 +309,7 @@ impl Contacts {
                         entry.source = "holepunch";
                         entry.punch_until = Some(Instant::now() + PUNCH_LIFETIME);
                         known.punch = true;
+                        self.active_punches += 1;
                         self.punches_queued += 1;
                     } else {
                         tracing::trace!("holepunch_dial_in_flight");
@@ -307,7 +340,9 @@ impl Contacts {
                 known.source = source;
                 known.hash = hash;
             }
+            assert!(!known.punch, "idle contact marked as punch");
             known.punch = punch;
+            self.active_punches += usize::from(punch);
             self.punches_queued += u64::from(punch);
             known.state = ContactState::Queued;
             known.encrypted = self.encryption != super::PeerEncryption::Allowed;
@@ -369,7 +404,7 @@ impl Contacts {
         self.add(hash, &[address], "holepunch")
     }
     fn expire_punches(&mut self, now: Instant) -> bool {
-        if !self.known.values().any(|known| known.punch) {
+        if self.active_punches == 0 {
             return false;
         }
         let before = self.entries.len();
@@ -386,7 +421,9 @@ impl Contacts {
                 .known
                 .get_mut(&entry.address)
                 .expect("queued punch contact");
+            assert!(known.punch, "expired punch contact state");
             known.punch = false;
+            self.active_punches -= 1;
             self.punches_expired += 1;
             entry.punch_until = None;
             if let Some(source) = entry.restore.take() {
@@ -458,7 +495,10 @@ impl Contacts {
         let known = self.known.get_mut(&address).expect("dialed contact");
         known.utp_failed |= utp_failed && !known.punch;
         known.retried |= known.punch;
-        known.punch = false;
+        if known.punch {
+            known.punch = false;
+            self.active_punches -= 1;
+        }
         if let Some(transport) = transport {
             known.state = ContactState::Negotiating;
             known.transport = Some(transport);

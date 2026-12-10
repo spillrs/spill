@@ -411,3 +411,124 @@ async fn invalid_profiles_do_not_panic_or_consume_admission() {
     assert_eq!(std::fs::read(root.0.join("x")).unwrap(), b"abc");
     session.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn completed_seed_does_not_queue_ordinary_contacts() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let root = Temp::new();
+        std::fs::write(root.0.join("x"), b"abc").unwrap();
+        let (url, tracker) = crate::metadata_peer::tracker(&[
+            "127.0.0.1:41001".parse().unwrap(),
+            "127.0.0.1:41002".parse().unwrap(),
+        ])
+        .await;
+        let meta = spill::engine::parse_owned(&seed_metainfo("x", b"abc", Some(&url))).unwrap();
+        let session = Session::bind(
+            NetworkOptions {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                allow_local_network: true,
+                utp: false,
+                ..Default::default()
+            },
+            Limits::default(),
+        )
+        .await
+        .unwrap();
+        let mut options = TorrentOptions::new(
+            TorrentSource::Metainfo(meta),
+            Destination::Adopt(root.0.clone()),
+        );
+        options.diagnostics = true;
+        options.settings.dht = false;
+        options.settings.pex = false;
+        options.settings.web_seeds = false;
+        options
+            .initial_peers
+            .push("127.0.0.1:41003".parse().unwrap());
+        let mut handle = session.admit(options).unwrap();
+        loop {
+            let snap = handle.snapshot();
+            if snap.progress.completed
+                && snap
+                    .diagnostics
+                    .as_ref()
+                    .is_some_and(|d| d.trackers.iter().any(|t| t.state == "Success"))
+            {
+                assert_eq!(snap.diagnostics.as_ref().unwrap().pending_contacts, 0);
+                break;
+            }
+            assert!(handle.changed().await);
+        }
+        assert_eq!(session.network_status().await.queued_contacts, 0);
+        session.shutdown().await.unwrap();
+        tracker.abort();
+        assert!(tracker.await.unwrap_err().is_cancelled());
+    })
+    .await
+    .expect("completed seed keeps contact queue empty");
+}
+
+#[tokio::test]
+async fn empty_contact_queue_does_not_stall_shared_dial_turns() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let root = Temp::new();
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let blocker_addr = silent.local_addr().unwrap();
+        let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let session = Session::bind(
+            NetworkOptions {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                allow_local_network: true,
+                utp: true,
+                ..Default::default()
+            },
+            Limits {
+                pending_dials: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let make = |name: &str, peer: Option<std::net::SocketAddr>| {
+            let dir = root.0.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let meta = spill::engine::parse_owned(&seed_metainfo(name, b"abc", None)).unwrap();
+            let mut options =
+                TorrentOptions::new(TorrentSource::Metainfo(meta), Destination::Open(dir));
+            options.settings.dht = false;
+            options.settings.pex = false;
+            options.settings.trackers = false;
+            options.settings.web_seeds = false;
+            if let Some(addr) = peer {
+                options.initial_peers.push(addr);
+            }
+            options
+        };
+        // Occupy the single pending dial slot with a silent uTP endpoint.
+        let blocker = session.admit(make("blocker", Some(blocker_addr))).unwrap();
+        while session.network_status().await.pending_dials == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Admit an active download with an empty contact queue while pending_dials is full.
+        let mut empty = session.admit(make("empty", None)).unwrap();
+        while !empty.snapshot().progress.ready {
+            assert!(empty.changed().await);
+        }
+        // Admit a real dialer behind it, then release the blocker and require a prompt dial.
+        let _dialer = session.admit(make("dialer", Some(target_addr))).unwrap();
+        while session.network_status().await.queued_contacts == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        blocker.stop().await.unwrap();
+        let mut buf = [0; 256];
+        let (_n, _) = tokio::time::timeout(Duration::from_millis(800), target.recv_from(&mut buf))
+            .await
+            .expect("empty contact queue must not hold up shared dial turns")
+            .unwrap();
+        session.shutdown().await.unwrap();
+        drop(silent);
+    })
+    .await
+    .expect("shared dial turn is not blocked by an empty contact queue");
+}

@@ -636,6 +636,10 @@ impl Shell {
         &mut self,
         queue: &mut crate::engine::session::dial::Contacts,
     ) {
+        if self.wanted_complete() {
+            self.peer_hints.clear();
+            return;
+        }
         // Hybrid PEX may include v1-only peers even on an upgraded connection.
         let hash = self.info_hash().wire_key();
         for contacts in self.peer_hints.drain(..) {

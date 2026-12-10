@@ -140,11 +140,9 @@ async fn serve(
                 .iter_mut()
                 .map(|d| async move { (d.hash, d.next_event().await) }),
         );
-        let dial_active = transfer.can_connect()
-            || network
-                .contacts
-                .as_ref()
-                .is_some_and(crate::engine::session::dial::Contacts::has_entries);
+        let dial_active = network.contacts.as_ref().is_some_and(|contacts| {
+            contacts.has_punches() || (transfer.can_connect() && contacts.has_entries())
+        });
         let dial_turn = dial_active
             .then(|| network.dials.as_ref().map(|d| d.turn.clone()))
             .flatten();
@@ -166,7 +164,9 @@ async fn serve(
             (hash, event) = tracker => {
                 match event? {
                     crate::engine::discovery::Event::Peers(peers) => {
-                        if let Some(queue) = &mut network.contacts {
+                        if !transfer.wanted_complete()
+                            && let Some(queue) = &mut network.contacts
+                        {
                             let _ = queue.add_tracker(hash, &peers);
                         }
                     }
@@ -192,7 +192,9 @@ async fn serve(
                     None => std::future::pending().await,
                 }
             } => {
-                if let Some(queue) = &mut network.contacts {
+                if !transfer.wanted_complete()
+                    && let Some(queue) = &mut network.contacts
+                {
                     let _ = queue.add_lsd(hash, &[address]);
                 }
                 discovery_dirty = true;
@@ -201,7 +203,9 @@ async fn serve(
                 discovery_dirty = true;
                 match result {
                     Ok(crate::engine::dht::DiscoveryEvent::Peers(peers)) => {
-                        if let Some(queue) = &mut network.contacts {
+                        if !transfer.wanted_complete()
+                            && let Some(queue) = &mut network.contacts
+                        {
                             let _ = queue.add_dht(hash, &peers);
                         }
                     }
@@ -209,7 +213,9 @@ async fn serve(
                         trace!(queried = found.queried, announced = found.announced, peers = found.peers.len(), "dht_lookup_finished");
                         // Include peers produced in the lookup's final poll. The
                         // contact queue deduplicates earlier streamed results.
-                        if let Some(queue) = &mut network.contacts {
+                        if !transfer.wanted_complete()
+                            && let Some(queue) = &mut network.contacts
+                        {
                             let _ = queue.add_dht(hash, &found.peers);
                         }
                     }

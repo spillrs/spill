@@ -49,10 +49,14 @@ impl Admission {
     ) -> io::Result<()> {
         let queue = discovery.contacts.as_mut().expect("online contacts");
         let dials = discovery.dials.as_mut().expect("online dial client");
+        if transfer.wanted_complete() {
+            queue.clear_ordinary();
+        }
         transfer.drain_holepunches(queue);
         loop {
             let punch = queue.has_due_punch();
-            if !transfer.has_session_peer_capacity()
+            if !queue.has_entries()
+                || !transfer.has_session_peer_capacity()
                 || !transfer.can_punch()
                 || (!transfer.can_connect() && !punch)
             {

@@ -179,7 +179,11 @@ impl crate::engine::torrent::Network {
                 if *stop.borrow() {return Err(io::Error::new(io::ErrorKind::Interrupted,"metadata stopped"));}
                 progress.retain_peers(shell);
                 shell.resolve_negotiations(&mut contacts);
-                while shell.has_session_peer_capacity() && shell.can_connect() && dials.ready() {
+                while shell.has_session_peer_capacity()
+                    && shell.can_connect()
+                    && contacts.has_entries()
+                    && dials.ready()
+                {
                     let Some(entry)=contacts.candidate(|a, _|shell.rejects_contact(a), |a| shell.contact_priority(a))else{dials.withdraw();break};
                     let Some(address)=shell.contact(entry.address, false)?else{contacts.dial_completed(entry.address,None,false);break};
                     let utp = contacts.try_utp(address);
@@ -192,7 +196,12 @@ impl crate::engine::torrent::Network {
                     }
                     dial_keys.insert(address, (entry.hash, entry.source));
                 }
-                if !shell.has_session_peer_capacity() || !shell.can_connect(){dials.withdraw();}
+                if !shell.has_session_peer_capacity()
+                    || !shell.can_connect()
+                    || !contacts.has_entries()
+                {
+                    dials.withdraw();
+                }
                 tokio::select! {
                     biased;
                     _=stop.changed()=>{},

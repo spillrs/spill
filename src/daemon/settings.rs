@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 use spill::engine::{selection::FilePriority, settings::TorrentSettings};
 use std::io;
 
+/// Ten years in seconds; keeps `Instant` deadlines and `f64` accounting exact across platforms.
+pub const MAX_SEED_TIME: u64 = 10 * 365 * 86_400;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -47,6 +50,12 @@ impl Settings {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "seed_ratio must be finite and nonnegative",
+            ));
+        }
+        if self.seed_time > MAX_SEED_TIME {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("seed_time must be at most {MAX_SEED_TIME} seconds"),
             ));
         }
         Ok(())

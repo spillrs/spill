@@ -412,6 +412,7 @@ async fn serve(
             )
         })?;
     let mut stopping = supervisor.shutdown.subscribe();
+    let events = supervisor.events();
     let control = control::Control(Arc::new(Mutex::new(supervisor)));
     let web = if let Some(address) = config.web_listen {
         let listener = tokio::net::TcpListener::bind(address).await.map_err(|e| {
@@ -426,8 +427,11 @@ async fn serve(
         None
     };
     let mut clients = JoinSet::new();
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut dht_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(300),
+        Duration::from_secs(300),
+    );
+    dht_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut reconcile_failed = false;
     let interrupted = interrupt();
     tokio::pin!(interrupted);
@@ -443,7 +447,17 @@ async fn serve(
     );
     sd_notify("READY=1");
     let result: io::Result<()> = async {
+        let mut deadline = update_deadline(
+            control.0.lock().await.reconcile_and_schedule().await,
+            &mut reconcile_failed,
+        );
         loop {
+            let sleep = async {
+                match deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 _ = stopping.changed() => break,
                 result = &mut interrupted => { result?; break; }
@@ -453,21 +467,30 @@ async fn serve(
                     clients.spawn(async move { control::unix_client(stream,control).await });
                 }
                 Some(result) = clients.join_next(), if !clients.is_empty() => { if let Err(e) = result { tracing::warn!(error = %e, "control_client_failed"); } }
-                _ = tick.tick() => {
-                    match control.0.lock().await.reconcile().await {
-                        Ok(()) => {
-                            if reconcile_failed {
-                                tracing::info!("reconcile_recovered");
-                            }
-                            reconcile_failed = false;
+                _ = events.notified() => {
+                    let result = {
+                        let mut s = control.0.lock().await;
+                        if reconcile_failed {
+                            s.reconcile_and_schedule().await
+                        } else {
+                            s.process_events().await
                         }
-                        Err(error) => {
-                            if !reconcile_failed {
-                                tracing::error!(%error, "reconcile_failed");
-                            }
-                            reconcile_failed = true;
+                    };
+                    deadline = update_deadline(result, &mut reconcile_failed);
+                }
+                _ = sleep => {
+                    let result = {
+                        let mut s = control.0.lock().await;
+                        if reconcile_failed {
+                            s.reconcile_and_schedule().await
+                        } else {
+                            s.on_deadline().await
                         }
-                    }
+                    };
+                    deadline = update_deadline(result, &mut reconcile_failed);
+                }
+                _ = dht_tick.tick() => {
+                    control.0.lock().await.save_dht().await;
                 }
             }
         }
@@ -506,6 +529,28 @@ async fn serve(
     let result = result.and(joined);
     tracing::info!(clean = result.is_ok(), "daemon_shutdown_complete");
     result
+}
+
+fn update_deadline(
+    result: io::Result<Option<tokio::time::Instant>>,
+    reconcile_failed: &mut bool,
+) -> Option<tokio::time::Instant> {
+    match result {
+        Ok(deadline) => {
+            if *reconcile_failed {
+                tracing::info!("reconcile_recovered");
+            }
+            *reconcile_failed = false;
+            deadline
+        }
+        Err(error) => {
+            if !*reconcile_failed {
+                tracing::error!(%error, "reconcile_failed");
+            }
+            *reconcile_failed = true;
+            Some(tokio::time::Instant::now() + Duration::from_secs(1))
+        }
+    }
 }
 
 fn sd_notify(state: &str) {

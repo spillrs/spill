@@ -13,22 +13,83 @@ use spill::engine::{
 };
 use spill::protocol::identity::TorrentIdentity;
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap, HashSet},
     io,
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Mutex, atomic::Ordering},
+    time::Duration,
 };
-use tokio::{sync::watch, time::Instant};
+use tokio::{
+    sync::{Notify, watch},
+    time::Instant,
+};
+
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+pub struct Events {
+    dirty: Mutex<HashSet<String>>,
+    notify: Notify,
+}
+impl Events {
+    fn mark(&self, id: &str) {
+        self.dirty.lock().unwrap().insert(id.to_owned());
+        self.notify.notify_one();
+    }
+    fn wake(&self) {
+        self.notify.notify_one();
+    }
+    fn take(&self) -> Vec<String> {
+        self.dirty.lock().unwrap().drain().collect()
+    }
+    pub async fn notified(&self) {
+        self.notify.notified().await;
+    }
+}
+
+enum CheckpointState {
+    Unchanged,
+    Dirty,
+    Flushed,
+}
 
 struct Running {
     handle: TorrentHandle,
+    watcher: tokio::task::AbortHandle,
     recheck: bool,
     counters: catalog::Counters,
     complete: bool,
     previous: spill::engine::torrent::TorrentProgress,
     saved: Instant,
+    checkpoint_due: Option<Instant>,
+    seed_deadline: Option<Instant>,
     /// Cleanup was not proven; its failure is recorded once and the session
     /// admits nothing more until restart.
     quarantined: bool,
+}
+impl Running {
+    fn live_counters(&self, p: &spill::engine::torrent::TorrentProgress) -> catalog::Counters {
+        let mut c = self.counters;
+        let downloaded = p.downloaded_bytes - self.previous.downloaded_bytes;
+        let uploaded = p.uploaded_bytes - self.previous.uploaded_bytes;
+        c.downloaded += downloaded;
+        c.uploaded += uploaded;
+        c.hash_failed_bytes += p.hash_failed_bytes - self.previous.hash_failed_bytes;
+        c.hash_failed_pieces += p.hash_failed_pieces - self.previous.hash_failed_pieces;
+        if downloaded != 0 {
+            c.last_download_at = Some(catalog::now());
+        }
+        if uploaded != 0 {
+            c.last_upload_at = Some(catalog::now());
+        }
+        c.seed_seconds +=
+            p.seeding_duration.as_secs_f64() - self.previous.seeding_duration.as_secs_f64();
+        c
+    }
+}
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.watcher.abort();
+    }
 }
 pub struct Supervisor {
     pub config: Config,
@@ -36,7 +97,10 @@ pub struct Supervisor {
     session: Session,
     remote: Option<spill::engine::storage::object::ObjectStorage>,
     logging: Arc<crate::logging::Health>,
-    dht_saved: Instant,
+    events: Arc<Events>,
+    checkpoint_deadlines: BTreeSet<(Instant, String)>,
+    seed_deadlines: BTreeSet<(Instant, String)>,
+    retry_deadlines: BTreeSet<(u64, String)>,
     failure_recording_failed: bool,
     running: HashMap<String, Running>,
     pub shutdown: watch::Sender<bool>,
@@ -44,6 +108,41 @@ pub struct Supervisor {
 fn inferred_completion(p: &spill::engine::torrent::TorrentProgress) -> Option<bool> {
     (p.recovered && (p.completed || p.wanted_verified_bytes < p.wanted_bytes))
         .then_some(p.completed)
+}
+fn seed_goal(row: &Row, complete: bool, counters: &catalog::Counters) -> bool {
+    row.intent == Intent::Run
+        && complete
+        && ((row.settings.seed_time != 0 && counters.seed_seconds >= row.settings.seed_time as f64)
+            || (row.settings.seed_ratio > 0.0
+                && row.progress.data_bytes > 0
+                && counters.uploaded as f64
+                    >= row.progress.data_bytes as f64 * row.settings.seed_ratio))
+}
+fn seed_deadline(row: &Row, running: &Running) -> Option<Instant> {
+    if row.intent != Intent::Run
+        || running.recheck
+        || running.quarantined
+        || !running.complete
+        || row.settings.seed_time == 0
+        || running.previous.phase != TorrentPhase::Seeding
+    {
+        return None;
+    }
+    let remaining = (row.settings.seed_time as f64 - running.counters.seed_seconds).max(0.0);
+    Some(Instant::now() + Duration::from_secs_f64(remaining))
+}
+fn spawn_watcher(
+    mut handle: TorrentHandle,
+    id: String,
+    events: Arc<Events>,
+) -> tokio::task::AbortHandle {
+    tokio::spawn(async move {
+        while handle.changed().await {
+            events.mark(&id);
+        }
+        events.mark(&id);
+    })
+    .abort_handle()
 }
 fn io_error(e: impl std::error::Error + Send + Sync + 'static) -> io::Error {
     io::Error::other(e)
@@ -93,11 +192,77 @@ impl Supervisor {
             session,
             remote,
             logging,
-            dht_saved: Instant::now(),
+            events: Arc::new(Events::default()),
+            checkpoint_deadlines: BTreeSet::new(),
+            seed_deadlines: BTreeSet::new(),
+            retry_deadlines: BTreeSet::new(),
             failure_recording_failed: false,
             running: HashMap::new(),
             shutdown: watch::channel(false).0,
         })
+    }
+    pub fn events(&self) -> Arc<Events> {
+        self.events.clone()
+    }
+    fn next_deadline(&self) -> Option<Instant> {
+        let checkpoint = self.checkpoint_deadlines.first().map(|&(at, _)| at);
+        let seed = self.seed_deadlines.first().map(|&(at, _)| at);
+        let retry = self.retry_deadlines.first().map(|&(retry_at, _)| {
+            let now_unix = catalog::now();
+            if retry_at <= now_unix {
+                Instant::now()
+            } else {
+                Instant::now() + Duration::from_secs(retry_at - now_unix)
+            }
+        });
+        [checkpoint, seed, retry].into_iter().flatten().min()
+    }
+    fn clear_deadlines(&mut self, id: &str, running: &mut Running) {
+        if let Some(at) = running.seed_deadline.take() {
+            self.seed_deadlines.remove(&(at, id.to_owned()));
+        }
+        if let Some(at) = running.checkpoint_due.take() {
+            self.checkpoint_deadlines.remove(&(at, id.to_owned()));
+        }
+    }
+    fn set_seed_deadline(&mut self, id: &str, at: Option<Instant>) {
+        let running = self.running.get_mut(id).expect("running execution");
+        if running.seed_deadline == at {
+            return;
+        }
+        if let Some(old) = running.seed_deadline.take() {
+            self.seed_deadlines.remove(&(old, id.to_owned()));
+        }
+        if let Some(at) = at {
+            running.seed_deadline = Some(at);
+            self.seed_deadlines.insert((at, id.to_owned()));
+        }
+    }
+    fn set_checkpoint_due(&mut self, id: &str, at: Option<Instant>) {
+        let running = self.running.get_mut(id).expect("running execution");
+        if running.checkpoint_due == at {
+            return;
+        }
+        if let Some(old) = running.checkpoint_due.take() {
+            self.checkpoint_deadlines.remove(&(old, id.to_owned()));
+        }
+        if let Some(at) = at {
+            running.checkpoint_due = Some(at);
+            self.checkpoint_deadlines.insert((at, id.to_owned()));
+        }
+    }
+    fn flush_checkpoint_batch(&mut self, batch: &[(String, catalog::Counters, Option<bool>)]) {
+        if !batch.is_empty()
+            && let Err(e) = self.db.checkpoint_batch(batch)
+        {
+            tracing::warn!(error = %e, count = batch.len(), "checkpoint_batch_failed");
+            let retry = Instant::now() + CHECKPOINT_INTERVAL;
+            for (id, _, _) in batch {
+                if self.running.contains_key(id) {
+                    self.set_checkpoint_due(id, Some(retry));
+                }
+            }
+        }
     }
     pub fn is_running_transfer(&self, id: &str) -> bool {
         self.running
@@ -109,6 +274,8 @@ impl Supervisor {
     }
     async fn stop_inner(&mut self, id: &str, pause_finished_recheck: bool) -> io::Result<()> {
         if let Some(mut running) = self.running.remove(id) {
+            running.watcher.abort();
+            self.clear_deadlines(id, &mut running);
             let result = running.handle.stop().await;
             let outcome = running.handle.outcome().await;
             if !outcome.cleanup_complete {
@@ -142,45 +309,47 @@ impl Supervisor {
         db: &Catalog,
         id: &str,
         running: &mut Running,
-        stopping: bool,
+        force_save: bool,
         batch: &mut Vec<(String, catalog::Counters, Option<bool>)>,
-    ) -> io::Result<()> {
+    ) -> io::Result<CheckpointState> {
         let p = running.handle.snapshot().progress;
         let complete = inferred_completion(&p);
         if p.ready && !running.previous.ready {
             db.recovered(id).map_err(io_error)?;
         }
-        let c = &mut running.counters;
-        let downloaded = p.downloaded_bytes - running.previous.downloaded_bytes;
-        let uploaded = p.uploaded_bytes - running.previous.uploaded_bytes;
-        c.downloaded += downloaded;
-        c.uploaded += uploaded;
-        c.hash_failed_bytes += p.hash_failed_bytes - running.previous.hash_failed_bytes;
-        c.hash_failed_pieces += p.hash_failed_pieces - running.previous.hash_failed_pieces;
-        if downloaded != 0 {
-            c.last_download_at = Some(catalog::now());
-        }
-        if uploaded != 0 {
-            c.last_upload_at = Some(catalog::now());
-        }
-        c.seed_seconds +=
-            p.seeding_duration.as_secs_f64() - running.previous.seeding_duration.as_secs_f64();
+        let transfer_changed = p.downloaded_bytes != running.previous.downloaded_bytes
+            || p.uploaded_bytes != running.previous.uploaded_bytes
+            || p.hash_failed_bytes != running.previous.hash_failed_bytes
+            || p.hash_failed_pieces != running.previous.hash_failed_pieces;
+        running.counters = running.live_counters(&p);
         running.previous = p;
-        if stopping
-            || running.previous.joined
-            || running.saved.elapsed().as_secs() >= 60
-            || complete.is_some_and(|complete| complete != running.complete)
-        {
+        let complete_changed = complete.is_some_and(|complete| complete != running.complete);
+        let due = (transfer_changed || running.checkpoint_due.is_some())
+            && running.saved.elapsed() >= CHECKPOINT_INTERVAL;
+        if force_save || running.previous.joined || due || complete_changed {
             // Resume data and announce delivery belong to engine callbacks.
-            batch.push((id.to_owned(), *c, complete));
+            batch.push((id.to_owned(), running.counters, complete));
             running.saved = Instant::now();
             if let Some(complete) = complete {
                 running.complete = complete;
             }
+            Ok(CheckpointState::Flushed)
+        } else if transfer_changed {
+            Ok(CheckpointState::Dirty)
+        } else {
+            Ok(CheckpointState::Unchanged)
         }
-        Ok(())
     }
     pub async fn remove(&mut self, id: &str, delete: bool) -> io::Result<bool> {
+        let result = self.remove_inner(id, delete).await;
+        if result.is_err() {
+            self.retry_deadlines
+                .insert((catalog::now() + 1, id.to_owned()));
+            self.events.wake();
+        }
+        result
+    }
+    async fn remove_inner(&mut self, id: &str, delete: bool) -> io::Result<bool> {
         self.stop(id).await?;
         let row = self
             .db
@@ -245,7 +414,11 @@ impl Supervisor {
             .unwrap_or(row.progress.verified_bytes);
         let acquisition = snapshot.as_ref().map(|(snap, _)| &snap.progress);
         let meta = row.meta().ok();
-        let counters = running.map_or(&row.checkpoint.counters, |r| &r.counters);
+        let counters = running
+            .zip(snapshot.as_ref())
+            .map_or(row.checkpoint.counters, |(r, (snap, _))| {
+                r.live_counters(&snap.progress)
+            });
         let transfer = status.map(if summary {
             crate::observation::transfer_summary
         } else {
@@ -338,6 +511,11 @@ impl Supervisor {
                         tracing::info!("torrent_failure_record_recovered");
                     }
                     self.failure_recording_failed = false;
+                    if let Ok(Some(row)) = self.db.row(id)
+                        && row.retry_at > 0
+                    {
+                        self.retry_deadlines.insert((row.retry_at, id.to_owned()));
+                    }
                 }
                 Err(catalog_error) => {
                     if !self.failure_recording_failed {
@@ -348,45 +526,216 @@ impl Supervisor {
             }
         }
     }
-    pub async fn reconcile(&mut self) -> io::Result<()> {
-        let ids: Vec<_> = self.running.keys().cloned().collect();
+    pub async fn save_dht(&self) {
+        let result = async {
+            if let Some(saved) = self.session.dht_state().await? {
+                self.db.save_dht(saved).map_err(io_error)?;
+            }
+            Ok::<_, io::Error>(())
+        }
+        .await;
+        if let Err(e) = result {
+            tracing::warn!(error = %e, "dht_state_save_failed");
+        }
+    }
+    fn sample_running(
+        &mut self,
+        id: &str,
+        batch: &mut Vec<(String, catalog::Counters, Option<bool>)>,
+        goal_reached: &mut Vec<String>,
+    ) -> io::Result<bool> {
+        let was_complete = self.running[id].complete;
+        let sampled = {
+            let running = self.running.get_mut(id).expect("running execution");
+            Self::sample_into(&self.db, id, running, false, batch)
+        };
+        match sampled {
+            Err(e) => {
+                self.failure(id, e);
+                return Ok(false);
+            }
+            Ok(CheckpointState::Dirty) => {
+                let running = &self.running[id];
+                if running.checkpoint_due.is_none() {
+                    let due = running.saved + CHECKPOINT_INTERVAL;
+                    self.set_checkpoint_due(id, Some(due));
+                }
+            }
+            Ok(CheckpointState::Flushed) => {
+                let running = &self.running[id];
+                let next = (running.previous.phase == TorrentPhase::Seeding)
+                    .then(|| running.saved + CHECKPOINT_INTERVAL);
+                self.set_checkpoint_due(id, next);
+            }
+            Ok(CheckpointState::Unchanged) => {
+                let running = &self.running[id];
+                if running.previous.phase == TorrentPhase::Seeding
+                    && running.checkpoint_due.is_none()
+                {
+                    let due = running.saved + CHECKPOINT_INTERVAL;
+                    self.set_checkpoint_due(id, Some(due));
+                }
+            }
+        }
+        let complete_changed = self.running[id].complete != was_complete;
+        if let Some(row) = self.db.row(id).map_err(io_error)? {
+            let running = &self.running[id];
+            if !running.recheck && seed_goal(&row, running.complete, &running.counters) {
+                goal_reached.push(id.to_owned());
+            } else {
+                let deadline = seed_deadline(&row, running);
+                self.set_seed_deadline(id, deadline);
+            }
+        }
+        Ok(complete_changed)
+    }
+    async fn pause_goals(&mut self, goal_reached: Vec<String>) -> bool {
+        let any = !goal_reached.is_empty();
+        for id in goal_reached {
+            match self.stop_inner(&id, true).await {
+                Ok(()) => {
+                    if let Err(e) = self.db.intent(&id, Intent::Paused) {
+                        self.failure(&id, io_error(e));
+                    }
+                }
+                Err(e) => self.failure(&id, e),
+            }
+        }
+        any
+    }
+    async fn sample_dirty(&mut self) -> io::Result<bool> {
+        let ids = self.events.take();
+        if ids.is_empty() {
+            return Ok(false);
+        }
         let mut pending_checkpoints = Vec::new();
+        let mut goal_reached = Vec::new();
+        let mut need_reconcile = false;
         for id in ids {
-            if self.running[&id].quarantined {
+            let Some(running) = self.running.get(&id) else {
+                continue;
+            };
+            if running.quarantined {
                 continue;
             }
-            if self.running[&id].handle.is_finished() {
+            if running.handle.is_finished() {
                 if let Err(e) = self.stop_inner(&id, true).await {
                     self.failure(&id, e);
                 }
-            } else {
-                let running = self.running.get_mut(&id).expect("running execution");
-                if let Err(e) =
-                    Self::sample_into(&self.db, &id, running, false, &mut pending_checkpoints)
-                {
+                need_reconcile = true;
+                continue;
+            }
+            if self.sample_running(&id, &mut pending_checkpoints, &mut goal_reached)? {
+                need_reconcile = true;
+            }
+        }
+        self.flush_checkpoint_batch(&pending_checkpoints);
+        if self.pause_goals(goal_reached).await {
+            need_reconcile = true;
+        }
+        Ok(need_reconcile)
+    }
+    pub async fn process_events(&mut self) -> io::Result<Option<Instant>> {
+        if self.sample_dirty().await? {
+            self.reconcile_inner().await?;
+        }
+        Ok(self.next_deadline())
+    }
+    pub async fn on_deadline(&mut self) -> io::Result<Option<Instant>> {
+        let now = Instant::now();
+        let mut need_reconcile = false;
+        let mut batch = Vec::new();
+        while let Some(&(at, _)) = self.checkpoint_deadlines.first() {
+            if at > now {
+                break;
+            }
+            let (_, id) = self.checkpoint_deadlines.pop_first().unwrap();
+            let Some(running) = self.running.get_mut(&id) else {
+                continue;
+            };
+            running.checkpoint_due = None;
+            if running.quarantined {
+                continue;
+            }
+            if running.handle.is_finished() {
+                self.events.mark(&id);
+                continue;
+            }
+            let was_complete = running.complete;
+            let result = Self::sample_into(&self.db, &id, running, true, &mut batch);
+            let seeding = running.previous.phase == TorrentPhase::Seeding;
+            let saved = running.saved;
+            let complete_changed = running.complete != was_complete;
+            let next = match result {
+                Err(e) => {
                     self.failure(&id, e);
+                    seeding.then(|| Instant::now() + CHECKPOINT_INTERVAL)
                 }
+                Ok(_) => {
+                    if complete_changed {
+                        self.events.mark(&id);
+                        need_reconcile = true;
+                    }
+                    seeding.then(|| saved + CHECKPOINT_INTERVAL)
+                }
+            };
+            self.set_checkpoint_due(&id, next);
+        }
+        self.flush_checkpoint_batch(&batch);
+
+        let mut goal_reached = Vec::new();
+        let mut batch = Vec::new();
+        while let Some(&(at, _)) = self.seed_deadlines.first() {
+            if at > now {
+                break;
+            }
+            let (_, id) = self.seed_deadlines.pop_first().unwrap();
+            let Some(running) = self.running.get_mut(&id) else {
+                continue;
+            };
+            running.seed_deadline = None;
+            if running.quarantined || running.recheck {
+                continue;
+            }
+            if running.handle.is_finished() {
+                self.events.mark(&id);
+                need_reconcile = true;
+                continue;
+            }
+            if self.sample_running(&id, &mut batch, &mut goal_reached)? {
+                need_reconcile = true;
             }
         }
-        if !pending_checkpoints.is_empty()
-            && let Err(e) = self.db.checkpoint_batch(&pending_checkpoints)
+        self.flush_checkpoint_batch(&batch);
+        if self.pause_goals(goal_reached).await {
+            need_reconcile = true;
+        }
+
+        let now_unix = catalog::now();
+        if need_reconcile
+            || self
+                .retry_deadlines
+                .first()
+                .is_some_and(|&(retry_at, _)| retry_at <= now_unix)
         {
-            tracing::warn!(error = %e, count = pending_checkpoints.len(), "checkpoint_batch_failed");
+            self.reconcile_inner().await?;
         }
+        Ok(self.next_deadline())
+    }
+    pub async fn reconcile(&mut self) -> io::Result<()> {
+        self.reconcile_inner().await?;
+        self.events.wake();
+        Ok(())
+    }
+    pub async fn reconcile_and_schedule(&mut self) -> io::Result<Option<Instant>> {
+        self.reconcile_inner().await?;
+        Ok(self.next_deadline())
+    }
+    async fn reconcile_inner(&mut self) -> io::Result<()> {
+        let _ = self.sample_dirty().await?;
         let rows = self.db.rows().map_err(io_error)?;
-        if self.dht_saved.elapsed().as_secs() >= 300 {
-            let result = async {
-                if let Some(saved) = self.session.dht_state().await? {
-                    self.db.save_dht(saved).map_err(io_error)?;
-                }
-                Ok::<_, io::Error>(())
-            }
-            .await;
-            if let Err(e) = result {
-                tracing::warn!(error = %e, "dht_state_save_failed");
-            }
-            self.dht_saved = Instant::now();
-        }
+        self.retry_deadlines.clear();
+        let now_unix = catalog::now();
         let (running, queued): (Vec<_>, Vec<_>) = rows
             .iter()
             .partition(|row| self.running.contains_key(&row.id));
@@ -397,32 +746,31 @@ impl Supervisor {
                 continue;
             }
             if matches!(row.intent, Intent::RemoveKeep | Intent::RemoveDelete) {
-                if row.retry_at > catalog::now() {
+                if row.retry_at > now_unix {
+                    self.retry_deadlines.insert((row.retry_at, row.id.clone()));
                     continue;
                 }
                 if let Err(e) = self
-                    .remove(&row.id, row.intent == Intent::RemoveDelete)
+                    .remove_inner(&row.id, row.intent == Intent::RemoveDelete)
                     .await
                 {
                     self.failure(&row.id, e);
                 }
                 continue;
             }
-            let running = self.running.get(&row.id);
-            let complete = running.map_or(row.checkpoint.complete, |r| r.complete);
-            let counters = running.map_or(&row.checkpoint.counters, |r| &r.counters);
-            let seed_goal = row.intent == Intent::Run
-                && complete
-                && ((row.settings.seed_time != 0
-                    && counters.seed_seconds >= row.settings.seed_time as f64)
-                    || (row.settings.seed_ratio > 0.0
-                        && row.progress.data_bytes > 0
-                        && counters.uploaded as f64
-                            >= row.progress.data_bytes as f64 * row.settings.seed_ratio));
-            if row.intent == Intent::Paused || seed_goal {
+            let (complete, counters) = match self.running.get(&row.id) {
+                Some(r) if row.settings.seed_time != 0 && r.complete && !r.recheck => {
+                    let snap = r.handle.snapshot();
+                    (r.complete, r.live_counters(&snap.progress))
+                }
+                Some(r) => (r.complete, r.counters),
+                None => (row.checkpoint.complete, row.checkpoint.counters),
+            };
+            let goal = seed_goal(row, complete, &counters);
+            if row.intent == Intent::Paused || goal {
                 match self.stop_inner(&row.id, true).await {
                     Ok(()) => {
-                        if seed_goal && let Err(e) = self.db.intent(&row.id, Intent::Paused) {
+                        if goal && let Err(e) = self.db.intent(&row.id, Intent::Paused) {
                             self.failure(&row.id, io_error(e));
                         }
                     }
@@ -430,7 +778,8 @@ impl Supervisor {
                 }
                 continue;
             }
-            if !self.running.contains_key(&row.id) && row.retry_at > catalog::now() {
+            if !self.running.contains_key(&row.id) && row.retry_at > now_unix {
+                self.retry_deadlines.insert((row.retry_at, row.id.clone()));
                 continue;
             }
             let (used, cap) = if complete && row.intent != Intent::Recheck {
@@ -445,7 +794,7 @@ impl Supervisor {
                 continue;
             }
             *used += 1;
-            if !self.running.contains_key(&row.id) && row.retry_at <= catalog::now() {
+            if !self.running.contains_key(&row.id) && row.retry_at <= now_unix {
                 let handle = match self.start(row) {
                     Ok(handle) => handle,
                     Err(error) => {
@@ -453,15 +802,19 @@ impl Supervisor {
                         continue;
                     }
                 };
+                let watcher = spawn_watcher(handle.clone(), row.id.clone(), self.events.clone());
                 self.running.insert(
                     row.id.clone(),
                     Running {
                         handle,
+                        watcher,
                         recheck: row.intent == Intent::Recheck,
                         counters: row.checkpoint.counters,
                         complete: row.checkpoint.complete,
                         previous: Default::default(),
                         saved: Instant::now(),
+                        checkpoint_due: None,
+                        seed_deadline: None,
                         quarantined: false,
                     },
                 );
@@ -470,9 +823,13 @@ impl Supervisor {
         Ok(())
     }
     pub async fn joined_shutdown(&mut self) -> io::Result<()> {
+        self.checkpoint_deadlines.clear();
+        self.seed_deadlines.clear();
+        self.retry_deadlines.clear();
         let draining: Vec<_> = self.running.drain().collect();
         let mut joining = tokio::task::JoinSet::new();
         for (id, running) in draining {
+            running.watcher.abort();
             running.handle.request_stop();
             joining.spawn(async move {
                 let result = running.handle.stop().await;
@@ -534,15 +891,7 @@ impl Supervisor {
         if let Err(e) = self.session.shutdown().await {
             result = Err(e);
         }
-        match self.session.dht_state().await {
-            Ok(Some(saved)) => {
-                if let Err(e) = self.db.save_dht(saved) {
-                    tracing::warn!(error = %e, "dht_state_save_failed");
-                }
-            }
-            Ok(None) => {}
-            Err(e) => tracing::warn!(error = %e, "dht_state_save_failed"),
-        }
+        self.save_dht().await;
         result
     }
     pub fn remote_destination(&self, row: &Row) -> io::Result<Destination> {

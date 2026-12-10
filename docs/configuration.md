@@ -208,7 +208,7 @@ saved across daemon restarts.
 | `download_limit` | `0` | Download rate limit for this torrent in payload bytes per second. `0` is unlimited. |
 | `upload_limit` | `0` | Upload rate limit, same units. |
 | `seed_ratio` | `0.0` | Pause after uploading this multiple of the torrent's data size (excluding virtual padding). `0` disables the rule. Must be finite and not negative. |
-| `seed_time` | `0` | Pause after this many seconds of active seeding. Paused time and downtime do not count. `0` disables the rule. |
+| `seed_time` | `0` | Pause after this many seconds of active seeding (at most 10 years, `315360000` seconds). Paused time and downtime do not count. `0` disables the rule. |
 | `file_priorities` | `[]` | `[]` downloads every file, except that magnet `so` supplies the initial selection when the list is empty. Otherwise one of `"skip"`, `"normal"` or `"high"` per file, in `spill files` order (`spill set` also accepts sparse index objects like `{"1":"skip"}`). Only meaningful per torrent. |
 | `trackers` | `true` | Announce to the torrent's trackers. |
 | `dht` | `true` | Use the DHT over the address families supported by `listen`, and local service discovery when `allow_local_network = true`. Always off for private torrents. |

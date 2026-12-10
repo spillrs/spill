@@ -42,6 +42,7 @@ listen = "127.0.0.1:0"
         (r#"port_mapping_gateway = "127.0.0.1:0""#, "nonzero port"),
         (r#"port_mapping_gateway = "::1""#, "IPv4"),
         ("[defaults]\nseed_ratio = -1.0", "seed_ratio"),
+        ("[defaults]\nseed_time = 315360001", "seed_time"),
         (r#"dht_bootstrap = ["missing-port"]"#, "invalid DHT routers"),
         (
             r#"dht_bootstrap = ["[ff02::1]:6881"]"#,

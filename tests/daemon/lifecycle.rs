@@ -246,6 +246,12 @@ async fn get_set_settings_take_effect_and_cli_uses_the_same_schema() {
         2
     );
     assert_eq!(
+        daemon
+            .raw(json!({"op":"set","id":id,"values":{"seed_time":315_360_001u64}}))
+            .await["code"],
+        2
+    );
+    assert_eq!(
         daemon.call(json!({"op":"get","id":id})).await["settings"]["seed_ratio"],
         0.0
     );

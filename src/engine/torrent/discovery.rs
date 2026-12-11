@@ -55,6 +55,7 @@ impl Discovery {
                         port: session.advertised_port.clone(),
                         left,
                         private: options.metainfo.is_private(),
+                        announce_all_tiers: options.settings.announce_all_tiers,
                         allow_local_network: session.allow_local_network,
                         client: session.tracker_http.clone(),
                         udp: session.tracker_udp.clone(),

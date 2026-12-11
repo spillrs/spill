@@ -457,6 +457,7 @@ impl Supervisor {
                 "seed_ratio": row.settings.seed_ratio,
                 "seed_time": row.settings.seed_time,
                 "trackers": row.settings.trackers,
+                "announce_all_tiers": row.settings.announce_all_tiers,
                 "dht": row.settings.dht,
                 "pex": row.settings.pex,
                 "web_seeds": row.settings.web_seeds,

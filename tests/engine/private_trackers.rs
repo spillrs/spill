@@ -222,3 +222,416 @@ async fn private_failover_discards_old_peers_and_contacts_and_stops_every_regist
         }
     }).await.expect("private tracker isolation, session accounting and stop responsiveness");
 }
+
+#[tokio::test]
+async fn announce_all_tiers_announces_one_working_tracker_per_tier_on_public_torrents_only() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        async fn serve_http(
+            listener: TcpListener,
+            label: &'static str,
+            fail: bool,
+            events: mpsc::UnboundedSender<(&'static str, String)>,
+        ) {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                let query = line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .split_once('?')
+                    .unwrap()
+                    .1;
+                let event = query
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("event="))
+                    .unwrap_or("none")
+                    .to_owned();
+                loop {
+                    line.clear();
+                    if socket.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let _ = events.send((label, event));
+                let body = if fail {
+                    b"d14:failure reason4:down12:min intervali60ee".as_slice()
+                } else {
+                    b"d8:intervali600e5:peers0:e".as_slice()
+                };
+                let mut socket = socket.into_inner();
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                let _ = socket.write_all(body).await;
+            }
+        }
+
+        let t0_dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let t0_ok = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let t1_ok = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let t1_backup = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let urls = [
+            t0_dead.local_addr().unwrap(),
+            t0_ok.local_addr().unwrap(),
+            t1_ok.local_addr().unwrap(),
+            t1_backup.local_addr().unwrap(),
+        ]
+        .map(|addr| format!("http://{addr}/announce"));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let servers = [
+            tokio::spawn(serve_http(t0_dead, "t0_dead", true, tx.clone())),
+            tokio::spawn(serve_http(t0_ok, "t0_ok", false, tx.clone())),
+            tokio::spawn(serve_http(t1_ok, "t1_ok", false, tx.clone())),
+            tokio::spawn(serve_http(t1_backup, "t1_backup", false, tx.clone())),
+        ];
+
+        let bstr = |s: &str| format!("{}:{s}", s.len());
+        let tiers = format!(
+            "ll{}{}el{}{}ee",
+            bstr(&urls[0]),
+            bstr(&urls[1]),
+            bstr(&urls[2]),
+            bstr(&urls[3])
+        );
+        let pub_info = [
+            b"d6:lengthi3e4:name1:x12:piece lengthi3e6:pieces20:".as_slice(),
+            &Sha1::digest(b"abc"),
+            b"e",
+        ]
+        .concat();
+        let pub_bytes = [
+            b"d13:announce-list".as_slice(),
+            tiers.as_bytes(),
+            b"4:info",
+            &pub_info,
+            b"e",
+        ]
+        .concat();
+        let meta = spill::engine::parse_owned(&pub_bytes).unwrap();
+        let root = Temp::new();
+        std::fs::write(root.0.join("x"), b"abc").unwrap();
+        let session = Session::bind(
+            NetworkOptions {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                allow_local_network: true,
+                ..Default::default()
+            },
+            Limits::default(),
+        )
+        .await
+        .unwrap();
+        let mut opts = TorrentOptions::new(
+            TorrentSource::Metainfo(meta),
+            Destination::Adopt(root.0.clone()),
+        );
+        opts.diagnostics = true;
+        opts.settings = TorrentSettings {
+            trackers: true,
+            announce_all_tiers: true,
+            dht: false,
+            pex: false,
+            web_seeds: false,
+            ..Default::default()
+        };
+        let mut handle = session.admit(opts).unwrap();
+        handle.wait_complete().await.unwrap();
+        let mut started = Vec::new();
+        while started.len() < 3 {
+            started.push(rx.recv().await.unwrap());
+        }
+        assert!(started.contains(&("t0_dead", "started".into())));
+        assert!(started.contains(&("t0_ok", "started".into())));
+        assert!(started.contains(&("t1_ok", "started".into())));
+        assert!(!started.iter().any(|(name, _)| *name == "t1_backup"));
+
+        loop {
+            let snapshot = handle.snapshot();
+            let trackers = &snapshot.diagnostics.as_ref().unwrap().trackers;
+            let active: Vec<_> = trackers
+                .iter()
+                .filter(|t| t.active && t.state == "Success")
+                .map(|t| t.tier)
+                .collect();
+            if active == [0, 1] {
+                break;
+            }
+            assert!(handle.changed().await);
+        }
+        handle.stop().await.unwrap();
+        let mut stopped = vec![rx.recv().await.unwrap(), rx.recv().await.unwrap()];
+        stopped.sort();
+        assert_eq!(
+            stopped,
+            [("t0_ok", "stopped".into()), ("t1_ok", "stopped".into())]
+        );
+
+        // Private torrents ignore announce_all_tiers and stay single-tracker.
+        let priv_info = [
+            b"d6:lengthi3e4:name1:x12:piece lengthi3e6:pieces20:".as_slice(),
+            &Sha1::digest(b"abc"),
+            b"7:privatei1ee",
+        ]
+        .concat();
+        let priv_tiers = format!("ll{}el{}ee", bstr(&urls[1]), bstr(&urls[2]));
+        let priv_bytes = [
+            b"d13:announce-list".as_slice(),
+            priv_tiers.as_bytes(),
+            b"4:info",
+            &priv_info,
+            b"e",
+        ]
+        .concat();
+        let priv_meta = spill::engine::parse_owned(&priv_bytes).unwrap();
+        let mut priv_opts = TorrentOptions::new(
+            TorrentSource::Metainfo(priv_meta),
+            Destination::Adopt(root.0.clone()),
+        );
+        priv_opts.settings = TorrentSettings {
+            trackers: true,
+            announce_all_tiers: true,
+            dht: false,
+            pex: false,
+            web_seeds: false,
+            ..Default::default()
+        };
+        let priv_handle = session.admit(priv_opts).unwrap();
+        assert_eq!(rx.recv().await.unwrap(), ("t0_ok", "started".into()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), rx.recv())
+                .await
+                .is_err()
+        );
+        priv_handle.stop().await.unwrap();
+        assert_eq!(rx.recv().await.unwrap(), ("t0_ok", "stopped".into()));
+
+        session.shutdown().await.unwrap();
+        for server in servers {
+            server.abort();
+        }
+    })
+    .await
+    .expect("announce_all_tiers per-tier public announces and private isolation");
+}
+
+#[tokio::test]
+async fn announce_all_tiers_delivers_completed_to_staggered_tiers_before_until_complete_exits() {
+    use spill::engine::torrent::RunPolicy;
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let seed_root = Temp::new();
+        std::fs::write(seed_root.0.join("x"), b"abc").unwrap();
+
+        let fast_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let urls = [
+            fast_listener.local_addr().unwrap(),
+            slow_listener.local_addr().unwrap(),
+        ]
+        .map(|addr| format!("http://{addr}/announce"));
+        let bstr = |s: &str| format!("{}:{s}", s.len());
+        let tiers = format!("ll{}el{}ee", bstr(&urls[0]), bstr(&urls[1]));
+        let info = [
+            b"d6:lengthi3e4:name1:x12:piece lengthi3e6:pieces20:".as_slice(),
+            &Sha1::digest(b"abc"),
+            b"e",
+        ]
+        .concat();
+        let bytes = [
+            b"d13:announce-list".as_slice(),
+            tiers.as_bytes(),
+            b"4:info",
+            &info,
+            b"e",
+        ]
+        .concat();
+        let meta = spill::engine::parse_owned(&bytes).unwrap();
+
+        let seed = Session::bind(
+            NetworkOptions {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                allow_local_network: true,
+                ..Default::default()
+            },
+            Limits::default(),
+        )
+        .await
+        .unwrap();
+        let mut seed_opts = TorrentOptions::new(
+            TorrentSource::Metainfo(meta.clone()),
+            Destination::Adopt(seed_root.0.clone()),
+        );
+        seed_opts.settings = TorrentSettings {
+            trackers: false,
+            dht: false,
+            pex: false,
+            web_seeds: false,
+            ..Default::default()
+        };
+        seed.admit(seed_opts)
+            .unwrap()
+            .wait_complete()
+            .await
+            .unwrap();
+        let peer_compact = match seed.local_addr() {
+            std::net::SocketAddr::V4(addr) => {
+                let mut out = addr.ip().octets().to_vec();
+                out.extend_from_slice(&addr.port().to_be_bytes());
+                out
+            }
+            _ => unreachable!(),
+        };
+
+        let fast_completed = Arc::new(Notify::new());
+        let fast_events = Arc::new(Mutex::new(Vec::new()));
+        let slow_events = Arc::new(Mutex::new(Vec::new()));
+
+        let fast_done = fast_completed.clone();
+        let fast_log = fast_events.clone();
+        let fast_server = tokio::spawn(async move {
+            loop {
+                let (socket, _) = fast_listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                let query = line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .split_once('?')
+                    .unwrap()
+                    .1;
+                let event = query
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("event="))
+                    .unwrap_or("none")
+                    .to_owned();
+                loop {
+                    line.clear();
+                    if socket.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                fast_log.lock().unwrap().push(event.clone());
+                let body = if event == "started" {
+                    [b"d8:intervali600e5:peers6:".as_slice(), &peer_compact, b"e"].concat()
+                } else {
+                    b"d8:intervali600e5:peers0:e".to_vec()
+                };
+                let mut socket = socket.into_inner();
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                let _ = socket.write_all(&body).await;
+                if event == "completed" {
+                    // Hold briefly so the client processes fast's completed reply before slow's started finishes.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    fast_done.notify_one();
+                }
+            }
+        });
+
+        let slow_wait = fast_completed.clone();
+        let slow_log = slow_events.clone();
+        let slow_server = tokio::spawn(async move {
+            loop {
+                let (socket, _) = slow_listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                let query = line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .split_once('?')
+                    .unwrap()
+                    .1;
+                let event = query
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("event="))
+                    .unwrap_or("none")
+                    .to_owned();
+                loop {
+                    line.clear();
+                    if socket.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                if event == "started" {
+                    // Delay started reply until after fast has already delivered completed.
+                    slow_wait.notified().await;
+                }
+                slow_log.lock().unwrap().push(event);
+                let body = b"d8:intervali600e5:peers0:e";
+                let mut socket = socket.into_inner();
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                let _ = socket.write_all(body).await;
+            }
+        });
+
+        let dl_root = Temp::new();
+        let downloader = Session::bind(
+            NetworkOptions {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                allow_local_network: true,
+                ..Default::default()
+            },
+            Limits::default(),
+        )
+        .await
+        .unwrap();
+        let mut dl_opts = TorrentOptions::new(
+            TorrentSource::Metainfo(meta),
+            Destination::Create(dl_root.0.clone()),
+        );
+        dl_opts.run = RunPolicy::UntilComplete;
+        dl_opts.settings = TorrentSettings {
+            trackers: true,
+            announce_all_tiers: true,
+            dht: false,
+            pex: false,
+            web_seeds: false,
+            ..Default::default()
+        };
+        let handle = downloader.admit(dl_opts).unwrap();
+        handle.join().await.unwrap();
+        assert_eq!(std::fs::read(dl_root.0.join("x")).unwrap(), b"abc");
+        assert_eq!(
+            fast_events.lock().unwrap().as_slice(),
+            ["started", "completed", "stopped"]
+        );
+        assert_eq!(
+            slow_events.lock().unwrap().as_slice(),
+            ["started", "completed", "stopped"]
+        );
+
+        downloader.shutdown().await.unwrap();
+        seed.shutdown().await.unwrap();
+        fast_server.abort();
+        slow_server.abort();
+    })
+    .await
+    .expect("staggered tiers both receive completed before UntilComplete exits");
+}

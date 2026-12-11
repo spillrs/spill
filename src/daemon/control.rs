@@ -314,6 +314,7 @@ impl Control {
                         if meta.is_private() {
                             settings.dht = false;
                             settings.pex = false;
+                            settings.announce_all_tiers = false;
                         }
                         let identity = meta.info_hash();
                         parsed = Some(Arc::new(meta));
@@ -620,10 +621,17 @@ fn magnet_selection(
 
 fn validate_settings(row: &Row, settings: &Settings) -> Result<(), Error> {
     settings.validate()?;
-    if row.parsed.as_ref().is_some_and(|meta| meta.is_private()) && (settings.dht || settings.pex) {
-        return Err(Error::Invalid(
-            "DHT and PEX are disabled for private torrents".into(),
-        ));
+    if row.parsed.as_ref().is_some_and(|meta| meta.is_private()) {
+        if settings.dht || settings.pex {
+            return Err(Error::Invalid(
+                "DHT and PEX are disabled for private torrents".into(),
+            ));
+        }
+        if settings.announce_all_tiers {
+            return Err(Error::Invalid(
+                "announce_all_tiers is disabled for private torrents".into(),
+            ));
+        }
     }
     if !settings.file_priorities.is_empty() {
         let meta = row

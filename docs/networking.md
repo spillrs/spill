@@ -138,13 +138,16 @@ against bundled Mozilla roots, not the OS trust store; this also applies to
   retained tracker list has no empty duplicate tiers.
   `.torrent` tiers retain their listed order without shuffling. For public torrents,
   UDP is preferred over an earlier HTTP(S) tracker on the same hostname, even across tiers.
-- Public torrents use sequential fallback: try the next in the tier, then the
-  next tier, on failure. Failed trackers move to the back of their tier.
+- Public torrents use sequential fallback by default: try the next in the tier,
+  then the next tier, on failure. Failed trackers move to the back of their tier.
   When a failed tracker's backoff expires, its retry can run alongside the next
   eligible working tracker, so the retry's timeout does not delay that tracker.
   Each tracker has at most one exchange in flight. Selection starts from the
   beginning again; a working tracker that is not due blocks lower-priority
-  trackers. This is not an announce-to-all-tiers or all-trackers policy.
+  trackers. Set `announce_all_tiers = true` (per torrent or in `[defaults]`) to
+  announce to one working tracker per tier independently on public torrents,
+  keeping UDP-over-HTTP preference within each tier. Private torrents always
+  ignore `announce_all_tiers`.
 - Private torrents keep one selected URL, switching only after failure and never
   retrying preferred URLs alongside a working fallback. Switching disconnects all
   peers, cancels pending dials and discards old contacts before another URL is used.

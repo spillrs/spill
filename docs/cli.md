@@ -133,7 +133,7 @@ Keys are the [`[defaults]` keys](configuration.md#torrent-defaults-defaults)
 spill set ID download_limit=2MiB upload_limit=512KiB
 spill set ID download_limit=1048576 upload_limit=524288
 spill set ID seed_ratio=2 seed_time=24h
-spill set ID trackers=true dht=false pex=false web_seeds=true
+spill set ID trackers=true announce_all_tiers=true dht=false pex=false web_seeds=true
 spill set ID 'file_priorities={"1":"skip","0":"high"}'
 spill set ID 'file_priorities=["high","skip","normal"]'
 spill set ID 'file_priorities=[]'      # back to all files
@@ -149,7 +149,7 @@ spill set ID 'file_priorities=[]'      # back to all files
   in `spill files` order (including padding files, which must be `"skip"`).
   Explicit file priorities need metadata, so wait for a magnet to resolve first.
   For large multi-file torrents, the web UI's Files tab or magnet `so=` is also convenient.
-- `dht` and `pex` cannot be enabled on private torrents.
+- `dht`, `pex`, and `announce_all_tiers` cannot be enabled on private torrents.
 
 ## Exit codes
 

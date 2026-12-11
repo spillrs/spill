@@ -155,7 +155,7 @@ pub enum Operation {
     Get { id: String },
     /// Change per-torrent settings using KEY=VALUE (JSON, or human rate/duration units).
     #[command(
-        after_help = "Keys:\n  download_limit=<bytes/s>   Download cap, e.g. 2MiB, 500K, 1048576 (0 = unlimited)\n  upload_limit=<bytes/s>     Upload cap, e.g. 1MiB, 500K, 1048576 (0 = unlimited)\n  seed_ratio=<f64>           Stop seeding at upload/size ratio (0 = off)\n  seed_time=<duration>       Stop seeding after active time, e.g. 24h, 7d, 86400 (0 = off)\n  file_priorities=<arr|obj>  [\"skip\",\"normal\",\"high\"] or {\"0\":\"skip\"}\n  trackers=<bool>            Allow tracker announces\n  dht=<bool>                 Allow DHT and local discovery\n  pex=<bool>                 Allow peer exchange\n  web_seeds=<bool>           Allow HTTP(S) web seeds"
+        after_help = "Keys:\n  download_limit=<bytes/s>   Download cap, e.g. 2MiB, 500K, 1048576 (0 = unlimited)\n  upload_limit=<bytes/s>     Upload cap, e.g. 1MiB, 500K, 1048576 (0 = unlimited)\n  seed_ratio=<f64>           Stop seeding at upload/size ratio (0 = off)\n  seed_time=<duration>       Stop seeding after active time, e.g. 24h, 7d, 86400 (0 = off)\n  file_priorities=<arr|obj>  [\"skip\",\"normal\",\"high\"] or {\"0\":\"skip\"}\n  trackers=<bool>            Allow tracker announces\n  announce_all_tiers=<bool>  Announce to one working tracker per tier (public torrents)\n  dht=<bool>                 Allow DHT and local discovery\n  pex=<bool>                 Allow peer exchange\n  web_seeds=<bool>           Allow HTTP(S) web seeds"
     )]
     Set {
         id: String,

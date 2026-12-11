@@ -113,6 +113,7 @@ impl crate::engine::torrent::Network {
                         port: self.advertised_port.clone(),
                         left: 16 * 1024,
                         private: false,
+                        announce_all_tiers: settings.announce_all_tiers,
                         allow_local_network: self.allow_local_network,
                         client: self.tracker_http.clone(),
                         udp: self.tracker_udp.clone(),

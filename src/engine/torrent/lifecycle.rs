@@ -167,6 +167,7 @@ pub(super) async fn run(
     if meta.is_private() {
         options.settings.dht = false;
         options.settings.pex = false;
+        options.settings.announce_all_tiers = false;
     }
     let peer_id = match resources.metadata.peer_id {
         Some(peer_id) => peer_id,

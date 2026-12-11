@@ -12,6 +12,9 @@ pub struct TorrentSettings {
     /// when present, otherwise every non-padding file at normal priority.
     pub file_priorities: Vec<FilePriority>,
     pub trackers: bool,
+    /// Announce to one working tracker per tier on public torrents instead of
+    /// stopping at the first working tier. Ignored for private torrents.
+    pub announce_all_tiers: bool,
     /// Enable DHT and, when the session permits it, local service discovery.
     pub dht: bool,
     pub pex: bool,
@@ -24,6 +27,7 @@ impl Default for TorrentSettings {
             upload_limit: 0,
             file_priorities: Vec::new(),
             trackers: true,
+            announce_all_tiers: false,
             dht: true,
             pex: true,
             web_seeds: true,

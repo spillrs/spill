@@ -6,6 +6,7 @@ use crate::protocol::{
     tracker::{http, udp},
 };
 use std::{
+    collections::BTreeSet,
     future::Future,
     io,
     net::{Ipv4Addr, SocketAddr},
@@ -101,6 +102,7 @@ pub(in crate::engine) struct AnnounceOptions {
     pub(in crate::engine) port: tokio::sync::watch::Receiver<u16>,
     pub(in crate::engine) left: u64,
     pub(in crate::engine) private: bool,
+    pub(in crate::engine) announce_all_tiers: bool,
     pub(in crate::engine) allow_local_network: bool,
     pub(in crate::engine) client: reqwest::Client,
     pub(in crate::engine) udp: crate::engine::session::udp::Transport,
@@ -110,6 +112,7 @@ pub(in crate::engine) struct AnnounceOptions {
 pub(in crate::engine) struct Announcer {
     trackers: Vec<Tracker>,
     private: bool,
+    announce_all_tiers: bool,
     selected: usize,
     pub(in crate::engine) hash: [u8; 20],
     peer: [u8; 20],
@@ -121,6 +124,8 @@ pub(in crate::engine) struct Announcer {
     udp: crate::engine::session::udp::Transport,
     completed_pending: bool,
     completed_acknowledged: bool,
+    completed_pending_tiers: BTreeSet<usize>,
+    completed_delivered_any: bool,
     checkpoint: Arc<dyn Fn(bool) -> io::Result<()> + Send + Sync>,
     // A select! cancellation must not abandon an in-progress acknowledgement.
     checkpoint_job: Option<(bool, tokio::task::JoinHandle<io::Result<()>>)>,
@@ -136,6 +141,7 @@ impl Announcer {
             port,
             left,
             private,
+            announce_all_tiers,
             allow_local_network,
             client,
             udp,
@@ -199,6 +205,7 @@ impl Announcer {
         if parsed.is_empty() {
             return Ok(None);
         }
+        let announce_all_tiers = announce_all_tiers && !private;
         // Private URLs can have different authorization even on the same host.
         if !private {
             for i in 0..parsed.len() {
@@ -208,18 +215,31 @@ impl Announcer {
                 if url.scheme() != "udp" {
                     continue;
                 }
+                let tier = parsed[i].status.tier;
                 if let Some(j) = (0..i).find(|&j| {
-                    parsed[j].url.as_ref().is_some_and(|other| {
-                        other.scheme() != "udp" && other.host_str() == url.host_str()
-                    })
+                    (!announce_all_tiers || parsed[j].status.tier == tier)
+                        && parsed[j].url.as_ref().is_some_and(|other| {
+                            other.scheme() != "udp" && other.host_str() == url.host_str()
+                        })
                 }) {
                     parsed.swap(i, j);
                 }
             }
         }
+        let completed_pending = completed_announce == Some(false);
+        let completed_pending_tiers = if completed_pending && announce_all_tiers {
+            parsed
+                .iter()
+                .filter(|t| !t.disabled)
+                .map(|t| t.status.tier)
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         Ok(Some(Self {
             trackers: parsed,
             private,
+            announce_all_tiers,
             selected: 0,
             hash,
             peer,
@@ -235,8 +255,10 @@ impl Announcer {
             allow_local_network,
             client,
             udp,
-            completed_pending: completed_announce == Some(false),
+            completed_pending,
             completed_acknowledged: completed_announce == Some(true),
+            completed_pending_tiers,
+            completed_delivered_any: false,
             checkpoint,
             checkpoint_job: None,
         }))
@@ -251,12 +273,23 @@ impl Announcer {
             self.reannounce();
         }
     }
+    fn active_tiers(&self) -> BTreeSet<usize> {
+        self.trackers
+            .iter()
+            .filter(|t| !t.disabled)
+            .map(|t| t.status.tier)
+            .collect()
+    }
     pub(in crate::engine) async fn request(&mut self, event: AnnounceEvent) -> io::Result<()> {
         match event {
             AnnounceEvent::Completed if !self.completed_pending && !self.completed_acknowledged => {
                 self.start_checkpoint(false);
                 self.acknowledge().await?;
                 self.completed_pending = true;
+                self.completed_delivered_any = false;
+                if self.announce_all_tiers {
+                    self.completed_pending_tiers = self.active_tiers();
+                }
             }
             AnnounceEvent::Completed => return Ok(()),
             AnnounceEvent::Started | AnnounceEvent::Paused => {}
@@ -285,6 +318,7 @@ impl Announcer {
         if self.join_checkpoint().await? == Some(true) {
             self.completed_pending = false;
             self.completed_acknowledged = true;
+            self.completed_pending_tiers.clear();
         }
         Ok(())
     }
@@ -310,13 +344,21 @@ impl Announcer {
             };
         }
         let mut earliest = None;
+        let mut done_tier = None;
         for tracker in self.trackers.iter().filter(|t| !t.disabled) {
+            if self.announce_all_tiers && done_tier == Some(tracker.status.tier) {
+                continue;
+            }
             if tracker.pending.is_none() {
                 let due = tracker.next_announce.max(tracker.next_allowed);
                 earliest = Some(earliest.map_or(due, |at: Instant| at.min(due)));
             }
             if tracker.fails == 0 {
-                break;
+                if self.announce_all_tiers {
+                    done_tier = Some(tracker.status.tier);
+                } else {
+                    break;
+                }
             }
         }
         earliest.unwrap_or_else(|| Instant::now() + Duration::from_secs(60))
@@ -328,21 +370,43 @@ impl Announcer {
             .sum()
     }
     pub(in crate::engine) fn snapshots(&self) -> Vec<TrackerStatus> {
-        let selected = if self.private {
-            self.selected
+        let mut active = vec![false; self.trackers.len()];
+        if self.private {
+            active[self.selected] = true;
+        } else if self.announce_all_tiers {
+            let mut tier_start = 0;
+            while tier_start < self.trackers.len() {
+                let tier = self.trackers[tier_start].status.tier;
+                let mut tier_end = tier_start + 1;
+                while tier_end < self.trackers.len() && self.trackers[tier_end].status.tier == tier
+                {
+                    tier_end += 1;
+                }
+                let slice = &self.trackers[tier_start..tier_end];
+                if let Some(offset) = slice
+                    .iter()
+                    .position(|tracker| !tracker.disabled && tracker.fails == 0)
+                    .or_else(|| slice.iter().position(|tracker| !tracker.disabled))
+                {
+                    active[tier_start + offset] = true;
+                }
+                tier_start = tier_end;
+            }
         } else {
-            self.trackers
+            let selected = self
+                .trackers
                 .iter()
                 .position(|tracker| !tracker.disabled && tracker.fails == 0)
                 .or_else(|| self.trackers.iter().position(|tracker| !tracker.disabled))
-                .unwrap_or(0)
-        };
+                .unwrap_or(0);
+            active[selected] = true;
+        }
         self.trackers
             .iter()
             .enumerate()
             .map(|(index, t)| {
                 let mut status = t.status.clone();
-                status.active = index == selected;
+                status.active = active[index];
                 status.last_reply_ago_ms = t.last_reply.map(|at| at.elapsed().as_millis() as u64);
                 status.next_announce_ms = (!t.disabled).then(|| {
                     t.next_announce
@@ -423,13 +487,20 @@ impl Announcer {
         self.acknowledge().await?;
         loop {
             let now = Instant::now();
+            let mut done_tier = None;
             for index in 0..self.trackers.len() {
                 let tracker = &self.trackers[index];
-                if tracker.disabled || (self.private && index != self.selected) {
+                let tier = tracker.status.tier;
+                if tracker.disabled
+                    || (self.private && index != self.selected)
+                    || (self.announce_all_tiers && done_tier == Some(tier))
+                {
                     continue;
                 }
                 let working = tracker.fails == 0;
-                let completing = self.completion_pending() && working;
+                let tier_completing = self.completion_pending()
+                    && (!self.announce_all_tiers || self.completed_pending_tiers.contains(&tier));
+                let completing = tier_completing && working;
                 if tracker.pending.is_none()
                     && (completing || now + Duration::from_secs(1) >= tracker.next_announce)
                     && (completing || now >= tracker.next_allowed)
@@ -439,14 +510,17 @@ impl Announcer {
                     } else if tracker.restart {
                         Some(AnnounceEvent::Started)
                     } else {
-                        self.completed_pending.then_some(AnnounceEvent::Completed)
+                        tier_completing.then_some(AnnounceEvent::Completed)
                     };
                     let exchange = self.exchange(tracker, event);
                     self.trackers[index].pending = Some((event, exchange));
                 }
                 // A known failure must not hold up the next working tracker.
-                if working || self.private {
+                if self.private || (working && !self.announce_all_tiers) {
                     break;
+                }
+                if working {
+                    done_tier = Some(tier);
                 }
             }
             let due = self.next_due();
@@ -503,9 +577,22 @@ impl Announcer {
                         Instant::now() + reply.interval
                     };
                     tracker.fails = 0;
+                    let completed_tier = tracker.status.tier;
                     if matches!(sent_event, Some(AnnounceEvent::Completed)) {
-                        self.start_checkpoint(true);
-                        self.acknowledge().await?;
+                        if self.announce_all_tiers {
+                            self.completed_pending_tiers.remove(&completed_tier);
+                            self.completed_delivered_any = true;
+                            let remaining = self.active_tiers();
+                            self.completed_pending_tiers
+                                .retain(|tier| remaining.contains(tier));
+                            if self.completed_pending_tiers.is_empty() {
+                                self.start_checkpoint(true);
+                                self.acknowledge().await?;
+                            }
+                        } else {
+                            self.start_checkpoint(true);
+                            self.acknowledge().await?;
+                        }
                     }
                     return Ok(Event::Peers(reply.peers));
                 }
@@ -557,6 +644,18 @@ impl Announcer {
                             end += 1;
                         }
                         self.trackers.insert(end, failed);
+                        if self.announce_all_tiers
+                            && self.completed_pending
+                            && self.completed_delivered_any
+                        {
+                            let remaining = self.active_tiers();
+                            self.completed_pending_tiers
+                                .retain(|tier| remaining.contains(tier));
+                            if self.completed_pending_tiers.is_empty() {
+                                self.start_checkpoint(true);
+                                self.acknowledge().await?;
+                            }
+                        }
                     }
                     return Ok(Event::StatusChanged);
                 }

@@ -104,6 +104,40 @@ async fn client_commands_are_top_level_without_a_ctl_alias() {
         client(&daemon, &["files", id]).await["files"][0]["path"],
         "x"
     );
+    let exported_json = client(&daemon, &["export", id]).await;
+    assert_eq!(exported_json["id"], id);
+    let exported_raw = Command::new(BIN)
+        .arg("--socket")
+        .arg(&daemon.socket)
+        .args(["export", id])
+        .output()
+        .await
+        .unwrap();
+    assert!(exported_raw.status.success());
+    assert_eq!(exported_raw.stdout, std::fs::read(&torrent).unwrap());
+    let exported_file = root.0.join("exported.torrent");
+    let write_out = Command::new(BIN)
+        .arg("--socket")
+        .arg(&daemon.socket)
+        .args(["export", id, "-o"])
+        .arg(&exported_file)
+        .output()
+        .await
+        .unwrap();
+    assert!(write_out.status.success());
+    assert_eq!(
+        std::fs::read(&exported_file).unwrap(),
+        std::fs::read(&torrent).unwrap()
+    );
+    let overwrite = Command::new(BIN)
+        .arg("--socket")
+        .arg(&daemon.socket)
+        .args(["export", id, "-o"])
+        .arg(&exported_file)
+        .output()
+        .await
+        .unwrap();
+    assert!(!overwrite.status.success());
     for command in ["list", "status"] {
         assert_eq!(client(&daemon, &[command]).await["torrents"][0]["id"], id);
     }

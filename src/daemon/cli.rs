@@ -171,6 +171,13 @@ pub enum Operation {
     Status,
     /// List files and priorities in torrent order.
     Files { id: String },
+    /// Export a torrent's stored .torrent metainfo bytes.
+    Export {
+        id: String,
+        /// Write raw .torrent bytes to a new file instead of stdout.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// Show daemon health, listeners, inbound peers, port mapping, and admission state.
     Health,
     /// Print the recent daemon debug.log (use -f to follow).
@@ -1044,6 +1051,57 @@ async fn run_logs(socket: &Path, follow: bool, json: bool) -> Result<(), Error> 
     }
 }
 
+async fn run_export(
+    socket: &Path,
+    id: String,
+    output: Option<PathBuf>,
+    json: bool,
+) -> Result<(), Error> {
+    if let Some(path) = &output {
+        crate::create::vacant(path).map_err(|e| Error::Remote(1, e.to_string()))?;
+    }
+    let response = query(socket, &Request::Export { id }).await?;
+    if response.code != 0 {
+        return Err(Error::Remote(
+            response.code,
+            response.error.unwrap_or_default(),
+        ));
+    }
+    if output.is_none() && json {
+        println!("{}", serde_json::to_string_pretty(&response.data).unwrap());
+        return Ok(());
+    }
+    use base64::Engine;
+    let encoded = response.data["metainfo"]
+        .as_str()
+        .ok_or_else(|| Error::Transport("invalid export response: missing metainfo".into()))?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|e| Error::Transport(format!("invalid export response: {e}")))?;
+    if let Some(path) = output {
+        crate::create::publish(&path, &bytes).map_err(|e| Error::Remote(1, e.to_string()))?;
+        let id = response.data["id"].as_str().unwrap_or("");
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "id": id,
+                    "output": path,
+                }))
+                .unwrap()
+            );
+        } else {
+            println!("Exported {} ({id})", path.display());
+        }
+    } else {
+        use std::io::Write;
+        io::stdout()
+            .write_all(&bytes)
+            .map_err(|e| Error::Remote(1, e.to_string()))?;
+    }
+    Ok(())
+}
+
 pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Result<(), Error> {
     let socket = socket
         .or_else(|| {
@@ -1131,6 +1189,9 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
         }
         Operation::Wait { ids, timeout } => {
             return run_wait(&socket, ids, timeout, json).await;
+        }
+        Operation::Export { id, output } => {
+            return run_export(&socket, id, output, json).await;
         }
         Operation::Logs { follow } => {
             return run_logs(&socket, follow, json).await;

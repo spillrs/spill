@@ -152,7 +152,7 @@ pub fn run(args: &Arguments, json: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn vacant(path: &Path) -> io::Result<()> {
+pub(crate) fn vacant(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -163,7 +163,7 @@ fn vacant(path: &Path) -> io::Result<()> {
     }
 }
 
-fn publish(output: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn publish(output: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut random = [0; 8];
     getrandom::fill(&mut random).map_err(io::Error::other)?;
     let temporary = output.with_file_name(format!(

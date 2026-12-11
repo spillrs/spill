@@ -90,6 +90,9 @@ pub enum Request {
     Files {
         id: String,
     },
+    Export {
+        id: String,
+    },
     Health,
     SetBandwidth {
         download_limit: Option<u64>,
@@ -454,6 +457,20 @@ impl Control {
                     updated?
                 };
                 Ok(serde_json::to_value(settings)?)
+            }
+            Request::Export { id } => {
+                use base64::Engine;
+                let row = find(&supervisor.db, &id)?;
+                let meta = row
+                    .parsed
+                    .as_deref()
+                    .ok_or_else(|| Error::Invalid("metadata is not available".into()))?;
+                let encoded = base64::engine::general_purpose::STANDARD.encode(meta.source_bytes());
+                Ok(json!({
+                    "id": row.id,
+                    "name": String::from_utf8_lossy(meta.name()),
+                    "metainfo": encoded,
+                }))
             }
             Request::Files { id } => {
                 let row = find(&supervisor.db, &id)?;

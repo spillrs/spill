@@ -1,6 +1,6 @@
 [package]
 name = "spill"
-version = "0.8.3"
+version = "0.8.4"
 edition = "2024"
 publish = ["crates-io"]
 description = "A modern torrent client built in Rust"

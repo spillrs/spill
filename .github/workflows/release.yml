@@ -159,3 +159,21 @@ jobs:
     uses: ./.github/workflows/notify-website.yml
     secrets:
       WEBSITE_SYNC_TOKEN: ${{ secrets.WEBSITE_SYNC_TOKEN }}
+
+  notify-homebrew:
+    needs: [verify, release]
+    if: needs.verify.outputs.prerelease != 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Trigger Homebrew tap update
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "HOMEBREW_TAP_TOKEN secret is not configured" >&2
+            exit 1
+          fi
+          gh api --method POST repos/spillrs/homebrew-tap/dispatches \
+            -f event_type=update-spill \
+            -f "client_payload[tag]=$TAG"

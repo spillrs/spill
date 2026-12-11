@@ -324,6 +324,8 @@ pub(in crate::engine) struct Discovery {
     handle: Handle,
     pub(in crate::engine) hash: [u8; 20],
     port: tokio::sync::watch::Receiver<u16>,
+    contact_epoch: tokio::sync::watch::Receiver<u64>,
+    awaiting_contact: bool,
     due: Instant,
     pending: Option<Pin<Box<dyn Future<Output = io::Result<Lookup>> + Send>>>,
     peers: Option<tokio::sync::mpsc::Receiver<SocketAddr>>,
@@ -339,11 +341,14 @@ impl Discovery {
         hash: [u8; 20],
         port: tokio::sync::watch::Receiver<u16>,
     ) -> Self {
+        let contact_epoch = handle.contact_epoch.clone();
         Self {
             handle,
             hash,
             peers: None,
             port,
+            contact_epoch,
+            awaiting_contact: false,
             due: Instant::now(),
             pending: None,
             last_lookup: None,
@@ -378,7 +383,21 @@ impl Discovery {
     }
     async fn start(&mut self) {
         if self.pending.is_none() {
-            tokio::time::sleep_until(self.due).await;
+            if self.awaiting_contact {
+                tokio::select! {
+                    biased;
+                    result = self.contact_epoch.changed() => {
+                        if result.is_err() {
+                            tokio::time::sleep_until(self.due).await;
+                        }
+                    }
+                    _ = tokio::time::sleep_until(self.due) => {}
+                }
+                self.awaiting_contact = false;
+            } else {
+                tokio::time::sleep_until(self.due).await;
+            }
+            self.contact_epoch.borrow_and_update();
             let (sender, peers) = tokio::sync::mpsc::channel(self.handle.max_peers.max(1));
             self.peers = Some(peers);
             let (handle, hash, port) = (self.handle.clone(), self.hash, self.port.clone());
@@ -416,6 +435,9 @@ impl Discovery {
         self.peers = None;
         self.last_lookup = Some(Instant::now());
         self.last_error = result.as_ref().err().map(|e| format!("{:?}", e.kind()));
+        self.awaiting_contact = result
+            .as_ref()
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotConnected);
         (self.last_queried, self.last_announced, self.last_peers) = result
             .as_ref()
             .map(|r| (r.queried, r.announced, r.peers.len()))

@@ -194,3 +194,130 @@ async fn invalid_dht_capabilities_are_rejected_before_binding() {
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 }
+
+#[tokio::test]
+async fn empty_bootstrap_wakes_dht_lookup_when_verified_hint_arrives() {
+    use spill::protocol::bencode::{self, Node, Value};
+    use std::collections::BTreeMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpStream, UdpSocket};
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let root = Temp::new();
+        std::fs::write(root.0.join("x"), b"abc").unwrap();
+        let meta = spill::engine::parse_owned(&seed_metainfo("x", b"abc", None)).unwrap();
+        let key = meta.info_hash().wire_key();
+
+        let session = Session::bind(
+            NetworkOptions {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                allow_local_network: true,
+                dht: Some(DhtOptions {
+                    routers: Vec::new(),
+                    saved: None,
+                }),
+                ..Default::default()
+            },
+            Limits::default(),
+        )
+        .await
+        .unwrap();
+
+        let mut opts = TorrentOptions::new(
+            TorrentSource::Metainfo(meta),
+            Destination::Adopt(root.0.clone()),
+        );
+        opts.diagnostics = true;
+        opts.settings = TorrentSettings {
+            dht: true,
+            trackers: false,
+            pex: false,
+            web_seeds: false,
+            ..Default::default()
+        };
+        let mut handle = session.admit(opts).unwrap();
+        handle.wait_complete().await.unwrap();
+
+        // Wait until the initial lookup fails on the empty routing table and enters its 30s retry wait.
+        loop {
+            let snap = handle.snapshot();
+            if snap.diagnostics.as_ref().is_some_and(|d| {
+                d.dht
+                    .first()
+                    .is_some_and(|s| s.error.as_deref() == Some("NotConnected"))
+            }) {
+                break;
+            }
+            assert!(handle.changed().await);
+        }
+
+        // Mock DHT node answering ping, get_peers, and announce_peer.
+        let dht_node = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dht_port = dht_node.local_addr().unwrap().port();
+        let remote = tokio::spawn(async move {
+            let mut packet = [0; 4096];
+            loop {
+                let (len, from) = dht_node.recv_from(&mut packet).await.unwrap();
+                let doc = bencode::decode(&packet[..len], Default::default()).unwrap();
+                let Value::Bytes(tx) = doc.get(b"t").unwrap().value() else {
+                    unreachable!()
+                };
+                let Value::Bytes(method) = doc.get(b"q").unwrap().value() else {
+                    unreachable!()
+                };
+                let mut fields =
+                    BTreeMap::from([(b"id".as_slice(), Node::new(Value::Bytes(&[9; 20])))]);
+                if method == b"get_peers" {
+                    fields.insert(b"token", Node::new(Value::Bytes(b"token")));
+                    fields.insert(b"values", Node::new(Value::List(Vec::new())));
+                }
+                let reply = Node::new(Value::Dictionary(BTreeMap::from([
+                    (b"r".as_slice(), Node::new(Value::Dictionary(fields))),
+                    (b"t", Node::new(Value::Bytes(tx))),
+                    (b"y", Node::new(Value::Bytes(b"r"))),
+                ])));
+                let encoded = bencode::encode(&reply, Default::default()).unwrap();
+                dht_node.send_to(&encoded, from).await.unwrap();
+            }
+        });
+
+        // Connect a peer and send a BEP 5 PORT hint pointing to the mock DHT node.
+        let mut peer = TcpStream::connect(session.local_addr()).await.unwrap();
+        let mut hello = [0u8; 68];
+        hello[0] = 19;
+        hello[1..20].copy_from_slice(b"BitTorrent protocol");
+        hello[27] = 0x01; // DHT bit
+        hello[28..48].copy_from_slice(&key);
+        hello[48..68].fill(0x55);
+        peer.write_all(&hello).await.unwrap();
+        let mut reply_hello = [0u8; 68];
+        peer.read_exact(&mut reply_hello).await.unwrap();
+        let mut port_msg = [0, 0, 0, 3, 9, 0, 0];
+        port_msg[5..7].copy_from_slice(&dht_port.to_be_bytes());
+        peer.write_all(&port_msg).await.unwrap();
+
+        // Must wake and announce well before the 30-second RETRY timer.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snap = handle.snapshot();
+                if snap
+                    .diagnostics
+                    .as_ref()
+                    .is_some_and(|d| d.dht.first().is_some_and(|s| s.announced > 0))
+                {
+                    break;
+                }
+                assert!(handle.changed().await);
+            }
+        })
+        .await
+        .expect("verified hint must wake sleeping DHT lookup before 30s retry");
+
+        drop(peer);
+        handle.stop().await.unwrap();
+        session.shutdown().await.unwrap();
+        remote.abort();
+    })
+    .await
+    .expect("empty bootstrap wakes lookup on verified hint");
+}

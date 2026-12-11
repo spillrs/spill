@@ -102,6 +102,7 @@ pub(in crate::engine) struct Node {
     routers: HashSet<SocketAddr>,
     hints: Vec<SocketAddr>,
     bootstrapped: [bool; 2],
+    contact_epoch: watch::Sender<u64>,
     bootstrap: Option<std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send>>>,
 }
 
@@ -132,6 +133,7 @@ impl Node {
         let (identities, observed) = watch::channel(std::array::from_fn(|family| {
             (identity[family].id, identity[family].address)
         }));
+        let (contact_epoch, contact_seen) = watch::channel(0u64);
         let now = Instant::now();
         let tokens = Tokens::new(now)?;
         let (sender, commands) = mpsc::channel(limits.command_queue);
@@ -141,6 +143,7 @@ impl Node {
             address,
             families: transport.families,
             identities: observed,
+            contact_epoch: contact_seen,
             lookups: Arc::new(Semaphore::new(limits.max_lookups)),
             lookup_queries: limits.max_lookup_queries,
             max_peers: crate::engine::profile::MAX_QUEUED,
@@ -191,6 +194,7 @@ impl Node {
                 routers: numeric_routers,
                 hints: Vec::new(),
                 bootstrapped: [false; 2],
+                contact_epoch,
                 bootstrap,
             },
             handle,
@@ -509,7 +513,12 @@ impl Node {
                     .expect("matched transaction");
                 self.observe_address(&message, address);
                 if !self.routers.contains(&address) {
-                    self.routing[family].heard(Contact { id, address }, true, Instant::now());
+                    let now = Instant::now();
+                    let had = self.routing[family].has_lookup_candidate(now);
+                    self.routing[family].heard(Contact { id, address }, true, now);
+                    if !had && self.routing[family].has_lookup_candidate(now) {
+                        self.contact_epoch.send_modify(|n| *n += 1);
+                    }
                 }
                 let nodes: Vec<_> = nodes
                     .as_ref()

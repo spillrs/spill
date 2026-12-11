@@ -245,6 +245,12 @@ impl Routing {
         contacts.truncate(K);
         contacts
     }
+    pub(in crate::engine) fn has_lookup_candidate(&self, now: Instant) -> bool {
+        self.buckets
+            .iter()
+            .flat_map(|b| &b.contacts)
+            .any(|c| c.reply.is_some() && c.state(now) != State::Bad)
+    }
     /// A lookup itself verifies liveness; previously verified questionable
     /// contacts remain usable at the 15-minute re-announce boundary.
     pub(in crate::engine) fn lookup_candidates(

@@ -241,7 +241,7 @@ impl PayloadPaths {
             if stored_name(&parent, path)?.as_deref() != Some(filename(path)) {
                 return Ok(None);
             }
-            let file = read_only_file(&parent, filename(path))?;
+            let file = read_only_file(&parent, filename(path), true)?;
             if check_file(&file, entry.length()).is_err() {
                 return Ok(None);
             }
@@ -251,7 +251,7 @@ impl PayloadPaths {
     }
     pub(super) fn open_seed_file(&self, root: &File, index: usize) -> io::Result<File> {
         let path = &self.paths[index];
-        read_only_file(&parent(root, path, false)?, filename(path))
+        read_only_file(&parent(root, path, false)?, filename(path), true)
     }
     pub(in crate::engine) fn finish_at(&self, payload: &File, index: u32) -> io::Result<()> {
         let path = self
@@ -279,7 +279,7 @@ impl PayloadPaths {
                 let Some(name) = stored_name(&parent, path)? else {
                     continue;
                 };
-                match read_only_file(&parent, &name) {
+                match read_only_file(&parent, &name, false) {
                     Ok(file) => {
                         super::lock(&file)?;
                         leases.push(file);
@@ -314,17 +314,13 @@ impl PayloadPaths {
         Ok(())
     }
 }
-fn read_only_file(parent: &File, name: &OsStr) -> io::Result<File> {
-    let file: File = rustix::fs::openat(
-        parent,
-        name,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::NONBLOCK
-            | rustix::fs::OFlags::CLOEXEC,
-        Mode::empty(),
-    )?
-    .into();
+fn read_only_file(parent: &File, name: &OsStr, follow_symlinks: bool) -> io::Result<File> {
+    let mut flags =
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC;
+    if !follow_symlinks {
+        flags |= rustix::fs::OFlags::NOFOLLOW;
+    }
+    let file: File = rustix::fs::openat(parent, name, flags, Mode::empty())?.into();
     check_file(&file, file.metadata()?.len())?;
     Ok(file)
 }

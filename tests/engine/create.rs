@@ -338,3 +338,109 @@ fn creation_cancels_joins_and_rejects_changed_payloads_without_modifying_them() 
         Value::Integer(_)
     ));
 }
+
+#[tokio::test]
+async fn leaf_symlinks_verify_and_seed_read_only_while_directories_and_writes_stay_confined() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let blobs = Temp::new();
+        let a_data = vec![0x41; 40_000];
+        let b_data = vec![0x42; 25_000];
+        let a_blob = blobs.0.join("blob-a");
+        let b_blob = blobs.0.join("blob-b");
+        std::fs::write(&a_blob, &a_data).unwrap();
+        std::fs::write(&b_blob, &b_data).unwrap();
+
+        let source = Temp::new();
+        let model = source.0.join("model");
+        std::fs::create_dir_all(model.join("sub")).unwrap();
+        symlink(&a_blob, model.join("a.bin")).unwrap();
+        symlink(&b_blob, model.join("sub/b.bin")).unwrap();
+
+        let created = create::create(
+            &model,
+            &Options {
+                piece_length: 1 << 15,
+                format: Format::Hybrid,
+                ..Default::default()
+            },
+            &mut |_, _| Ok(()),
+        )
+        .unwrap();
+        let meta = spill::engine::parse_owned(&created.metainfo).unwrap();
+
+        // Leaf file symlinks pass verify and adopt read-only via Destination::Open.
+        spill::engine::provisioning::verify(&source.0, &meta).unwrap();
+        let network = || NetworkOptions {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            allow_local_network: true,
+            ..Default::default()
+        };
+        let settings = TorrentSettings {
+            trackers: false,
+            dht: false,
+            pex: false,
+            web_seeds: false,
+            ..Default::default()
+        };
+        let seed = Session::bind(network(), Limits::default()).await.unwrap();
+        let mut seed_options = TorrentOptions::new(
+            TorrentSource::Metainfo(meta.clone()),
+            Destination::Open(source.0.clone()),
+        );
+        seed_options.settings = settings.clone();
+        let seed_handle = seed.admit(seed_options).unwrap();
+        seed_handle.wait_complete().await.unwrap();
+
+        let destination = Temp::new();
+        let downloader = Session::bind(network(), Limits::default()).await.unwrap();
+        let mut download = TorrentOptions::new(
+            TorrentSource::Metainfo(meta.clone()),
+            Destination::Create(destination.0.clone()),
+        );
+        download.settings = settings.clone();
+        download.initial_peers = vec![seed.local_addr()];
+        download.run = RunPolicy::UntilComplete;
+        let dl_handle = downloader.admit(download).unwrap();
+        dl_handle.join().await.unwrap();
+        dl_handle.wait_complete().await.unwrap();
+        assert_eq!(
+            std::fs::read(destination.0.join("model/a.bin")).unwrap(),
+            a_data
+        );
+        assert_eq!(
+            std::fs::read(destination.0.join("model/sub/b.bin")).unwrap(),
+            b_data
+        );
+        // Adopted read-only removal leaves symlinks and their targets untouched.
+        let recovery = seed_handle.recovery().unwrap();
+        assert!(recovery.binding.is_read_only());
+        seed.shutdown().await.unwrap();
+        downloader.shutdown().await.unwrap();
+        spill::engine::provisioning::remove(&source.0, &recovery.binding).unwrap();
+        assert_eq!(std::fs::read(&a_blob).unwrap(), a_data);
+
+        // Directory symlinks beneath root are still rejected.
+        let dir_symlink = Temp::new();
+        std::fs::create_dir(dir_symlink.0.join("model")).unwrap();
+        symlink(&a_blob, dir_symlink.0.join("model/a.bin")).unwrap();
+        symlink(model.join("sub"), dir_symlink.0.join("model/sub")).unwrap();
+        assert!(spill::engine::provisioning::verify(&dir_symlink.0, &meta).is_err());
+
+        // Partial symlinked folder fails Destination::Open without overwriting the target.
+        let partial = Temp::new();
+        std::fs::create_dir(partial.0.join("model")).unwrap();
+        symlink(&a_blob, partial.0.join("model/a.bin")).unwrap();
+        let reject = Session::bind(network(), Limits::default()).await.unwrap();
+        let mut partial_opts = TorrentOptions::new(
+            TorrentSource::Metainfo(meta),
+            Destination::Open(partial.0.clone()),
+        );
+        partial_opts.settings = settings;
+        let outcome = reject.admit(partial_opts).unwrap().outcome().await;
+        assert!(outcome.error.is_some());
+        assert_eq!(std::fs::read(&a_blob).unwrap(), a_data);
+        reject.shutdown().await.unwrap();
+    })
+    .await
+    .expect("leaf symlink read-only adoption and confinement");
+}

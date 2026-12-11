@@ -28,7 +28,8 @@ fn create_lock(root: &File) -> io::Result<Arc<Mutex<()>>> {
 /// `root` is the parent download directory. Paths use spill's normalized
 /// disk names, including the torrent root for multi-file layouts. Missing,
 /// incorrectly sized, partial (`.part`) or corrupt files fail verification;
-/// symlinks beneath `root` and non-regular files are rejected. Padding files
+/// directory symlinks beneath `root` and non-regular files are rejected, while
+/// leaf file symlinks to regular files are followed read-only. Padding files
 /// are not read. Hybrids with missing v2 layers are checked using SHA-1.
 ///
 /// This blocks and stops at the first failure. It does not use networking,

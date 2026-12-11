@@ -264,8 +264,9 @@ This is a complete-payload pass/fail check using the engine's existing
 verification. `--path` is the parent directory, as with `add --output`: directory
 torrents expect `DIR/NAME/`, single-file torrents `DIR/NAME`. Paths use spill's
 [normalized disk names](torrents.md#adding-torrents). Missing, wrong-size,
-corrupt or partial (`.part`) files fail; symlinks beneath `DIR` and non-regular
-files are rejected. The explicitly supplied root may be a symlink.
+corrupt or partial (`.part`) files fail; directory symlinks beneath `DIR` and
+non-regular files are rejected, while leaf file symlinks to regular files are
+followed read-only. The explicitly supplied root may be a symlink.
 
 V1, v2 and hybrid torrents are supported; hybrids without v2 layers use SHA-1.
 Padding files are not read. Metainfo must meet the engine's [limits](limits.md).

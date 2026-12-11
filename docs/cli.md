@@ -134,6 +134,9 @@ spill set ID download_limit=2MiB upload_limit=512KiB
 spill set ID download_limit=1048576 upload_limit=524288
 spill set ID seed_ratio=2 seed_time=24h
 spill set ID trackers=true announce_all_tiers=true dht=false pex=false web_seeds=true
+spill set ID 'tracker_tiers=["https://tracker.example/announce"]'
+spill set ID 'tracker_tiers=[["https://a/announce"],["https://b/announce"]]'
+spill set ID tracker_tiers=null        # back to metainfo/magnet trackers
 spill set ID 'file_priorities={"1":"skip","0":"high"}'
 spill set ID 'file_priorities=["high","skip","normal"]'
 spill set ID 'file_priorities=[]'      # back to all files
@@ -149,6 +152,7 @@ spill set ID 'file_priorities=[]'      # back to all files
   in `spill files` order (including padding files, which must be `"skip"`).
   Explicit file priorities need metadata, so wait for a magnet to resolve first.
   For large multi-file torrents, the web UI's Files tab or magnet `so=` is also convenient.
+- `tracker_tiers` overrides the torrent's BEP 12 tracker list (`[[url,...],...]`, or a flat `[url,...]` shorthand with one tier per URL). Pass `null` to restore the metainfo or magnet's built-in trackers, or `[]` to clear them. Non-summary `get`/`list` JSON includes effective `tracker_tiers` even while paused or queued.
 - `dht`, `pex`, and `announce_all_tiers` cannot be enabled on private torrents.
 
 ## Exit codes

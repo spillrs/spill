@@ -211,6 +211,7 @@ saved across daemon restarts.
 | `seed_time` | `0` | Pause after this many seconds of active seeding (at most 10 years, `315360000` seconds). Paused time and downtime do not count. `0` disables the rule. |
 | `file_priorities` | `[]` | `[]` downloads every file, except that magnet `so` supplies the initial selection when the list is empty. Otherwise one of `"skip"`, `"normal"` or `"high"` per file, in `spill files` order (`spill set` also accepts sparse index objects like `{"1":"skip"}`). Only meaningful per torrent. |
 | `trackers` | `true` | Announce to the torrent's trackers. |
+| `tracker_tiers` | `null` | Explicit BEP 12 tracker tiers overriding the metainfo or magnet list (`[["https://a"], ["https://b"]]`; `spill set`/`add` also accept a flat list `["https://a", "https://b"]` with one tier per URL). `null` uses the source's trackers; `[]` clears them. At most 128 URLs (`http`, `https`, or `udp`, up to 2048 bytes each). |
 | `announce_all_tiers` | `false` | Announce to one working tracker per BEP 12 tier on public torrents instead of stopping at the first working tier. Always off for private torrents. |
 | `dht` | `true` | Use the DHT over the address families supported by `listen`, and local service discovery when `allow_local_network = true`. Always off for private torrents. |
 | `pex` | `true` | Exchange peers with connected peers. Always off for private torrents. |

@@ -136,7 +136,10 @@ against bundled Mozilla roots, not the OS trust store; this also applies to
 - Trackers are grouped in tiers (BEP 12). Each valid magnet `tr=` gets its own
   tier in link order; duplicate URLs keep only their first occurrence, and the
   retained tracker list has no empty duplicate tiers.
-  `.torrent` tiers retain their listed order without shuffling. For public torrents,
+  `.torrent` tiers retain their listed order without shuffling. Per-torrent
+  `tracker_tiers` overrides the metainfo or magnet tracker list (and restarts
+  running torrents cleanly, preserving BEP 27 isolation on private torrents).
+  For public torrents,
   UDP is preferred over an earlier HTTP(S) tracker on the same hostname, even across tiers.
 - Public torrents use sequential fallback by default: try the next in the tier,
   then the next tier, on failure. Failed trackers move to the back of their tier.

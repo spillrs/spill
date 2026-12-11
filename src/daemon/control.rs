@@ -559,7 +559,18 @@ fn patch_row_settings(row: &Row, mut values: Map<String, Value>) -> Result<Setti
     }
     patch_settings(&row.settings, values)
 }
-fn patch_settings(base: &Settings, values: Map<String, Value>) -> Result<Settings, Error> {
+fn patch_settings(base: &Settings, mut values: Map<String, Value>) -> Result<Settings, Error> {
+    if let Some(Value::Array(items)) = values.get("tracker_tiers")
+        && !items.is_empty()
+        && items.iter().all(Value::is_string)
+    {
+        let tiers: Vec<Value> = items
+            .iter()
+            .cloned()
+            .map(|url| Value::Array(vec![url]))
+            .collect();
+        values.insert("tracker_tiers".into(), Value::Array(tiers));
+    }
     let mut settings = serde_json::to_value(base)?;
     settings.as_object_mut().unwrap().extend(values);
     Ok(serde_json::from_value(settings)?)

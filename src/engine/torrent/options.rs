@@ -42,6 +42,7 @@ impl TorrentOptions {
     }
     pub(in crate::engine) fn validate(&self) -> io::Result<()> {
         self.profile.validate()?;
+        self.settings.validate()?;
         if let Destination::Remote(destination) = &self.destination {
             if self.run == super::RunPolicy::Recheck
                 || destination.persistence.commit.is_none()

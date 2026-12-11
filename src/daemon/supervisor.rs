@@ -465,7 +465,7 @@ impl Supervisor {
         } else {
             json!(&row.settings)
         };
-        json!({"id":row.id,"name":meta.as_ref().map(|m|String::from_utf8_lossy(m.name()).into_owned()),
+        let mut view = json!({"id":row.id,"name":meta.as_ref().map(|m|String::from_utf8_lossy(m.name()).into_owned()),
             "intent":row.intent,"state":phase,"output_dir":(!row.remote).then_some(&row.output_dir),"remote":row.remote,"settings":settings,
             "private":meta.as_ref().map(|m| m.is_private()),
             "verified_bytes":verified,"total_bytes":meta.as_ref().map(|m|m.layout().total_length()),
@@ -489,7 +489,46 @@ impl Supervisor {
                 json!({"swarm":crate::encoding::hex_key(*key),"delivered":delivered})).collect::<Vec<_>>(),
             "last_error":row.last_error,
             "tracker_error":tracker_error,"tracker_message":tracker_message,
-            "retry_at":row.retry_at,"transfer":transfer})
+            "retry_at":row.retry_at,"transfer":transfer});
+        if !summary {
+            let raw_tiers: Vec<Vec<String>> = if let Some(tiers) = &row.settings.tracker_tiers {
+                tiers.clone()
+            } else if let Some(meta) = meta {
+                meta.tracker_tiers()
+                    .into_iter()
+                    .map(|tier| {
+                        tier.into_iter()
+                            .map(|url| String::from_utf8_lossy(&url).into_owned())
+                            .collect()
+                    })
+                    .collect()
+            } else if let Some(uri) = &row.magnet {
+                spill::protocol::magnet::Magnet::parse(uri, Default::default())
+                    .map(|magnet| {
+                        magnet
+                            .trackers()
+                            .map(|url| vec![String::from_utf8_lossy(url).into_owned()])
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let mut seen = std::collections::HashSet::new();
+            let effective_tiers: Vec<Vec<String>> = raw_tiers
+                .into_iter()
+                .map(|tier| {
+                    tier.into_iter()
+                        .filter(|url| seen.insert(url.clone()))
+                        .collect::<Vec<_>>()
+                })
+                .filter(|tier| !tier.is_empty())
+                .collect();
+            view.as_object_mut()
+                .unwrap()
+                .insert("tracker_tiers".into(), json!(effective_tiers));
+        }
+        view
     }
     pub async fn reannounce(
         &self,

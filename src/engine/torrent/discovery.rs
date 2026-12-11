@@ -43,12 +43,19 @@ impl Discovery {
         };
         if options.settings.trackers {
             let identity = crate::engine::core::swarm_identity(&options.metainfo);
+            let tiers: Vec<Vec<Vec<u8>>> = match &options.settings.tracker_tiers {
+                Some(tiers) => tiers
+                    .iter()
+                    .map(|tier| tier.iter().map(|url| url.as_bytes().to_vec()).collect())
+                    .collect(),
+                None => Announcer::metainfo(&options.metainfo),
+            };
             for hash in identity
                 .wire_keys()
                 .filter(|hash| !options.metainfo.is_private() || *hash == identity.wire_key())
             {
                 if let Some(announcer) = Announcer::new(
-                    Announcer::metainfo(&options.metainfo),
+                    tiers.clone(),
                     AnnounceOptions {
                         hash,
                         peer: options.peer_id,

@@ -14,6 +14,7 @@ pub struct Settings {
     pub seed_time: u64,
     pub file_priorities: Vec<FilePriority>,
     pub trackers: bool,
+    pub tracker_tiers: Option<Vec<Vec<String>>>,
     pub announce_all_tiers: bool,
     pub dht: bool,
     pub pex: bool,
@@ -28,6 +29,7 @@ impl Default for Settings {
             seed_time: 0,
             file_priorities: Vec::new(),
             trackers: true,
+            tracker_tiers: None,
             announce_all_tiers: false,
             dht: true,
             pex: true,
@@ -42,6 +44,7 @@ impl Settings {
             upload_limit: self.upload_limit,
             file_priorities: self.file_priorities.clone(),
             trackers: self.trackers,
+            tracker_tiers: self.tracker_tiers.clone(),
             announce_all_tiers: self.announce_all_tiers,
             dht: self.dht,
             pex: self.pex,
@@ -61,6 +64,7 @@ impl Settings {
                 format!("seed_time must be at most {MAX_SEED_TIME} seconds"),
             ));
         }
+        self.transfer_settings().validate()?;
         Ok(())
     }
 }

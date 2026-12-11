@@ -103,10 +103,17 @@ impl crate::engine::torrent::Network {
         let (mut contacts, dials) = self.dial_queue.client(profile);
         resources.dials = Some(dials);
         let dials = resources.dials.as_mut().expect("metadata dials");
+        let tiers: Vec<Vec<Vec<u8>>> = match &settings.tracker_tiers {
+            Some(tiers) => tiers
+                .iter()
+                .map(|tier| tier.iter().map(|url| url.as_bytes().to_vec()).collect())
+                .collect(),
+            None => magnet.trackers().map(|u| vec![u.to_vec()]).collect(),
+        };
         let manager = |key| {
             if settings.trackers {
                 Announcer::new(
-                    magnet.trackers().map(|u| vec![u.to_vec()]).collect(),
+                    tiers.clone(),
                     AnnounceOptions {
                         hash: key,
                         peer: peer_id,

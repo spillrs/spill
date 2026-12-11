@@ -303,3 +303,193 @@ async fn magnet_resolves_metadata_then_downloads_and_seeds() {
     task.abort();
     let _ = task.await;
 }
+
+#[tokio::test]
+async fn tracker_tiers_override_persists_reannounces_and_resets() {
+    use base64::Engine;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    async fn serve_http(
+        listener: TcpListener,
+        label: &'static str,
+        events: tokio::sync::mpsc::UnboundedSender<(&'static str, String)>,
+    ) {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            let query = line
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .split_once('?')
+                .unwrap()
+                .1;
+            let event = query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("event="))
+                .unwrap_or("none")
+                .to_owned();
+            loop {
+                line.clear();
+                if socket.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let _ = events.send((label, event));
+            let body = b"d8:intervali600e5:peers0:e";
+            let mut socket = socket.into_inner();
+            let _ = socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            let _ = socket.write_all(body).await;
+        }
+    }
+
+    let tracker_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tracker_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url_a = format!("http://{}/announce", tracker_a.local_addr().unwrap());
+    let url_b = format!("http://{}/announce", tracker_b.local_addr().unwrap());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let task_a = tokio::spawn(serve_http(tracker_a, "a", tx.clone()));
+    let task_b = tokio::spawn(serve_http(tracker_b, "b", tx));
+
+    let root = Temp::new();
+    std::fs::create_dir_all(root.0.join("downloads")).unwrap();
+    std::fs::write(root.0.join("downloads/x"), b"abc").unwrap();
+    let info = [
+        b"d6:lengthi3e4:name1:x12:piece lengthi3e6:pieces20:".as_slice(),
+        &sha1::Sha1::digest(b"abc"),
+        b"e",
+    ]
+    .concat();
+    let torrent = [
+        format!("d8:announce{}:{url_a}4:info", url_a.len()).as_bytes(),
+        &info,
+        b"e",
+    ]
+    .concat();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&torrent);
+
+    let mut daemon = Daemon::start(
+        &root.0,
+        DaemonConfig {
+            web_seeds: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    let id = daemon
+        .call(json!({"op":"add","metainfo":b64,"paused":true,"settings":{"trackers":true}}))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Paused torrent still reports its effective metainfo tracker tiers.
+    let paused = daemon.call(json!({"op":"get","id":id})).await;
+    assert_eq!(paused["tracker_tiers"], json!([[url_a]]));
+    assert!(paused["settings"]["tracker_tiers"].is_null());
+
+    // Invalid URLs and empty tiers are rejected at the boundary.
+    let bad_scheme = daemon
+        .raw(json!({"op":"set","id":id,"values":{"tracker_tiers":[["ftp://bad/announce"]]}}))
+        .await;
+    assert_ne!(bad_scheme["code"], 0);
+    let empty_tier = daemon
+        .raw(json!({"op":"set","id":id,"values":{"tracker_tiers":[[]]}}))
+        .await;
+    assert_ne!(empty_tier["code"], 0);
+
+    // Override with duplicate URLs in flat shorthand + announce_all_tiers; get deduplicates like the announcer.
+    let updated = daemon
+        .call(json!({"op":"set","id":id,"values":{"tracker_tiers":[url_a, url_a, url_b],"announce_all_tiers":true}}))
+        .await;
+    assert_eq!(updated["tracker_tiers"], json!([[url_a], [url_a], [url_b]]));
+    let view = daemon.call(json!({"op":"get","id":id})).await;
+    assert_eq!(view["tracker_tiers"], json!([[url_a], [url_b]]));
+    daemon.call(json!({"op":"resume","id":id})).await;
+    daemon.state(&id, "seeding").await;
+    let mut started = vec![
+        tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+    ];
+    started.sort();
+    assert_eq!(started, [("a", "started".into()), ("b", "started".into())]);
+
+    // Restart the daemon and verify the tracker override persists and re-announces to both tiers.
+    daemon.stop().await;
+    while rx.try_recv().is_ok() {}
+    let mut daemon = Daemon::start(
+        &root.0,
+        DaemonConfig {
+            web_seeds: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    daemon.state(&id, "seeding").await;
+    let restarted = daemon.call(json!({"op":"get","id":id})).await;
+    assert_eq!(restarted["tracker_tiers"], json!([[url_a], [url_b]]));
+    assert_eq!(
+        restarted["settings"]["tracker_tiers"],
+        json!([[url_a], [url_a], [url_b]])
+    );
+    let mut restarted_events = vec![
+        tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+    ];
+    restarted_events.sort();
+    assert_eq!(
+        restarted_events,
+        [("a", "started".into()), ("b", "started".into())]
+    );
+
+    // Resetting tracker_tiers to null restores the original metainfo tracker only.
+    daemon
+        .call(json!({"op":"set","id":id,"values":{"tracker_tiers":null}}))
+        .await;
+    let reset = daemon.call(json!({"op":"get","id":id})).await;
+    assert_eq!(reset["tracker_tiers"], json!([[url_a]]));
+    assert!(reset["settings"]["tracker_tiers"].is_null());
+    let mut saw_restart_a = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await
+            && ev == ("a", "started".into())
+        {
+            saw_restart_a = true;
+            break;
+        }
+    }
+    assert!(saw_restart_a);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), rx.recv())
+            .await
+            .is_err()
+    );
+
+    daemon.stop().await;
+    task_a.abort();
+    task_b.abort();
+}

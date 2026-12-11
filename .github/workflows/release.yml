@@ -59,21 +59,12 @@ jobs:
         include:
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-musl
-            musl: true
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
-            musl: true
-          - runner: macos-15
-            target: aarch64-apple-darwin
-            musl: false
-          - runner: macos-15
-            target: x86_64-apple-darwin
-            musl: false
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
     env:
-      MACOSX_DEPLOYMENT_TARGET: '11.0'
       CC_x86_64_unknown_linux_musl: musl-gcc
       CC_aarch64_unknown_linux_musl: musl-gcc
     steps:
@@ -81,7 +72,6 @@ jobs:
         with:
           persist-credentials: false
       - name: Install musl toolchain
-        if: matrix.musl
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
       - name: Update stable Rust
         run: rustup update stable --no-self-update && rustup target add "${{ matrix.target }}"
@@ -99,6 +89,41 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: spill-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    needs: verify
+    runs-on: macos-15
+    continue-on-error: true
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    outputs:
+      published: ${{ steps.upload.outcome == 'success' }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Update stable Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build and package macOS binaries
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          mkdir dist
+          for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$TARGET"
+            tar -czf "dist/spill-${VERSION}-${TARGET}.tar.gz" -C "target/${TARGET}/release" spill
+          done
+      - id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: spill-macos
           path: dist/*.tar.gz
           if-no-files-found: error
 
@@ -124,7 +149,8 @@ jobs:
         run: cargo publish --locked
 
   release:
-    needs: [verify, build, publish]
+    needs: [verify, build, build-macos, publish]
+    if: always() && needs.verify.result == 'success' && needs.build.result == 'success' && needs.publish.result == 'success'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -161,8 +187,8 @@ jobs:
       WEBSITE_SYNC_TOKEN: ${{ secrets.WEBSITE_SYNC_TOKEN }}
 
   notify-homebrew:
-    needs: [verify, release]
-    if: needs.verify.outputs.prerelease != 'true'
+    needs: [verify, build-macos, release]
+    if: needs.verify.outputs.prerelease != 'true' && needs.build-macos.outputs.published == 'true'
     runs-on: ubuntu-24.04
     steps:
       - name: Trigger Homebrew tap update

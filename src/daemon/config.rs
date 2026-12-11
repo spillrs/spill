@@ -77,6 +77,7 @@ pub fn socket() -> PathBuf {
 #[cfg(not(target_os = "macos"))]
 pub fn socket() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".local/state/spill"))
         .join("spill.sock")

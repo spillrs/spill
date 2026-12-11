@@ -20,6 +20,11 @@ async fn client_commands_are_top_level_without_a_ctl_alias() {
             "{args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        assert_eq!(
+            output.stdout.iter().filter(|&&b| b == b'\n').count(),
+            1,
+            "{args:?}: expected single-line JSON"
+        );
         serde_json::from_slice(&output.stdout).unwrap()
     }
 

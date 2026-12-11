@@ -7,6 +7,22 @@ use url::Url;
 const MAX_TRACKER_URLS: usize = 128;
 const MAX_TRACKER_URL_LEN: usize = 2048;
 
+pub(in crate::engine) fn parse_tracker_url(raw: &str) -> Option<Url> {
+    Url::parse(raw).ok().filter(|u| {
+        matches!(u.scheme(), "http" | "https" | "udp")
+            && u.host().is_some()
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.fragment().is_none()
+            && u.port_or_known_default().is_some_and(|p| p != 0)
+    })
+}
+
+/// Returns whether `raw` is a supported `http`, `https`, or `udp` tracker URL.
+pub fn is_valid_tracker_url(raw: &str) -> bool {
+    parse_tracker_url(raw).is_some()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TorrentSettings {
@@ -68,15 +84,7 @@ impl TorrentSettings {
                             format!("tracker URL exceeds {MAX_TRACKER_URL_LEN} bytes"),
                         ));
                     }
-                    let valid = Url::parse(raw).ok().is_some_and(|u| {
-                        matches!(u.scheme(), "http" | "https" | "udp")
-                            && u.host().is_some()
-                            && u.username().is_empty()
-                            && u.password().is_none()
-                            && u.fragment().is_none()
-                            && u.port_or_known_default().is_some_and(|p| p != 0)
-                    });
-                    if !valid {
+                    if parse_tracker_url(raw).is_none() {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
                             format!("invalid tracker URL: {raw}"),

@@ -437,17 +437,20 @@ impl Supervisor {
             .as_ref()
             .and_then(|s| s.diagnostics.as_ref())
             .and_then(|d| {
-                d.trackers.iter().filter(|t| t.active).find_map(|active| {
-                    if active.state == "Success" {
-                        None
-                    } else {
-                        active.error.as_ref().or_else(|| {
-                            d.trackers
-                                .iter()
-                                .filter(|t| t.swarm == active.swarm)
-                                .find_map(|t| t.error.as_ref())
-                        })
+                let mut checked = Vec::new();
+                d.trackers.iter().find_map(|tracker| {
+                    if checked.contains(&tracker.swarm) {
+                        return None;
                     }
+                    checked.push(tracker.swarm);
+                    let swarm = || d.trackers.iter().filter(|t| t.swarm == tracker.swarm);
+                    if swarm().any(|t| t.active && t.state == "Success") {
+                        return None;
+                    }
+                    swarm()
+                        .filter(|t| t.active)
+                        .find_map(|t| t.error.as_ref())
+                        .or_else(|| swarm().find_map(|t| t.error.as_ref()))
                 })
             });
         let settings = if summary {
@@ -498,7 +501,7 @@ impl Supervisor {
                     .into_iter()
                     .map(|tier| {
                         tier.into_iter()
-                            .map(|url| String::from_utf8_lossy(&url).into_owned())
+                            .filter_map(|url| String::from_utf8(url).ok())
                             .collect()
                     })
                     .collect()
@@ -507,7 +510,7 @@ impl Supervisor {
                     .map(|magnet| {
                         magnet
                             .trackers()
-                            .map(|url| vec![String::from_utf8_lossy(url).into_owned()])
+                            .filter_map(|url| std::str::from_utf8(url).ok().map(|s| vec![s.into()]))
                             .collect()
                     })
                     .unwrap_or_default()
@@ -519,7 +522,10 @@ impl Supervisor {
                 .into_iter()
                 .map(|tier| {
                     tier.into_iter()
-                        .filter(|url| seen.insert(url.clone()))
+                        .filter(|url| {
+                            spill::engine::settings::is_valid_tracker_url(url)
+                                && seen.insert(url.clone())
+                        })
                         .collect::<Vec<_>>()
                 })
                 .filter(|tier| !tier.is_empty())

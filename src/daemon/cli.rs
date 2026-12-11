@@ -1068,7 +1068,7 @@ async fn run_export(
         ));
     }
     if output.is_none() && json {
-        println!("{}", serde_json::to_string_pretty(&response.data).unwrap());
+        println!("{}", response.data);
         return Ok(());
     }
     use base64::Engine;
@@ -1084,11 +1084,10 @@ async fn run_export(
         if json {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
+                serde_json::json!({
                     "id": id,
                     "output": path,
-                }))
-                .unwrap()
+                })
             );
         } else {
             println!("Exported {} ({id})", path.display());

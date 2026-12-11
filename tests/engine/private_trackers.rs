@@ -432,13 +432,21 @@ async fn announce_all_tiers_delivers_completed_to_staggered_tiers_before_until_c
 
         let fast_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let urls = [
             fast_listener.local_addr().unwrap(),
             slow_listener.local_addr().unwrap(),
+            dead_listener.local_addr().unwrap(),
         ]
         .map(|addr| format!("http://{addr}/announce"));
+        drop(dead_listener);
         let bstr = |s: &str| format!("{}:{s}", s.len());
-        let tiers = format!("ll{}el{}ee", bstr(&urls[0]), bstr(&urls[1]));
+        let tiers = format!(
+            "ll{}el{}el{}ee",
+            bstr(&urls[0]),
+            bstr(&urls[1]),
+            bstr(&urls[2])
+        );
         let info = [
             b"d6:lengthi3e4:name1:x12:piece lengthi3e6:pieces20:".as_slice(),
             &Sha1::digest(b"abc"),
@@ -602,11 +610,17 @@ async fn announce_all_tiers_delivers_completed_to_staggered_tiers_before_until_c
         )
         .await
         .unwrap();
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let delivered_log = delivered.clone();
         let mut dl_opts = TorrentOptions::new(
             TorrentSource::Metainfo(meta),
             Destination::Create(dl_root.0.clone()),
         );
         dl_opts.run = RunPolicy::UntilComplete;
+        dl_opts.persistence.completion_announce = Some(Box::new(move |_swarm, done| {
+            delivered_log.lock().unwrap().push(done);
+            Ok(())
+        }));
         dl_opts.settings = TorrentSettings {
             trackers: true,
             announce_all_tiers: true,
@@ -626,6 +640,7 @@ async fn announce_all_tiers_delivers_completed_to_staggered_tiers_before_until_c
             slow_events.lock().unwrap().as_slice(),
             ["started", "completed", "stopped"]
         );
+        assert_eq!(delivered.lock().unwrap().as_slice(), [false, true]);
 
         downloader.shutdown().await.unwrap();
         seed.shutdown().await.unwrap();

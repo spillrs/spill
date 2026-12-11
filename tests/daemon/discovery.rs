@@ -356,11 +356,29 @@ async fn tracker_tiers_override_persists_reannounces_and_resets() {
 
     let tracker_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tracker_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url_a = format!("http://{}/announce", tracker_a.local_addr().unwrap());
+    let tracker_gone = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = tracker_a.local_addr().unwrap();
+    let url_a = format!("http://{addr_a}/announce");
+    let url_long = format!(
+        "http://{addr_a}/announce?pad={}",
+        "a".repeat(2084 - format!("http://{addr_a}/announce?pad=").len())
+    );
+    assert_eq!(url_long.len(), 2084);
     let url_b = format!("http://{}/announce", tracker_b.local_addr().unwrap());
+    let url_gone = format!("http://{}/announce", tracker_gone.local_addr().unwrap());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let task_a = tokio::spawn(serve_http(tracker_a, "a", tx.clone()));
     let task_b = tokio::spawn(serve_http(tracker_b, "b", tx));
+    let task_gone = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = tracker_gone.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        }
+    });
 
     let root = Temp::new();
     std::fs::create_dir_all(root.0.join("downloads")).unwrap();
@@ -371,8 +389,18 @@ async fn tracker_tiers_override_persists_reannounces_and_resets() {
         b"e",
     ]
     .concat();
+    let unsupported = "wss://unsupported.example/announce";
+    let bstr = |s: &str| format!("{}:{s}", s.len());
+    let announce_list = format!(
+        "ll{}el{}el{}ee",
+        bstr(&url_a),
+        bstr(&url_long),
+        bstr(unsupported)
+    );
     let torrent = [
-        format!("d8:announce{}:{url_a}4:info", url_a.len()).as_bytes(),
+        b"d13:announce-list".as_slice(),
+        announce_list.as_bytes(),
+        b"4:info",
         &info,
         b"e",
     ]
@@ -394,12 +422,13 @@ async fn tracker_tiers_override_persists_reannounces_and_resets() {
         .unwrap()
         .to_owned();
 
-    // Paused torrent still reports its effective metainfo tracker tiers.
+    // Paused torrent reports effective metainfo tracker tiers using the announcer's URL rules
+    // (keeping valid >2048-byte source URLs, dropping unsupported schemes like wss://).
     let paused = daemon.call(json!({"op":"get","id":id})).await;
-    assert_eq!(paused["tracker_tiers"], json!([[url_a]]));
+    assert_eq!(paused["tracker_tiers"], json!([[url_a], [url_long]]));
     assert!(paused["settings"]["tracker_tiers"].is_null());
 
-    // Invalid URLs and empty tiers are rejected at the boundary.
+    // Invalid URLs, empty tiers, and >2048-byte override URLs are rejected at the boundary.
     let bad_scheme = daemon
         .raw(json!({"op":"set","id":id,"values":{"tracker_tiers":[["ftp://bad/announce"]]}}))
         .await;
@@ -408,6 +437,10 @@ async fn tracker_tiers_override_persists_reannounces_and_resets() {
         .raw(json!({"op":"set","id":id,"values":{"tracker_tiers":[[]]}}))
         .await;
     assert_ne!(empty_tier["code"], 0);
+    let overlong_override = daemon
+        .raw(json!({"op":"set","id":id,"values":{"tracker_tiers":[[url_long]]}}))
+        .await;
+    assert_ne!(overlong_override["code"], 0);
 
     // Override with duplicate URLs in flat shorthand + announce_all_tiers; get deduplicates like the announcer.
     let updated = daemon
@@ -465,24 +498,74 @@ async fn tracker_tiers_override_persists_reannounces_and_resets() {
         [("a", "started".into()), ("b", "started".into())]
     );
 
-    // Resetting tracker_tiers to null restores the original metainfo tracker only.
+    // With announce_all_tiers, a permanently failing (HTTP 410) tier does not set tracker_error
+    // while another tier succeeds, but when every tier in the swarm fails, tracker_error is set.
+    daemon
+        .call(json!({"op":"set","id":id,"values":{"tracker_tiers":[url_a, url_gone],"announce_all_tiers":true}}))
+        .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let row = daemon.call(json!({"op":"get","id":id})).await;
+            let trackers = row["transfer"]["trackers"].as_array();
+            if let Some(trackers) = trackers
+                && trackers
+                    .iter()
+                    .any(|t| t["url"] == url_a && t["state"] == "Success")
+                && trackers
+                    .iter()
+                    .any(|t| t["url"] == url_gone && t["state"] == "Error")
+            {
+                assert!(row["tracker_error"].is_null());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    daemon
+        .call(json!({"op":"set","id":id,"values":{"tracker_tiers":[url_gone],"announce_all_tiers":true}}))
+        .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let row = daemon.call(json!({"op":"get","id":id})).await;
+            let trackers = row["transfer"]["trackers"].as_array();
+            if let Some(trackers) = trackers
+                && trackers
+                    .iter()
+                    .any(|t| t["url"] == url_gone && t["state"] == "Error")
+            {
+                assert!(
+                    row["tracker_error"].as_str().is_some(),
+                    "expected tracker_error when all tiers fail: {row}"
+                );
+                assert_eq!(trackers[0]["active"], true);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Resetting tracker_tiers to null restores the original metainfo tiers (including url_long).
+    while rx.try_recv().is_ok() {}
     daemon
         .call(json!({"op":"set","id":id,"values":{"tracker_tiers":null}}))
         .await;
     let reset = daemon.call(json!({"op":"get","id":id})).await;
-    assert_eq!(reset["tracker_tiers"], json!([[url_a]]));
+    assert_eq!(reset["tracker_tiers"], json!([[url_a], [url_long]]));
     assert!(reset["settings"]["tracker_tiers"].is_null());
-    let mut saw_restart_a = false;
+    let mut restarted_a = 0;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while tokio::time::Instant::now() < deadline {
+    while tokio::time::Instant::now() < deadline && restarted_a < 2 {
         if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await
             && ev == ("a", "started".into())
         {
-            saw_restart_a = true;
-            break;
+            restarted_a += 1;
         }
     }
-    assert!(saw_restart_a);
+    assert_eq!(restarted_a, 2);
     assert!(
         tokio::time::timeout(Duration::from_millis(200), rx.recv())
             .await
@@ -492,4 +575,5 @@ async fn tracker_tiers_override_persists_reannounces_and_resets() {
     daemon.stop().await;
     task_a.abort();
     task_b.abort();
+    task_gone.abort();
 }

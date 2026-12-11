@@ -158,15 +158,7 @@ impl Announcer {
                 .map(|(slot, raw)| {
                     let url = std::str::from_utf8(&raw)
                         .ok()
-                        .and_then(|s| Url::parse(s).ok())
-                        .filter(|u| {
-                            matches!(u.scheme(), "http" | "https" | "udp")
-                                && u.host().is_some()
-                                && u.username().is_empty()
-                                && u.password().is_none()
-                                && u.fragment().is_none()
-                                && u.port_or_known_default().is_some_and(|p| p != 0)
-                        });
+                        .and_then(crate::engine::settings::parse_tracker_url);
                     Tracker {
                         url,
                         registered: false,
@@ -277,6 +269,13 @@ impl Announcer {
         self.trackers
             .iter()
             .filter(|t| !t.disabled)
+            .map(|t| t.status.tier)
+            .collect()
+    }
+    fn working_tiers(&self) -> BTreeSet<usize> {
+        self.trackers
+            .iter()
+            .filter(|t| !t.disabled && t.fails == 0)
             .map(|t| t.status.tier)
             .collect()
     }
@@ -391,6 +390,9 @@ impl Announcer {
                     active[tier_start + offset] = true;
                 }
                 tier_start = tier_end;
+            }
+            if !active.iter().any(|&a| a) {
+                active[0] = true;
             }
         } else {
             let selected = self
@@ -582,7 +584,7 @@ impl Announcer {
                         if self.announce_all_tiers {
                             self.completed_pending_tiers.remove(&completed_tier);
                             self.completed_delivered_any = true;
-                            let remaining = self.active_tiers();
+                            let remaining = self.working_tiers();
                             self.completed_pending_tiers
                                 .retain(|tier| remaining.contains(tier));
                             if self.completed_pending_tiers.is_empty() {
@@ -648,7 +650,7 @@ impl Announcer {
                             && self.completed_pending
                             && self.completed_delivered_any
                         {
-                            let remaining = self.active_tiers();
+                            let remaining = self.working_tiers();
                             self.completed_pending_tiers
                                 .retain(|tier| remaining.contains(tier));
                             if self.completed_pending_tiers.is_empty() {

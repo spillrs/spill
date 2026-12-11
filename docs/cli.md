@@ -153,7 +153,7 @@ spill set ID 'file_priorities=[]'      # back to all files
   in `spill files` order (including padding files, which must be `"skip"`).
   Explicit file priorities need metadata, so wait for a magnet to resolve first.
   For large multi-file torrents, the web UI's Files tab or magnet `so=` is also convenient.
-- `tracker_tiers` overrides the torrent's BEP 12 tracker list (`[[url,...],...]`, or a flat `[url,...]` shorthand with one tier per URL). Pass `null` to restore the metainfo or magnet's built-in trackers, or `[]` to clear them. Non-summary `get`/`list` JSON includes effective `tracker_tiers` even while paused or queued.
+- `tracker_tiers` overrides the torrent's BEP 12 tracker list (`[[url,...],...]`, or a flat `[url,...]` shorthand with one tier per URL). Pass `null` to restore the metainfo or magnet's built-in trackers, or `[]` to clear them. Non-summary `get`/`list` JSON includes effective supported `tracker_tiers` even while paused or queued.
 - `dht`, `pex`, and `announce_all_tiers` cannot be enabled on private torrents.
 
 ## Exit codes
@@ -331,7 +331,8 @@ seed files already at the expected destination. A directory torrent expects
 `PARENT/NAME`. A name override or
 spill's [filesystem name sanitization](torrents.md#adding-torrents) can make those
 paths differ from the original source paths. Source symlinks are followed during
-creation, but are not adopted as payload paths when seeding.
+creation; when seeding, leaf file symlinks to regular files are followed read-only
+on adoption, while directory symlinks are rejected.
 
 ## Identity and discovery in JSON
 
@@ -479,9 +480,9 @@ socket="$XDG_RUNTIME_DIR/spill.sock"
 echo '{"op":"get","id":"3f2a"}' | socat - "UNIX-CONNECT:$socket"
 ```
 
-Supported `op` values: `add`, `get`, `set`, `list`, `status`, `files`, `pause`,
-`resume`, `recheck`, `reannounce`, `remove`, `health`, `set_bandwidth`, and
-`shutdown`.
+Supported `op` values: `add`, `get`, `set`, `list`, `status`, `files`, `export`,
+`pause`, `resume`, `recheck`, `reannounce`, `remove`, `health`, `set_bandwidth`,
+and `shutdown`.
 
 Requests use `op` plus the same fields as the commands (`id`, `values`,
 `delete_payload`, `magnet`, `url`, `output_dir`, `paused`, `settings`,
@@ -494,7 +495,7 @@ active peer counts, and warnings. For `add`, `metainfo` is the
 exactly one of `metainfo`, `magnet`, or `url`. Optional `settings` is an object
 of per-torrent overrides merged with daemon defaults; `paused` defaults to false.
 Settings are validated before the torrent is saved or started. Private metainfo
-always disables DHT and PEX, including initial overrides. An HTTP(S) torrent URL
+always disables DHT, PEX, and `announce_all_tiers`, including initial overrides. An HTTP(S) torrent URL
 is still fetched when adding paused; payload transfer and discovery wait for
 `resume`. `remove` returns `{"removed": ID, "delete_payload": bool, "deleted_payload": bool}`.
 Responses are `{"code":0,"data":…,"error":null}`;

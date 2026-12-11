@@ -768,12 +768,24 @@ impl Session {
         profile: Profile,
         settings: crate::engine::settings::TorrentSettings,
     ) -> io::Result<TorrentHandle> {
+        self.inspect_with_peers(magnet, profile, settings, Vec::new())
+    }
+    /// Resolve magnet metadata without creating payload files, dialing
+    /// `initial_peers` in addition to enabled discovery sources.
+    pub fn inspect_with_peers(
+        &self,
+        magnet: crate::protocol::magnet::Magnet,
+        profile: Profile,
+        settings: crate::engine::settings::TorrentSettings,
+        initial_peers: Vec<SocketAddr>,
+    ) -> io::Result<TorrentHandle> {
         let mut options = TorrentOptions::new(
             TorrentSource::Magnet(magnet),
             Destination::Open(Default::default()),
         );
         options.profile = profile;
         options.settings = settings;
+        options.initial_peers = initial_peers;
         self.admit_execution(options, true)
     }
     /// Reserve a torrent slot and writer-queue budget; preparation proceeds asynchronously.

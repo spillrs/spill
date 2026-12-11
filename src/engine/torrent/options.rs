@@ -16,7 +16,8 @@ impl TorrentSource {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
     }
 
-    pub(in crate::engine) fn info_hash(&self) -> crate::protocol::identity::TorrentIdentity {
+    /// Info hash identity known before metadata resolution.
+    pub fn info_hash(&self) -> crate::protocol::identity::TorrentIdentity {
         match self {
             Self::Metainfo(meta) => meta.info_hash(),
             Self::Magnet(magnet) => magnet.info_hash(),

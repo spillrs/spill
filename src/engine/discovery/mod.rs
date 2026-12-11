@@ -242,32 +242,7 @@ impl Announcer {
         }))
     }
     pub(in crate::engine) fn metainfo(meta: &OwnedMetainfo) -> Vec<Vec<Vec<u8>>> {
-        let document = meta.decode_document();
-        if let Some(list) = document.get(b"announce-list")
-            && let Value::List(tiers) = list.value()
-        {
-            return tiers
-                .iter()
-                .filter_map(|tier| match tier.value() {
-                    Value::List(urls) => Some(
-                        urls.iter()
-                            .filter_map(|url| match url.value() {
-                                Value::Bytes(bytes) => Some(bytes.to_vec()),
-                                _ => None,
-                            })
-                            .collect(),
-                    ),
-                    _ => None,
-                })
-                .collect();
-        }
-        document
-            .get(b"announce")
-            .and_then(|url| match url.value() {
-                Value::Bytes(bytes) => Some(vec![vec![bytes.to_vec()]]),
-                _ => None,
-            })
-            .unwrap_or_default()
+        meta.tracker_tiers()
     }
     pub(in crate::engine) fn update_counters(&mut self, counters: Counters) {
         let changed = self.counters.partial_seed != counters.partial_seed;

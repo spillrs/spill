@@ -287,6 +287,36 @@ impl OwnedMetainfo {
         bencode::decode(&self.data.source, self.data.limits)
             .expect("immutable validated metainfo document")
     }
+
+    /// Tracker tiers from `announce-list` (BEP 12), falling back to `announce`.
+    pub fn tracker_tiers(&self) -> Vec<Vec<Vec<u8>>> {
+        let document = self.decode_document();
+        if let Some(list) = document.get(b"announce-list")
+            && let bencode::Value::List(tiers) = list.value()
+        {
+            return tiers
+                .iter()
+                .filter_map(|tier| match tier.value() {
+                    bencode::Value::List(urls) => Some(
+                        urls.iter()
+                            .filter_map(|url| match url.value() {
+                                bencode::Value::Bytes(bytes) => Some(bytes.to_vec()),
+                                _ => None,
+                            })
+                            .collect(),
+                    ),
+                    _ => None,
+                })
+                .collect();
+        }
+        document
+            .get(b"announce")
+            .and_then(|url| match url.value() {
+                bencode::Value::Bytes(bytes) => Some(vec![vec![bytes.to_vec()]]),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
 }
 
 fn encode_layers(source: &mut Vec<u8>, layers: &std::collections::BTreeMap<[u8; 32], Vec<u8>>) {

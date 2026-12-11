@@ -15,6 +15,13 @@ Install a prebuilt binary with the [installation script](https://spill.rs/instal
 curl -fsSL https://spill.rs/install.sh | sh
 ```
 
+On macOS (Apple Silicon or Intel), you can also install with Homebrew:
+
+```sh
+brew install spillrs/tap/spill
+brew services start spillrs/tap/spill
+```
+
 Or install with Cargo (`cargo-binstall` downloads the prebuilt binary):
 
 ```sh
@@ -26,10 +33,11 @@ cargo install spill --locked
 Prebuilt binaries are static on Linux x86_64/ARM64 (no glibc version requirement) and
 support Apple Silicon and Intel macOS 11+. See the
 [installation guide](https://spill.rs/docs/install/) for manual downloads, upgrades,
-and service setup. spill is not yet available through OS package managers.
+and service setup. There are no Linux distro packages yet.
 
-Run spill in the background at login (writes a default config and registers a user
-systemd unit on Linux or LaunchAgent on macOS):
+Run spill in the background at login for script, Cargo, or manual installs
+(writes a default config and registers a user systemd unit on Linux or
+LaunchAgent on macOS; for Homebrew installs, use `brew services` above instead):
 
 ```sh
 spill service install

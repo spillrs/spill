@@ -38,8 +38,8 @@ under real use, then performance. The code must stay minimal: every line has to 
   and integration guides; rustdoc owns exact API contracts and compilable examples.
 - Website `/docs/` follows the latest published release, not development `main`.
   Source docs describe their checkout; changes reach the website with a release.
-- Keep installation guidance to the script, manual binaries and Cargo. There is
-  no OS package-manager distribution yet.
+- Keep installation guidance to the script, Homebrew tap (macOS), manual
+  binaries and Cargo. There is no Linux distro package-manager distribution yet.
 - Support performance and interoperability statements with evidence; do not claim
   universal compatibility or unmeasured capacity.
 

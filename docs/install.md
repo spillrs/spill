@@ -1,7 +1,7 @@
 # Install
 
-Install spill with the hosted script, a manual release download, or Cargo.
-spill is not yet distributed through OS package managers.
+Install spill with the hosted script, Homebrew (macOS), a manual release download, or Cargo.
+There are no Linux distro packages yet.
 
 ## Install with the script (recommended)
 
@@ -33,6 +33,46 @@ sh install.sh --version VERSION --install-dir "$HOME/.local/bin"
 
 Stop a running daemon before replacing its binary. Checksums detect corruption,
 not a compromised release publisher. For upgrades, also read [Upgrading](#upgrading).
+
+## Install with Homebrew (macOS)
+
+On Apple Silicon or Intel Macs, install from the official
+[Homebrew tap](https://github.com/spillrs/homebrew-tap):
+
+```sh
+brew install spillrs/tap/spill
+```
+
+Start spill as a background service at login (no `sudo`):
+
+```sh
+brew services start spillrs/tap/spill
+spill health
+```
+
+The formula installs the prebuilt release binary and manages a per-user
+LaunchAgent pointing at `$(brew --prefix)/opt/spill/bin/spill serve` using
+spill's built-in defaults (restarting automatically after a crash, while
+`spill shutdown` stops cleanly without respawning). If startup fails before
+`debug.log` opens, check `$(brew --prefix)/var/log/spill.log`.
+
+Do not run `brew services` and `spill service install` at the same time; if
+switching from `spill service install`, run `spill service uninstall` first.
+
+Upgrade and restart:
+
+```sh
+brew update
+brew upgrade spillrs/tap/spill
+brew services restart spillrs/tap/spill
+```
+
+Stop and uninstall:
+
+```sh
+brew services stop spillrs/tap/spill
+brew uninstall spillrs/tap/spill
+```
 
 ## Install a release binary
 
@@ -172,8 +212,10 @@ For Cargo/source installs, install Apple's command-line tools
 release binary. State and the control socket live in
 `~/Library/Application Support/spill`, and downloads in `~/Downloads`.
 
-Use `spill service install` above to install and load the LaunchAgent
-automatically, or `spill service print` to inspect the plist before installing.
+Use `brew services start spillrs/tap/spill` for Homebrew installs, or
+`spill service install` above to install and load a LaunchAgent automatically
+for script, Cargo, or manual installs (`spill service print` inspects the plist
+first). Do not run both services at once.
 Detailed logs append to `~/Library/Application Support/spill/debug.log`, and
 launchd stderr goes to `~/Library/Application Support/spill/spill.log`.
 Retention and rotation of both files are managed externally; restart the agent

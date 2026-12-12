@@ -347,6 +347,11 @@ async fn gateway() -> io::Result<SocketAddr> {
             .map_err(io::Error::other)?;
         Ok(SocketAddr::new(ip.into(), 5351))
     }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "default gateway discovery is not supported on this platform",
+    ))
 }
 async fn nat(address: SocketAddr, override_gateway: Option<SocketAddr>) -> io::Result<Mapping> {
     let gateway = match override_gateway {

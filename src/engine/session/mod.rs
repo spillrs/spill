@@ -516,32 +516,32 @@ impl Session {
             network.peer_encryption,
             Some(listener),
         );
-        if network.lsd && network.allow_local_network {
+        if network.lsd {
             let (status, receiver) = watch::channel(LsdStatus {
                 enabled: true,
                 ..LsdStatus::default()
             });
             session.lsd_status = receiver;
-            match lsd::Service::new(address, udp.families, status.clone()).await {
-                Ok(lsd) => {
-                    session.lsd = Some(lsd.handle());
-                    session.tasks.get_mut().lsd =
-                        Some(tokio::spawn(lsd.run(session.stop.subscribe())));
+            #[cfg(unix)]
+            let error = if network.allow_local_network {
+                match lsd::Service::new(address, udp.families, status.clone()).await {
+                    Ok(lsd) => {
+                        session.lsd = Some(lsd.handle());
+                        session.tasks.get_mut().lsd =
+                            Some(tokio::spawn(lsd.run(session.stop.subscribe())));
+                        None
+                    }
+                    Err(error) => Some(error.to_string()),
                 }
-                Err(error) => {
-                    tracing::warn!(%error, "lsd_disabled");
-                    status.send_modify(|s| s.last_error = Some(error.to_string()));
-                }
+            } else {
+                Some("LSD requires allow_local_network".to_owned())
+            };
+            #[cfg(not(unix))]
+            let error = Some("LSD is not supported on this platform".to_owned());
+            if let Some(error) = error {
+                tracing::warn!(%error, "lsd_disabled");
+                status.send_modify(|s| s.last_error = Some(error));
             }
-        } else if network.lsd {
-            let error = "LSD requires allow_local_network";
-            tracing::warn!(error, "lsd_disabled");
-            let (_, receiver) = watch::channel(LsdStatus {
-                enabled: true,
-                last_error: Some(error.to_owned()),
-                ..LsdStatus::default()
-            });
-            session.lsd_status = receiver;
         }
         session.dht = network.dht.map(|options| {
             Arc::new(dht::Dht::new(
@@ -594,7 +594,9 @@ impl Session {
                 ..port_map::Status::default()
             });
             session.mapping_status = receiver;
-            if let Some(mapping_address) = mapping_address {
+            if !cfg!(windows)
+                && let Some(mapping_address) = mapping_address
+            {
                 session.tasks.get_mut().mapping = Some(tokio::spawn(port_map::run(
                     mapping_address,
                     gateway,
@@ -603,7 +605,11 @@ impl Session {
                     session.stop.subscribe(),
                 )));
             } else {
-                let error = "port mapping requires an IPv4 or dual-stack listener";
+                let error = if cfg!(windows) {
+                    "port mapping is not supported on Windows"
+                } else {
+                    "port mapping requires an IPv4 or dual-stack listener"
+                };
                 tracing::warn!(error, "port_mapping_disabled");
                 status.send_modify(|s| s.last_error = Some(error.to_owned()));
             }

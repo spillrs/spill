@@ -133,6 +133,10 @@ impl Transport {
                             failed = false;
                             self.route(&bytes[..length], source);
                         }
+                        // Winsock reports truncated datagrams and ICMP port-unreachable replies
+                        // as receive errors on the shared socket; neither affects other routes.
+                        #[cfg(windows)]
+                        Err(error) if matches!(error.raw_os_error(), Some(10040 | 10054)) => {}
                         Err(error) => {
                             if !failed {
                                 tracing::warn!(%error, "session_udp_receive_failed");

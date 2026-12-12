@@ -1,24 +1,44 @@
 //! Session-wide BEP 14 sockets and bounded delivery to active swarms.
-use crate::protocol::{identity::TorrentIdentity, lsd};
+use crate::protocol::identity::TorrentIdentity;
 use std::{
     collections::HashMap,
-    io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
+    net::SocketAddr,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 use tokio::{
-    net::UdpSocket,
-    sync::{Notify, mpsc, watch},
+    sync::{Notify, mpsc},
     time::Instant,
 };
 
+#[cfg(unix)]
+use {
+    crate::protocol::lsd,
+    std::{
+        io,
+        net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV6},
+        time::Duration,
+    },
+    tokio::{net::UdpSocket, sync::watch},
+};
+
+#[cfg(unix)]
 const V4: Ipv4Addr = Ipv4Addr::new(239, 192, 152, 143);
+#[cfg(unix)]
 const V6: Ipv6Addr = Ipv6Addr::new(0xff15, 0, 0, 0, 0, 0, 0xefc0, 0x988f);
+#[cfg(unix)]
 const INTERVAL: Duration = Duration::from_secs(300);
+#[cfg(unix)]
 const RATE: Duration = Duration::from_secs(60);
+#[cfg(unix)]
 const BATCH: usize = 20;
 
+#[cfg_attr(
+    not(unix),
+    allow(
+        dead_code,
+        reason = "only the Unix multicast service reads registrations"
+    )
+)]
 struct Entry {
     identity: TorrentIdentity,
     sender: mpsc::Sender<([u8; 20], SocketAddr)>,
@@ -77,11 +97,13 @@ impl Handle {
     }
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Interface {
     address: IpAddr,
     index: u32,
 }
+#[cfg(unix)]
 fn interfaces(listen: IpAddr, families: [bool; 2]) -> io::Result<Vec<Interface>> {
     use nix::net::if_::{InterfaceFlags, if_nametoindex};
     let mut result = Vec::new();
@@ -127,6 +149,7 @@ fn interfaces(listen: IpAddr, families: [bool; 2]) -> io::Result<Vec<Interface>>
     Ok(result)
 }
 
+#[cfg(unix)]
 pub(super) struct Service {
     handle: Handle,
     sockets: Vec<(UdpSocket, Vec<Interface>)>,
@@ -138,6 +161,7 @@ pub(super) struct Service {
     status: watch::Sender<super::LsdStatus>,
     cookie: String,
 }
+#[cfg(unix)]
 impl Service {
     pub(super) async fn new(
         listen: SocketAddr,

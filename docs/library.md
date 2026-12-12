@@ -108,7 +108,10 @@ future executions; the library does not persist rate changes.
   routers. Unlike `download()`, reusable sessions do not enable DHT implicitly.
   Local service discovery requires both `lsd = true` and
   `allow_local_network = true`; setting `lsd = true` without LAN permission
-  reports an error in `network_status().await.lsd.last_error`.
+  reports an error in `network_status().await.lsd.last_error`. Where multicast
+  discovery is unavailable, the same status reports it as unsupported. Router
+  mapping reports unsupported platforms in `port_mapping().last_error`.
+  Neither feature is needed to connect to LAN peers.
 - `TorrentOptions::no_progress_timeout` is `Option<Duration>` (default `None`).
   Set `Some(duration)` if you want an incomplete execution to exit with
   `TorrentExit::NoProgress` after a stall.

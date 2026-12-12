@@ -30,11 +30,13 @@ async fn start_discovery(
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive(
     options: &mut RuntimeOptions,
     session: Network,
     transfer: &mut Shell,
     network: &mut Discovery,
+    direct_peers: tokio::sync::mpsc::Receiver<Vec<std::net::SocketAddr>>,
     stop: &mut watch::Receiver<bool>,
     status: &Status,
     progress: &mut Observer,
@@ -65,13 +67,25 @@ async fn drive(
         s.progress.ready = true;
     });
     let inbound = session.sockets;
-    serve(options, transfer, network, stop, status, inbound, progress).await
+    serve(
+        options,
+        transfer,
+        network,
+        direct_peers,
+        stop,
+        status,
+        inbound,
+        progress,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     options: &RuntimeOptions,
     transfer: &mut Shell,
     network: &mut Discovery,
+    mut direct_peers: tokio::sync::mpsc::Receiver<Vec<std::net::SocketAddr>>,
     stop: &mut watch::Receiver<bool>,
     status: &Status,
     mut inbound: tokio::sync::mpsc::Receiver<crate::engine::session::Inbound>,
@@ -84,6 +98,24 @@ async fn serve(
     dial_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut reannounce = options.reannounce.clone();
     let mut inbound_open = true;
+    let mut direct_peers_open = true;
+    loop {
+        match direct_peers.try_recv() {
+            Ok(peers) => {
+                if !options.metainfo.is_private()
+                    && !transfer.wanted_complete()
+                    && let Some(queue) = &mut network.contacts
+                {
+                    let _ = queue.add_direct(options.metainfo.info_hash().wire_key(), &peers);
+                }
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                direct_peers_open = false;
+                break;
+            }
+        }
+    }
     let mut discovery_dirty = true;
     let mut observation_dirty = true;
     let mut completion_deadline = None;
@@ -161,6 +193,26 @@ async fn serve(
                     a.reannounce();
                 }
                 discovery_dirty = true;
+            },
+            peers = async {
+                if direct_peers_open {
+                    direct_peers.recv().await
+                } else {
+                    std::future::pending().await
+                }
+            } => {
+                match peers {
+                    Some(peers) => {
+                        if !options.metainfo.is_private()
+                            && !transfer.wanted_complete()
+                            && let Some(queue) = &mut network.contacts
+                        {
+                            let _ = queue.add_direct(options.metainfo.info_hash().wire_key(), &peers);
+                            discovery_dirty = true;
+                        }
+                    }
+                    None => direct_peers_open = false,
+                }
             },
             (hash, event) = tracker => {
                 match event? {
@@ -364,6 +416,7 @@ pub(super) async fn run(
     resources: &mut Resources,
     mut options: RuntimeOptions,
     networking: Networking,
+    direct_peers: tokio::sync::mpsc::Receiver<Vec<std::net::SocketAddr>>,
     mut stop: watch::Receiver<bool>,
     status: watch::Sender<TorrentStatus>,
     seeding_since: Arc<std::sync::OnceLock<Instant>>,
@@ -466,6 +519,7 @@ pub(super) async fn run(
         session,
         transfer,
         network,
+        direct_peers,
         &mut stop,
         &status,
         progress,

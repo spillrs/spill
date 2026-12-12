@@ -7,7 +7,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use spill::engine::selection::FileSelection;
-use std::{io, path::PathBuf, sync::Arc};
+use std::{io, net::SocketAddr, path::PathBuf, sync::Arc};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     sync::Mutex,
@@ -71,6 +71,10 @@ pub enum Request {
     },
     Reannounce {
         id: String,
+    },
+    AddPeers {
+        id: String,
+        peers: Vec<SocketAddr>,
     },
     Get {
         id: String,
@@ -417,6 +421,19 @@ impl Control {
                 }
                 supervisor.reannounce(row.identity).await?;
                 Ok(json!({}))
+            }
+            Request::AddPeers { id, peers } => {
+                let row = find(&supervisor.db, &id)?;
+                if peers.is_empty() {
+                    return Err(Error::Invalid("specify at least one peer address".into()));
+                }
+                if row.parsed.as_ref().is_some_and(|meta| meta.is_private()) {
+                    return Err(Error::Invalid(
+                        "direct peers are disabled for private torrents".into(),
+                    ));
+                }
+                supervisor.add_peers(&row.id, &peers)?;
+                Ok(json!({"id": row.id, "added": peers.len()}))
             }
             Request::Get { id } => {
                 let row = find(&supervisor.db, &id)?;

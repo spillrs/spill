@@ -146,6 +146,12 @@ pub enum Operation {
         #[arg(long)]
         all: bool,
     },
+    /// Supply direct peer endpoints (IP:PORT) to a running public torrent without restarting it.
+    AddPeers {
+        id: String,
+        #[arg(required = true, value_name = "ADDR")]
+        peers: Vec<SocketAddr>,
+    },
     /// Wait until one or more torrents complete (exits non-zero on error or timeout).
     Wait {
         #[arg(required = true)]
@@ -1222,6 +1228,7 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
         Operation::List { .. } => "list",
         Operation::Status => "status",
         Operation::Files { .. } => "files",
+        Operation::AddPeers { .. } => "add-peers",
         Operation::Health => "health",
         Operation::SetBandwidth { .. } => "set-bandwidth",
         Operation::ExportCatalog { .. } => "export-catalog",
@@ -1237,6 +1244,7 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
         Operation::List { .. } => Request::List { summary: !json },
         Operation::Status => Request::Status { summary: !json },
         Operation::Files { id } => Request::Files { id },
+        Operation::AddPeers { id, peers } => Request::AddPeers { id, peers },
         Operation::Health => Request::Health,
         Operation::SetBandwidth { download, upload } => Request::SetBandwidth {
             download_limit: download,
@@ -1280,6 +1288,13 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
                     );
                 }
                 "files" => files_text(response.data["files"].as_array().map_or(&[], Vec::as_slice)),
+                "add-peers" => {
+                    println!(
+                        "Added {} peer(s) to {}",
+                        response.data["added"].as_u64().unwrap_or(0),
+                        response.data["id"].as_str().unwrap_or("")
+                    );
+                }
                 "health" => health_text(&response.data),
                 "set" | "set-bandwidth" => {
                     if let Some(settings) = response.data.as_object() {

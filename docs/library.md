@@ -112,7 +112,8 @@ future executions; the library does not persist rate changes.
   Set `Some(duration)` if you want an incomplete execution to exit with
   `TorrentExit::NoProgress` after a stall.
 - `TorrentOptions::initial_peers` supplies direct initial peers (rejected for
-  private metainfo).
+  private metainfo), and `TorrentHandle::add_peers(&[SocketAddr])` injects
+  additional direct peers into a running public torrent without restarting it.
 - `Limits` bounds aggregate resources; each torrent has a `Profile` and
   `TorrentSettings`. See [Limits](limits.md) and the API reference.
 - `RunPolicy::Persistent` keeps serving after completion; `UntilComplete` stops

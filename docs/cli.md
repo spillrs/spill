@@ -79,13 +79,14 @@ IDs; `list` text mode displays a 12-character prefix for compact columns.
 | `resume ID... \| --all` | Allow one or more paused torrents (or all torrents) to run again (they may wait for a free slot). |
 | `recheck ID...` | Verify every piece against the data on disk, then leave the torrent paused. Use after moving or editing files, or after an unclean power loss. |
 | `reannounce ID... \| --all` | Announce to the tracker again as soon as the tracker's `min interval` allows. Fails if trackers are disabled or the torrent is not running. A magnet still resolving metadata announces again once resolution finishes. |
+| `add-peers ID ADDR...` | Supply direct peer endpoints (`IP:PORT`) to a running public torrent without restarting it. Rejected for private or non-running torrents. |
 | `remove ID... [--delete-payload]` | Remove one or more torrents. Files are kept unless `--delete-payload` is given; reports whether created payload was deleted or adopted files were kept. See [Torrents](torrents.md#removing-torrents). |
 
 ### Daemon
 
 | Command | What it does |
 |---|---|
-| `serve [--config PATH] [--check] [OPTIONS]` | Run the daemon in the foreground, or validate effective config and exit with `--check`. Supports `--listen`, `--web`, `--no-web`, `--download-dir`, `--state-dir`, `--socket`, `--active-downloads`, and `--active-seeds`. |
+| `serve [--config PATH] [--check] [OPTIONS]` | Run the daemon in the foreground, or validate effective config and exit with `--check`. Supports `--listen`, `--web`, `--no-web`, `--download-dir`, `--watch-dir`, `--state-dir`, `--socket`, `--active-downloads`, and `--active-seeds`. |
 | `health` | Plain-text daemon health: version, web UI URL, download/state directories, listeners, inbound peer observations, port mapping, debug log status/path, and admission state. Use `--json` for structured output. See [Health](#health). |
 | `logs [-f\|--follow]` | Print the recent 64 KiB tail of `<state_dir>/debug.log` (with `-f`, poll for new lines until Ctrl-C). |
 | `set-bandwidth [--download RATE] [--upload RATE]` | Change one or both daemon-wide caps without restarting torrents. Accepts bytes/s or human units (`2MiB`, `500K`). At least one flag is required; omitted caps stay unchanged; `0` means unlimited. Restart restores configured values. |

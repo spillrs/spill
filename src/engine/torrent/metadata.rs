@@ -15,6 +15,7 @@ use tokio::{
 #[derive(Default)]
 pub(in crate::engine) struct Resources {
     pub(in crate::engine) lsd_peers: Vec<([u8; 20], SocketAddr)>,
+    pub(in crate::engine) direct_peers: Vec<SocketAddr>,
     pub(in crate::engine) shell: Option<Shell>,
     pub(super) progress: Option<super::observation::Observer>,
     pub(in crate::engine) peer_id: Option<[u8; 20]>,
@@ -43,12 +44,14 @@ impl Resources {
     }
 }
 impl crate::engine::torrent::Network {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::engine) async fn resolve(
         &mut self,
         resources: &mut Resources,
         magnet: &Magnet,
         options: &crate::engine::torrent::TorrentOptions,
         bandwidth: crate::engine::bandwidth::Throttle,
+        direct_peers: &mut tokio::sync::mpsc::Receiver<Vec<SocketAddr>>,
         mut stop: watch::Receiver<bool>,
         status: &watch::Sender<crate::engine::torrent::TorrentStatus>,
     ) -> io::Result<OwnedMetainfo> {
@@ -132,8 +135,28 @@ impl crate::engine::torrent::Network {
                 Ok(None)
             }
         };
+        let mut direct_peers_open = true;
+        loop {
+            match direct_peers.try_recv() {
+                Ok(peers) => {
+                    for peer in peers {
+                        if resources.direct_peers.len() < crate::engine::profile::MAX_QUEUED
+                            && !resources.direct_peers.contains(&peer)
+                        {
+                            resources.direct_peers.push(peer);
+                        }
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    direct_peers_open = false;
+                    break;
+                }
+            }
+        }
         for key in identity.wire_keys() {
             contacts.add_direct(key, &options.initial_peers)?;
+            contacts.add_direct(key, &resources.direct_peers)?;
             if let Some(announcer) = manager(key)? {
                 resources.managers.push((key, announcer));
             }
@@ -143,6 +166,7 @@ impl crate::engine::torrent::Network {
             && node.is_none()
             && lsd.is_none()
             && options.initial_peers.is_empty()
+            && resources.direct_peers.is_empty()
         {
             return Err(invalid("no metadata discovery sources are enabled"));
         }
@@ -228,6 +252,29 @@ impl crate::engine::torrent::Network {
                     }
                     result=&mut lookup=>{result?;return Err(invalid("metadata lookup ended"));}
                     Some((key,address))=incoming.recv()=>{let _=contacts.add_dht(key,&[address]);}
+                    peers = async {
+                        if direct_peers_open {
+                            direct_peers.recv().await
+                        } else {
+                            std::future::pending().await
+                        }
+                    } => {
+                        match peers {
+                            Some(peers) => {
+                                for key in identity.wire_keys() {
+                                    let _ = contacts.add_direct(key, &peers);
+                                }
+                                for peer in peers {
+                                    if resources.direct_peers.len() < crate::engine::profile::MAX_QUEUED
+                                        && !resources.direct_peers.contains(&peer)
+                                    {
+                                        resources.direct_peers.push(peer);
+                                    }
+                                }
+                            }
+                            None => direct_peers_open = false,
+                        }
+                    }
                     (key,address)=async { match &mut lsd { Some(lsd) => lsd.next().await, None => std::future::pending().await } }=>{
                         let _=contacts.add_lsd(key,&[address]);
                         if resources.lsd_peers.len() < crate::engine::profile::MAX_QUEUED && !resources.lsd_peers.contains(&(key,address)) {

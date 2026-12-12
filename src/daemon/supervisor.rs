@@ -564,6 +564,13 @@ impl Supervisor {
         }
         Ok(vec![0; layout.files().len()])
     }
+    pub fn add_peers(&self, id: &str, peers: &[std::net::SocketAddr]) -> io::Result<()> {
+        let running = self
+            .running
+            .get(id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "torrent is not running"))?;
+        running.handle.add_peers(peers)
+    }
     pub async fn reannounce(
         &self,
         hash: spill::protocol::identity::TorrentIdentity,

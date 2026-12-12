@@ -341,6 +341,7 @@ pub struct TorrentProgress {
 pub struct TorrentHandle {
     bandwidth: crate::engine::bandwidth::Throttle,
     reannounce: watch::Sender<()>,
+    direct_peers: tokio::sync::mpsc::Sender<Vec<SocketAddr>>,
     stop: watch::Sender<bool>,
     status: watch::Receiver<TorrentStatus>,
     seeding_since: Arc<std::sync::OnceLock<tokio::time::Instant>>,
@@ -437,6 +438,38 @@ impl TorrentHandle {
     }
     pub fn reannounce(&self) {
         self.reannounce.send_replace(());
+    }
+    /// Supply direct peer endpoints to a running torrent without restarting it.
+    /// Rejected for private torrents.
+    pub fn add_peers(&self, peers: &[SocketAddr]) -> io::Result<()> {
+        if self.metainfo().is_some_and(|meta| meta.is_private()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "direct peers are disabled for private torrents",
+            ));
+        }
+        if peers.len() > crate::engine::profile::MAX_QUEUED {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "too many direct peers (maximum {})",
+                    crate::engine::profile::MAX_QUEUED
+                ),
+            ));
+        }
+        if peers.is_empty() {
+            return Ok(());
+        }
+        self.direct_peers
+            .try_send(peers.to_vec())
+            .map_err(|error| match error {
+                tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                    io::Error::new(io::ErrorKind::WouldBlock, "direct peer queue is full")
+                }
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                    io::Error::new(io::ErrorKind::NotConnected, "torrent is not running")
+                }
+            })
     }
     /// Request terminal stop without waiting. Join cleanup before admitting a
     /// replacement that will use the same destination.
@@ -581,6 +614,7 @@ impl TorrentHandle {
             error: None,
         });
         let (reannounce, requests) = watch::channel(());
+        let (direct_peers, direct_peers_rx) = tokio::sync::mpsc::channel(64);
         let (stop, stopping) = watch::channel(false);
         let (status, observer) = watch::channel(initial);
         let seeding_since = Arc::new(std::sync::OnceLock::new());
@@ -604,6 +638,7 @@ impl TorrentHandle {
                         rechecks,
                         upload_reads,
                         requests,
+                        direct_peers: direct_peers_rx,
                         stop: stopping,
                         status: inner_status,
                         seeding_since: inner_seeding_since,
@@ -657,6 +692,7 @@ impl TorrentHandle {
                 inspection,
                 bandwidth: live_bandwidth,
                 reannounce,
+                direct_peers,
                 stop,
                 status: observer,
                 seeding_since,

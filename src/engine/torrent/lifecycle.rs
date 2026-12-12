@@ -37,6 +37,7 @@ pub(super) struct Context {
     pub rechecks: Arc<Semaphore>,
     pub upload_reads: Arc<Semaphore>,
     pub requests: watch::Receiver<()>,
+    pub direct_peers: tokio::sync::mpsc::Receiver<Vec<std::net::SocketAddr>>,
     pub stop: watch::Receiver<bool>,
     pub status: watch::Sender<TorrentStatus>,
     pub seeding_since: Arc<std::sync::OnceLock<tokio::time::Instant>>,
@@ -97,6 +98,7 @@ pub(super) async fn run(
                     magnet,
                     &options,
                     context.bandwidth.clone(),
+                    &mut context.direct_peers,
                     context.stop.clone(),
                     &context.status,
                 )
@@ -321,6 +323,17 @@ pub(super) async fn run(
     };
     let recovery = context.recovery.clone();
     let announce = options.persistence.completion_announce;
+    let mut initial_peers = options.initial_peers;
+    if !meta.is_private() {
+        for peer in std::mem::take(&mut resources.metadata.direct_peers) {
+            if initial_peers.len() >= crate::engine::profile::MAX_QUEUED {
+                break;
+            }
+            if !initial_peers.contains(&peer) {
+                initial_peers.push(peer);
+            }
+        }
+    }
     let runtime_options = RuntimeOptions {
         reannounce: context.requests,
         completed_announces,
@@ -336,7 +349,7 @@ pub(super) async fn run(
         settings: options.settings,
         metainfo: meta,
         profile: options.profile,
-        initial_peers: options.initial_peers,
+        initial_peers,
         lsd_peers: std::mem::take(&mut resources.metadata.lsd_peers),
         dht: None,
         run: options.run,
@@ -353,6 +366,7 @@ pub(super) async fn run(
         &mut resources.runtime,
         runtime_options,
         context.networking,
+        context.direct_peers,
         context.stop,
         context.status,
         context.seeding_since,

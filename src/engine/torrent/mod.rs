@@ -148,11 +148,19 @@ pub(in crate::engine) struct Network {
     pub(in crate::engine) lsd: Option<crate::engine::session::lsd::Handle>,
 }
 
+#[derive(Clone, Default)]
+pub(in crate::engine) enum TrackerTiersUpdate {
+    #[default]
+    Unchanged,
+    Set(Option<Vec<Vec<String>>>),
+}
+
 /// Fully constructed runtime inputs; no builder placeholders or consumed storage.
 pub(in crate::engine) struct RuntimeOptions {
     pub(in crate::engine) reannounce: watch::Receiver<()>,
     pub(in crate::engine) file_priorities:
         watch::Receiver<Option<crate::engine::selection::FileSelection>>,
+    pub(in crate::engine) tracker_tiers: watch::Receiver<TrackerTiersUpdate>,
     pub(in crate::engine) completed_announces: Vec<([u8; 20], bool)>,
     pub(in crate::engine) announce_checkpoint:
         Arc<dyn Fn([u8; 20], bool) -> io::Result<()> + Send + Sync>,
@@ -349,6 +357,7 @@ pub struct TorrentHandle {
     bandwidth: crate::engine::bandwidth::Throttle,
     reannounce: watch::Sender<()>,
     file_priorities: watch::Sender<Option<crate::engine::selection::FileSelection>>,
+    tracker_tiers: watch::Sender<TrackerTiersUpdate>,
     direct_peers: tokio::sync::mpsc::Sender<Vec<SocketAddr>>,
     stop: watch::Sender<bool>,
     status: watch::Receiver<TorrentStatus>,
@@ -472,6 +481,30 @@ impl TorrentHandle {
             crate::engine::selection::FileSelection::from_priorities(meta.layout(), priorities)?;
         self.file_priorities
             .send(Some(selection))
+            .map_err(|_| io::Error::new(io::ErrorKind::NotConnected, "torrent is not running"))
+    }
+    /// Replaces this execution's BEP 12 tracker tiers without restarting it.
+    /// `None` restores the metainfo's built-in trackers; `Some(vec![])` clears them.
+    /// Rejected for metadata inspections, rechecks, or executions that are no longer running.
+    /// This does not persist tracker overrides for a later execution.
+    pub fn set_tracker_tiers(&self, tiers: Option<Vec<Vec<String>>>) -> io::Result<()> {
+        if self.inspection {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "metadata inspection has no payload",
+            ));
+        }
+        if self.recheck {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "recheck cannot change tracker tiers",
+            ));
+        }
+        if let Some(tiers) = &tiers {
+            crate::engine::settings::validate_tracker_tiers(tiers)?;
+        }
+        self.tracker_tiers
+            .send(TrackerTiersUpdate::Set(tiers))
             .map_err(|_| io::Error::new(io::ErrorKind::NotConnected, "torrent is not running"))
     }
     pub fn reannounce(&self) {
@@ -654,6 +687,7 @@ impl TorrentHandle {
         });
         let (reannounce, requests) = watch::channel(());
         let (file_priorities_tx, file_priorities_rx) = watch::channel(None);
+        let (tracker_tiers_tx, tracker_tiers_rx) = watch::channel(TrackerTiersUpdate::Unchanged);
         let (direct_peers, direct_peers_rx) = tokio::sync::mpsc::channel(64);
         let (stop, stopping) = watch::channel(false);
         let (status, observer) = watch::channel(initial);
@@ -680,6 +714,7 @@ impl TorrentHandle {
                         upload_reads,
                         requests,
                         file_priorities: file_priorities_rx,
+                        tracker_tiers: tracker_tiers_rx,
                         direct_peers: direct_peers_rx,
                         stop: stopping,
                         status: inner_status,
@@ -735,6 +770,7 @@ impl TorrentHandle {
                 bandwidth: live_bandwidth,
                 reannounce,
                 file_priorities: file_priorities_tx,
+                tracker_tiers: tracker_tiers_tx,
                 direct_peers,
                 stop,
                 status: observer,

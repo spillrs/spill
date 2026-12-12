@@ -84,7 +84,7 @@ async fn drive(
 
 #[allow(clippy::too_many_arguments)]
 async fn serve(
-    options: &RuntimeOptions,
+    options: &mut RuntimeOptions,
     transfer: &mut Shell,
     network: &mut Discovery,
     mut direct_peers: tokio::sync::mpsc::Receiver<Vec<std::net::SocketAddr>>,
@@ -102,6 +102,8 @@ async fn serve(
     let mut reannounce = options.reannounce.clone();
     let mut file_priorities = options.file_priorities.clone();
     let mut file_priorities_open = true;
+    let mut tracker_tiers = options.tracker_tiers.clone();
+    let mut tracker_tiers_open = true;
     let mut inbound_open = true;
     let mut direct_peers_open = true;
     loop {
@@ -228,6 +230,31 @@ async fn serve(
                         }
                     }
                     Err(_) => file_priorities_open = false,
+                }
+            },
+            changed = tracker_tiers.changed(), if tracker_tiers_open => {
+                match changed {
+                    Ok(()) => {
+                        let update = tracker_tiers.borrow_and_update().clone();
+                        if let super::TrackerTiersUpdate::Set(tiers) = update {
+                            options.settings.tracker_tiers = tiers;
+                            if network.would_switch_private_tracker(options) {
+                                admission.tracker_changed(transfer, network, progress).await?;
+                                while inbound.try_recv().is_ok() {}
+                            }
+                            let counters = super::observation::tracker_counters(transfer)?;
+                            tokio::select! {
+                                biased;
+                                _ = stop.changed() => return Ok(TorrentExit::StopRequested),
+                                result = network.set_tracker_tiers(options, counters) => result?,
+                            }
+                            discovery_dirty = true;
+                            observation_dirty = true;
+                            progress.mark_diagnostics_dirty();
+                            progress.report(transfer, network, status)?;
+                        }
+                    }
+                    Err(_) => tracker_tiers_open = false,
                 }
             },
             peers = async {
@@ -505,6 +532,10 @@ pub(super) async fn run(
         options.settings.file_priorities = priorities.clone();
         options.selection = selection;
         metadata.send_modify(|m| m.file_priorities = Some(priorities));
+    }
+    if let super::TrackerTiersUpdate::Set(tiers) = options.tracker_tiers.borrow_and_update().clone()
+    {
+        options.settings.tracker_tiers = tiers;
     }
     let pieces: Arc<[bool]> = (0..options.metainfo.layout().piece_count())
         .map(|i| crate::engine::bitfield::has(&verified, i))

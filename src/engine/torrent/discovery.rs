@@ -3,16 +3,98 @@ use super::{Network, RuntimeOptions};
 use crate::engine::discovery::{AnnounceOptions, Announcer};
 use std::{io, sync::Arc};
 
+struct TrackerContext {
+    port: tokio::sync::watch::Receiver<u16>,
+    allow_local_network: bool,
+    client: reqwest::Client,
+    udp: crate::engine::session::udp::Transport,
+}
+
 #[derive(Default)]
 pub(super) struct Discovery {
     pub(super) lsd: Option<crate::engine::session::lsd::Registration>,
     pub(super) dht: Vec<crate::engine::dht::Discovery>,
     pub(super) announces: Vec<Announcer>,
+    tracker_context: Option<TrackerContext>,
     pub(super) contacts: Option<crate::engine::session::dial::Contacts>,
     pub(super) dials: Option<crate::engine::session::dial::Client>,
     pub(super) web_seeds: Option<crate::engine::webseed::WebSeeds>,
 }
 impl Discovery {
+    fn resolved_tiers(options: &RuntimeOptions) -> Vec<Vec<Vec<u8>>> {
+        match &options.settings.tracker_tiers {
+            Some(tiers) => tiers
+                .iter()
+                .map(|tier| tier.iter().map(|url| url.as_bytes().to_vec()).collect())
+                .collect(),
+            None => Announcer::metainfo(&options.metainfo),
+        }
+    }
+    pub(super) fn would_switch_private_tracker(&self, options: &RuntimeOptions) -> bool {
+        if !options.settings.trackers || !options.metainfo.is_private() {
+            return false;
+        }
+        let tiers = Self::resolved_tiers(options);
+        self.announces
+            .iter()
+            .any(|announcer| announcer.would_switch_private(&tiers))
+    }
+    pub(super) async fn set_tracker_tiers(
+        &mut self,
+        options: &RuntimeOptions,
+        counters: crate::engine::discovery::Counters,
+    ) -> io::Result<()> {
+        if !options.settings.trackers {
+            return Ok(());
+        }
+        let tiers = Self::resolved_tiers(options);
+        if self.announces.is_empty() {
+            let Some(context) = &self.tracker_context else {
+                return Ok(());
+            };
+            let identity = crate::engine::core::swarm_identity(&options.metainfo);
+            for hash in identity
+                .wire_keys()
+                .filter(|hash| !options.metainfo.is_private() || *hash == identity.wire_key())
+            {
+                if let Some(mut announcer) = Announcer::new(
+                    tiers.clone(),
+                    AnnounceOptions {
+                        hash,
+                        peer: options.peer_id,
+                        port: context.port.clone(),
+                        left: counters.left,
+                        private: options.metainfo.is_private(),
+                        announce_all_tiers: options.settings.announce_all_tiers,
+                        allow_local_network: context.allow_local_network,
+                        client: context.client.clone(),
+                        udp: context.udp.clone(),
+                        completed_announce: options
+                            .completed_announces
+                            .iter()
+                            .find(|(key, _)| *key == hash)
+                            .map(|(_, delivered)| *delivered),
+                        checkpoint: {
+                            let checkpoint = options.announce_checkpoint.clone();
+                            Arc::new(move |delivered| checkpoint(hash, delivered))
+                        },
+                    },
+                )? {
+                    announcer.update_counters(counters);
+                    self.announces.push(announcer);
+                }
+            }
+            return Ok(());
+        }
+        let mut kept = Vec::with_capacity(self.announces.len());
+        for mut announcer in std::mem::take(&mut self.announces) {
+            if announcer.set_tiers(tiers.clone(), counters).await? {
+                kept.push(announcer);
+            }
+        }
+        self.announces = kept;
+        Ok(())
+    }
     pub(super) async fn setup(
         &mut self,
         options: &RuntimeOptions,
@@ -42,14 +124,14 @@ impl Discovery {
             None
         };
         if options.settings.trackers {
+            self.tracker_context = Some(TrackerContext {
+                port: session.advertised_port.clone(),
+                allow_local_network: session.allow_local_network,
+                client: session.tracker_http.clone(),
+                udp: session.tracker_udp.clone(),
+            });
             let identity = crate::engine::core::swarm_identity(&options.metainfo);
-            let tiers: Vec<Vec<Vec<u8>>> = match &options.settings.tracker_tiers {
-                Some(tiers) => tiers
-                    .iter()
-                    .map(|tier| tier.iter().map(|url| url.as_bytes().to_vec()).collect())
-                    .collect(),
-                None => Announcer::metainfo(&options.metainfo),
-            };
+            let tiers = Self::resolved_tiers(options);
             for hash in identity
                 .wire_keys()
                 .filter(|hash| !options.metainfo.is_private() || *hash == identity.wire_key())
@@ -126,6 +208,7 @@ impl Discovery {
             announces = announces.and(a.drain().await);
         }
         self.announces.clear();
+        self.tracker_context = None;
         self.contacts = None;
         let dials = if let Some(d) = &mut self.dials {
             d.shutdown().await

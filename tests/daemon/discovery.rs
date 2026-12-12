@@ -531,9 +531,9 @@ async fn tracker_tiers_override_persists_reannounces_and_resets() {
             let row = daemon.call(json!({"op":"get","id":id})).await;
             let trackers = row["transfer"]["trackers"].as_array();
             if let Some(trackers) = trackers
-                && trackers
-                    .iter()
-                    .any(|t| t["url"] == url_gone && t["state"] == "Error")
+                && trackers.len() == 1
+                && trackers[0]["url"] == url_gone
+                && trackers[0]["state"] == "Error"
             {
                 assert!(
                     row["tracker_error"].as_str().is_some(),
@@ -576,4 +576,239 @@ async fn tracker_tiers_override_persists_reannounces_and_resets() {
     task_a.abort();
     task_b.abort();
     task_gone.abort();
+}
+
+#[tokio::test]
+async fn live_tracker_tiers_update_preserves_peers_and_existing_trackers() {
+    use base64::Engine;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    async fn serve_http(
+        listener: TcpListener,
+        label: &'static str,
+        events: tokio::sync::mpsc::UnboundedSender<(&'static str, String)>,
+    ) {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            let query = line
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .split_once('?')
+                .unwrap()
+                .1;
+            let event = query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("event="))
+                .unwrap_or("none")
+                .to_owned();
+            loop {
+                line.clear();
+                if socket.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let _ = events.send((label, event));
+            let body = b"d8:intervali600e5:peers0:e";
+            let mut socket = socket.into_inner();
+            let _ = socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            let _ = socket.write_all(body).await;
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let tracker_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tracker_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url_a = format!("http://{}/announce", tracker_a.local_addr().unwrap());
+        let url_b = format!("http://{}/announce", tracker_b.local_addr().unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let task_a = tokio::spawn(serve_http(tracker_a, "a", tx.clone()));
+        let task_b = tokio::spawn(serve_http(tracker_b, "b", tx));
+
+        let root = Temp::new();
+        std::fs::create_dir_all(root.0.join("downloads")).unwrap();
+        std::fs::write(root.0.join("downloads/x"), b"abc").unwrap();
+        let torrent = crate::payload::seed_metainfo("x", b"abc", Some(&url_a));
+        let meta = spill::engine::parse_owned(&torrent).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&torrent);
+
+        let mut daemon = Daemon::start(
+            &root.0,
+            DaemonConfig {
+                web_seeds: false,
+                utp: Some(false),
+                ..Default::default()
+            },
+        )
+        .await;
+        let id = daemon
+            .call(json!({
+                "op": "add",
+                "metainfo": b64,
+                "settings": {"trackers": true, "announce_all_tiers": true}
+            }))
+            .await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        daemon.state(&id, "seeding").await;
+        assert_eq!(rx.recv().await.unwrap(), ("a", "started".into()));
+
+        // Connect an active peer that must survive all live tracker_tiers edits.
+        let address = daemon.call(json!({"op": "health"})).await["listen"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut peer = tokio::net::TcpStream::connect(address).await.unwrap();
+        crate::v2_peer::initiate(&mut peer, meta.info_hash().wire_key(), 91, false).await;
+
+        // 1) Append tracker B: B announces started, A is NOT re-announced.
+        daemon
+            .call(json!({"op": "set", "id": id, "values": {"tracker_tiers": [url_a, url_b]}}))
+            .await;
+        assert_eq!(rx.recv().await.unwrap(), ("b", "started".into()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), rx.recv())
+                .await
+                .is_err(),
+            "existing tracker a should not be re-announced"
+        );
+
+        // 2) Remove tracker B: B receives stopped, A stays untouched.
+        daemon
+            .call(json!({"op": "set", "id": id, "values": {"tracker_tiers": [url_a]}}))
+            .await;
+        assert_eq!(rx.recv().await.unwrap(), ("b", "stopped".into()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), rx.recv())
+                .await
+                .is_err()
+        );
+
+        // 3) Clear all trackers: A receives stopped.
+        daemon
+            .call(json!({"op": "set", "id": id, "values": {"tracker_tiers": []}}))
+            .await;
+        assert_eq!(rx.recv().await.unwrap(), ("a", "stopped".into()));
+
+        // 4) Add tracker B from an empty tracker list: B announces started immediately.
+        daemon
+            .call(json!({"op": "set", "id": id, "values": {"tracker_tiers": [url_b]}}))
+            .await;
+        assert_eq!(rx.recv().await.unwrap(), ("b", "started".into()));
+
+        // Peer stayed connected across all four live tracker updates.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), async {
+                loop {
+                    crate::v2_peer::read_frame(&mut peer)
+                        .await
+                        .expect("live tracker_tiers update disconnected peer");
+                }
+            })
+            .await
+            .is_err()
+        );
+
+        drop(peer);
+        daemon.stop().await;
+        task_a.abort();
+        task_b.abort();
+    })
+    .await
+    .expect("live tracker_tiers updates without restart");
+}
+
+#[tokio::test]
+async fn engine_handle_set_tracker_tiers_adds_live_and_validates() {
+    use spill::engine::{
+        Destination, Limits, NetworkOptions, RunPolicy, Session, TorrentOptions, TorrentSource,
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let tracker = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/announce", tracker.local_addr().unwrap());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        loop {
+            let (socket, _) = tracker.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            let _ = tx.send(line.clone());
+            loop {
+                line.clear();
+                if socket.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let body = b"d8:intervali600e5:peers0:e";
+            let mut socket = socket.into_inner();
+            let _ = socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            let _ = socket.write_all(body).await;
+        }
+    });
+
+    let root = Temp::new();
+    std::fs::write(root.0.join("x"), b"abc").unwrap();
+    let torrent = crate::payload::seed_metainfo("x", b"abc", None);
+    let meta = spill::engine::parse_owned(&torrent).unwrap();
+    let session = Session::bind(
+        NetworkOptions {
+            allow_local_network: true,
+            ..Default::default()
+        },
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    let mut options = TorrentOptions::new(
+        TorrentSource::Metainfo(meta),
+        Destination::Adopt(root.0.clone()),
+    );
+    options.run = RunPolicy::Persistent;
+    options.settings.trackers = true;
+    let handle = session.admit(options).unwrap();
+    handle.wait_complete().await.unwrap();
+
+    // Invalid URLs must be rejected immediately.
+    let err = handle
+        .set_tracker_tiers(Some(vec![vec!["ftp://bad/announce".into()]]))
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    // Adding a tracker to a trackerless torrent starts announcing live.
+    handle.set_tracker_tiers(Some(vec![vec![url]])).unwrap();
+    let req = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(req.contains("event=started"), "unexpected announce: {req}");
+
+    handle.stop().await.unwrap();
+    let err = handle.set_tracker_tiers(None).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotConnected);
+    session.shutdown().await.unwrap();
+    server.abort();
 }

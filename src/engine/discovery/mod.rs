@@ -131,23 +131,12 @@ pub(in crate::engine) struct Announcer {
     checkpoint_job: Option<(bool, tokio::task::JoinHandle<io::Result<()>>)>,
 }
 impl Announcer {
-    pub(in crate::engine) fn new(
+    fn parse_trackers(
         tiers: Vec<Vec<Vec<u8>>>,
-        options: AnnounceOptions,
-    ) -> io::Result<Option<Self>> {
-        let AnnounceOptions {
-            hash,
-            peer,
-            port,
-            left,
-            private,
-            announce_all_tiers,
-            allow_local_network,
-            client,
-            udp,
-            completed_announce,
-            checkpoint,
-        } = options;
+        hash: [u8; 20],
+        private: bool,
+        announce_all_tiers: bool,
+    ) -> Vec<Tracker> {
         let mut parsed = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for (tier, urls) in tiers.into_iter().enumerate() {
@@ -194,10 +183,6 @@ impl Announcer {
                 .collect();
             parsed.extend(trackers);
         }
-        if parsed.is_empty() {
-            return Ok(None);
-        }
-        let announce_all_tiers = announce_all_tiers && !private;
         // Private URLs can have different authorization even on the same host.
         if !private {
             for i in 0..parsed.len() {
@@ -217,6 +202,30 @@ impl Announcer {
                     parsed.swap(i, j);
                 }
             }
+        }
+        parsed
+    }
+    pub(in crate::engine) fn new(
+        tiers: Vec<Vec<Vec<u8>>>,
+        options: AnnounceOptions,
+    ) -> io::Result<Option<Self>> {
+        let AnnounceOptions {
+            hash,
+            peer,
+            port,
+            left,
+            private,
+            announce_all_tiers,
+            allow_local_network,
+            client,
+            udp,
+            completed_announce,
+            checkpoint,
+        } = options;
+        let announce_all_tiers = announce_all_tiers && !private;
+        let parsed = Self::parse_trackers(tiers, hash, private, announce_all_tiers);
+        if parsed.is_empty() {
+            return Ok(None);
         }
         let completed_pending = completed_announce == Some(false);
         let completed_pending_tiers = if completed_pending && announce_all_tiers {
@@ -663,6 +672,112 @@ impl Announcer {
                 }
             }
         }
+    }
+    pub(in crate::engine) fn would_switch_private(&self, tiers: &[Vec<Vec<u8>>]) -> bool {
+        if !self.private {
+            return false;
+        }
+        let Some(active) = self.trackers.get(self.selected) else {
+            return false;
+        };
+        !tiers
+            .iter()
+            .flatten()
+            .any(|raw| String::from_utf8_lossy(raw) == active.status.url.as_str())
+    }
+    pub(in crate::engine) async fn set_tiers(
+        &mut self,
+        tiers: Vec<Vec<Vec<u8>>>,
+        counters: Counters,
+    ) -> io::Result<bool> {
+        self.update_counters(counters);
+        let parsed = Self::parse_trackers(tiers, self.hash, self.private, self.announce_all_tiers);
+        let old_selected_url = self
+            .trackers
+            .get(self.selected)
+            .map(|tracker| tracker.status.url.clone());
+        let mut old_by_url: std::collections::HashMap<String, Tracker> =
+            std::mem::take(&mut self.trackers)
+                .into_iter()
+                .map(|tracker| (tracker.status.url.clone(), tracker))
+                .collect();
+        let mut merged = Vec::with_capacity(parsed.len());
+        for new_tracker in parsed {
+            if let Some(mut existing) = old_by_url.remove(&new_tracker.status.url) {
+                existing.status.tier = new_tracker.status.tier;
+                existing.status.slot = new_tracker.status.slot;
+                merged.push(existing);
+            } else {
+                merged.push(new_tracker);
+            }
+        }
+        let mut removed: Vec<Tracker> = old_by_url.into_values().collect();
+        for tracker in &mut removed {
+            tracker.pending = None;
+            if !tracker.restart {
+                tracker.stopped_counters = Some(tracker.session_counters(counters));
+            }
+        }
+        let mut exchanges: Vec<_> = removed
+            .iter()
+            .enumerate()
+            .filter(|(_, tracker)| tracker.registered && !tracker.disabled)
+            .map(|(index, tracker)| (index, self.exchange(tracker, Some(AnnounceEvent::Stopped))))
+            .collect();
+        if !exchanges.is_empty() {
+            let _ = timeout(
+                Duration::from_secs(5),
+                std::future::poll_fn(|cx| {
+                    exchanges.retain_mut(|(index, exchange)| match exchange.as_mut().poll(cx) {
+                        std::task::Poll::Pending => true,
+                        std::task::Poll::Ready(reply) => {
+                            if reply.is_ok_and(|reply| reply.error.is_none()) {
+                                removed[*index].registered = false;
+                            }
+                            false
+                        }
+                    });
+                    if exchanges.is_empty() {
+                        std::task::Poll::Ready(())
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                }),
+            )
+            .await;
+        }
+        self.trackers = merged;
+        if self.private {
+            if let Some(position) = old_selected_url.as_deref().and_then(|url| {
+                self.trackers
+                    .iter()
+                    .position(|tracker| tracker.status.url == url)
+            }) {
+                self.selected = position;
+            } else {
+                self.selected = 0;
+                if let Some(active) = self.trackers.first_mut() {
+                    active.restart = true;
+                    active.baseline = Some(counters);
+                }
+            }
+        } else {
+            self.selected = 0;
+        }
+        if self.completed_pending && self.announce_all_tiers {
+            let active = self.active_tiers();
+            if self.completed_delivered_any {
+                self.completed_pending_tiers
+                    .retain(|tier| active.contains(tier));
+                if self.completed_pending_tiers.is_empty() {
+                    self.start_checkpoint(true);
+                    self.acknowledge().await?;
+                }
+            } else {
+                self.completed_pending_tiers = active;
+            }
+        }
+        Ok(!self.trackers.is_empty())
     }
     pub(in crate::engine) async fn retire_tracker(&mut self, previous: usize, counters: Counters) {
         if !self.trackers[previous].restart {

@@ -59,39 +59,44 @@ impl Default for TorrentSettings {
         }
     }
 }
+pub(in crate::engine) fn validate_tracker_tiers(tiers: &[Vec<String>]) -> io::Result<()> {
+    let mut count = 0usize;
+    for tier in tiers {
+        if tier.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tracker_tiers must not contain empty tiers",
+            ));
+        }
+        for raw in tier {
+            count += 1;
+            if count > MAX_TRACKER_URLS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("tracker_tiers exceeds {MAX_TRACKER_URLS} URLs"),
+                ));
+            }
+            if raw.len() > MAX_TRACKER_URL_LEN {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("tracker URL exceeds {MAX_TRACKER_URL_LEN} bytes"),
+                ));
+            }
+            if parse_tracker_url(raw).is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid tracker URL: {raw}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl TorrentSettings {
     pub fn validate(&self) -> io::Result<()> {
         if let Some(tiers) = &self.tracker_tiers {
-            let mut count = 0usize;
-            for tier in tiers {
-                if tier.is_empty() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "tracker_tiers must not contain empty tiers",
-                    ));
-                }
-                for raw in tier {
-                    count += 1;
-                    if count > MAX_TRACKER_URLS {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("tracker_tiers exceeds {MAX_TRACKER_URLS} URLs"),
-                        ));
-                    }
-                    if raw.len() > MAX_TRACKER_URL_LEN {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("tracker URL exceeds {MAX_TRACKER_URL_LEN} bytes"),
-                        ));
-                    }
-                    if parse_tracker_url(raw).is_none() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("invalid tracker URL: {raw}"),
-                        ));
-                    }
-                }
-            }
+            validate_tracker_tiers(tiers)?;
         }
         Ok(())
     }

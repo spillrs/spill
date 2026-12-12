@@ -1106,6 +1106,23 @@ impl Supervisor {
             Err(error) => Err(error),
         }
     }
+    pub fn set_torrent_tracker_tiers(
+        &self,
+        id: &str,
+        tiers: Option<Vec<Vec<String>>>,
+    ) -> io::Result<bool> {
+        let Some(running) = self.running.get(id) else {
+            return Ok(false);
+        };
+        if running.recheck || running.quarantined {
+            return Ok(false);
+        }
+        match running.handle.set_tracker_tiers(tiers) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
     pub fn set_bandwidth(&self, download: Option<u64>, upload: Option<u64>) -> Value {
         let (current_download, current_upload) = self.session.bandwidth_limits();
         self.session.set_bandwidth_limits(

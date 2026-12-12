@@ -14,8 +14,18 @@ use std::{
 use tokio::sync::watch;
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
+const CLAIM_MARKER: &str = ".spill-claim";
 
 type Fingerprint = (u64, u64, u64, Option<SystemTime>);
+
+#[derive(PartialEq, Eq)]
+enum Candidate {
+    Claimed {
+        claim_name: OsString,
+        original_name: OsString,
+    },
+    Fresh(OsString),
+}
 
 enum Claimed {
     Skipped,
@@ -60,8 +70,8 @@ async fn scan_once(
     stop: &watch::Receiver<bool>,
 ) {
     let scan_dir = dir.to_path_buf();
-    let names = match tokio::task::spawn_blocking(move || list_candidates(&scan_dir)).await {
-        Ok(Ok(names)) => names,
+    let candidates = match tokio::task::spawn_blocking(move || list_candidates(&scan_dir)).await {
+        Ok(Ok(candidates)) => candidates,
         Ok(Err(error)) => {
             tracing::warn!(watch_dir = %dir.display(), %error, "watch_dir_scan_failed");
             return;
@@ -71,55 +81,87 @@ async fn scan_once(
             return;
         }
     };
-    invalid_seen.retain(|name, _| names.contains(name));
-    for name in names {
+    invalid_seen.retain(|name, _| {
+        candidates
+            .iter()
+            .any(|candidate| matches!(candidate, Candidate::Fresh(fresh) if fresh == name))
+    });
+    for candidate in candidates {
         if *stop.borrow() {
             break;
         }
-        let prev_invalid = invalid_seen.get(&name).copied();
-        let probe_dir = dir.to_path_buf();
-        let probe_name = name.clone();
-        let probe = match tokio::task::spawn_blocking(move || {
-            probe_candidate(&probe_dir, &probe_name, prev_invalid)
-        })
-        .await
-        {
-            Ok(Ok(probe)) => probe,
-            Ok(Err(error)) => {
-                tracing::warn!(file = %dir.join(&name).display(), %error, "watch_dir_read_failed");
-                continue;
+        let (name, claimed) = match candidate {
+            Candidate::Claimed {
+                claim_name,
+                original_name,
+            } => {
+                let read_dir = dir.to_path_buf();
+                let read_claim = claim_name.clone();
+                let claimed = match tokio::task::spawn_blocking(move || {
+                    read_existing_claim(&read_dir, read_claim)
+                })
+                .await
+                {
+                    Ok(Ok(claimed)) => claimed,
+                    Ok(Err(error)) => {
+                        tracing::warn!(file = %dir.join(&claim_name).display(), %error, "watch_dir_claim_read_failed");
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(file = %dir.join(&claim_name).display(), %error, "watch_dir_claim_read_panicked");
+                        continue;
+                    }
+                };
+                (original_name, claimed)
             }
-            Err(error) => {
-                tracing::warn!(file = %dir.join(&name).display(), %error, "watch_dir_read_panicked");
-                continue;
-            }
-        };
-        match probe {
-            Probe::Skipped => continue,
-            Probe::Defer(fp) => {
-                invalid_seen.insert(name, fp);
-                continue;
-            }
-            Probe::Claim => {}
-        }
+            Candidate::Fresh(name) => {
+                let prev_invalid = invalid_seen.get(&name).copied();
+                let probe_dir = dir.to_path_buf();
+                let probe_name = name.clone();
+                let probe = match tokio::task::spawn_blocking(move || {
+                    probe_candidate(&probe_dir, &probe_name, prev_invalid)
+                })
+                .await
+                {
+                    Ok(Ok(probe)) => probe,
+                    Ok(Err(error)) => {
+                        tracing::warn!(file = %dir.join(&name).display(), %error, "watch_dir_read_failed");
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(file = %dir.join(&name).display(), %error, "watch_dir_read_panicked");
+                        continue;
+                    }
+                };
+                match probe {
+                    Probe::Skipped => continue,
+                    Probe::Defer(fp) => {
+                        invalid_seen.insert(name, fp);
+                        continue;
+                    }
+                    Probe::Claim => {}
+                }
 
-        // Claim the directory entry atomically before reading and ingesting it so a
-        // concurrent replacement at the original name is never marked by this cycle.
-        let claim_dir = dir.to_path_buf();
-        let claim_name = name.clone();
-        let claimed = match tokio::task::spawn_blocking(move || {
-            claim_and_read(&claim_dir, &claim_name)
-        })
-        .await
-        {
-            Ok(Ok(claimed)) => claimed,
-            Ok(Err(error)) => {
-                tracing::warn!(file = %dir.join(&name).display(), %error, "watch_dir_claim_failed");
-                continue;
-            }
-            Err(error) => {
-                tracing::warn!(file = %dir.join(&name).display(), %error, "watch_dir_claim_panicked");
-                continue;
+                // Claim the directory entry atomically before reading and ingesting it so a
+                // concurrent replacement at the original name is never marked by this cycle.
+                let claim_dir = dir.to_path_buf();
+                let claim_name = name.clone();
+                let claimed = match tokio::task::spawn_blocking(move || {
+                    claim_and_read(&claim_dir, &claim_name)
+                })
+                .await
+                {
+                    Ok(Ok(claimed)) => claimed,
+                    Ok(Err(error)) => {
+                        tracing::warn!(file = %dir.join(&name).display(), %error, "watch_dir_claim_failed");
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(file = %dir.join(&name).display(), %error, "watch_dir_claim_panicked");
+                        continue;
+                    }
+                };
+                (name, claimed)
             }
         };
         let (claim_name, bytes) = match claimed {
@@ -176,14 +218,40 @@ async fn scan_once(
                     error = reply.error.as_deref().unwrap_or("add failed"),
                     "watch_dir_transient_error"
                 );
+                // Try restoring the original name without overwriting any replacement;
+                // if a replacement already exists, the claim remains and retries next scan.
                 restore_claim(dir, &name, claim_name).await;
             }
         }
     }
 }
 
-fn list_candidates(dir: &Path) -> io::Result<Vec<OsString>> {
-    let mut out = Vec::new();
+fn is_torrent_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("torrent"))
+}
+
+fn parse_claim_name(name: &str) -> Option<OsString> {
+    let rest = name.strip_prefix('.')?;
+    if let Some(original) = rest.strip_suffix(CLAIM_MARKER) {
+        return is_torrent_name(original).then(|| OsString::from(original));
+    }
+    let (original, suffix) = rest.rsplit_once(CLAIM_MARKER)?;
+    let digits = suffix.strip_prefix('.')?;
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && is_torrent_name(original)
+    {
+        return Some(OsString::from(original));
+    }
+    None
+}
+
+fn list_candidates(dir: &Path) -> io::Result<Vec<Candidate>> {
+    let mut claimed = Vec::new();
+    let mut fresh = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = match entry {
             Ok(entry) => entry,
@@ -200,20 +268,24 @@ fn list_candidates(dir: &Path) -> io::Result<Vec<OsString>> {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if name_str.starts_with('.') {
+        if let Some(original_name) = parse_claim_name(name_str) {
+            claimed.push((name, original_name));
             continue;
         }
-        if !Path::new(name_str)
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("torrent"))
-        {
-            continue;
+        if is_torrent_name(name_str) {
+            fresh.push(name);
         }
-        out.push(name);
     }
-    out.sort();
-    Ok(out)
+    claimed.sort_by(|a, b| a.0.cmp(&b.0));
+    fresh.sort();
+    Ok(claimed
+        .into_iter()
+        .map(|(claim_name, original_name)| Candidate::Claimed {
+            claim_name,
+            original_name,
+        })
+        .chain(fresh.into_iter().map(Candidate::Fresh))
+        .collect())
 }
 
 fn open_dir(dir: &Path) -> io::Result<File> {
@@ -270,6 +342,23 @@ fn probe_candidate(
     }
 }
 
+fn read_existing_claim(dir: &Path, claim_name: OsString) -> io::Result<Claimed> {
+    let dir_fd = open_dir(dir)?;
+    match read_bounded_nofollow(&dir_fd, &claim_name)? {
+        Some(((_, _, len, _), bytes)) => {
+            if bytes.len() > spill::engine::profile::MAX_META {
+                Ok(Claimed::TooLarge {
+                    claim_name,
+                    size: len.max(bytes.len() as u64),
+                })
+            } else {
+                Ok(Claimed::Ready { claim_name, bytes })
+            }
+        }
+        None => Ok(Claimed::Skipped),
+    }
+}
+
 fn claim_and_read(dir: &Path, name: &OsString) -> io::Result<Claimed> {
     let dir_fd = open_dir(dir)?;
     let Some(claim_name) = claim_entry(&dir_fd, name)? else {
@@ -303,7 +392,7 @@ fn claim_entry(dir: &File, name: &OsString) -> io::Result<Option<OsString>> {
     for attempt in 0u32..1000 {
         let mut target = OsString::from(".");
         target.push(name);
-        target.push(".spill-claim");
+        target.push(CLAIM_MARKER);
         if attempt > 0 {
             target.push(format!(".{attempt}"));
         }

@@ -114,7 +114,7 @@ pub(in crate::engine) fn create(
 pub(in crate::engine) fn adopt_partial_cancellable(
     root: File,
     meta: &OwnedMetainfo,
-    record: impl FnOnce(&DestinationBinding) -> io::Result<()>,
+    record: impl Fn(&DestinationBinding) -> io::Result<()>,
     canceled: impl Fn() -> bool,
 ) -> io::Result<FileStorage> {
     let lock = create_lock(&root)?;
@@ -126,10 +126,40 @@ pub(in crate::engine) fn adopt_partial_cancellable(
     let paths = PayloadPaths::new(meta)?;
     let leases = paths.lease_existing_for_adopt_partial(&root, meta.layout())?;
     check_canceled(&canceled)?;
-    let binding = DestinationBinding::new(meta, false)?;
-    record(&binding)?;
+    let pending = DestinationBinding::new_adopt_partial(meta)?;
+    record(&pending)?;
     let files = paths.finish_adopt_partial(&root, meta.layout(), leases)?;
-    Ok(FileStorage::named(meta.clone(), files, root)?.with_binding(binding, None))
+    let finalized = DestinationBinding::new(meta, false)?;
+    record(&finalized)?;
+    Ok(FileStorage::named(meta.clone(), files, root)?.with_binding(finalized, None))
+}
+
+/// Resume an interrupted partial adoption whose writable binding was recorded
+/// before sizing/creation finished and no resume checkpoint exists yet.
+pub(in crate::engine) fn resume_adopt_partial(
+    root: File,
+    meta: &OwnedMetainfo,
+    binding: &DestinationBinding,
+    record: impl Fn(&DestinationBinding) -> io::Result<()>,
+    canceled: impl Fn() -> bool,
+) -> io::Result<FileStorage> {
+    let lock = create_lock(&root)?;
+    let _guard = lock.lock().unwrap();
+    check_canceled(&canceled)?;
+    if !root.metadata()?.is_dir() {
+        return Err(invalid("output is not a directory"));
+    }
+    if !binding.is_adopt_partial() {
+        return Err(invalid("binding is not a partial adoption"));
+    }
+    check_binding(meta, Some(binding), false)?;
+    let paths = PayloadPaths::new(meta)?;
+    let leases = paths.lease_existing_for_adopt_partial(&root, meta.layout())?;
+    check_canceled(&canceled)?;
+    let files = paths.finish_adopt_partial(&root, meta.layout(), leases)?;
+    let finalized = DestinationBinding::new(meta, false)?;
+    record(&finalized)?;
+    Ok(FileStorage::named(meta.clone(), files, root)?.with_binding(finalized, None))
 }
 
 /// Probe final files without creating payloads, then verify once under the
@@ -231,9 +261,13 @@ fn check_binding(
     binding: Option<&DestinationBinding>,
     read_only: bool,
 ) -> io::Result<DestinationBinding> {
-    let record = DestinationBinding::new(meta, read_only)?;
-    if binding.is_some_and(|binding| binding != &record) {
-        return Err(invalid("download destination paths changed"));
+    let expected = DestinationBinding::new(meta, read_only)?;
+    if let Some(binding) = binding {
+        if binding.is_read_only() != expected.is_read_only() || binding.paths() != expected.paths()
+        {
+            return Err(invalid("download destination paths changed"));
+        }
+        return Ok(binding.clone());
     }
-    Ok(record)
+    Ok(expected)
 }

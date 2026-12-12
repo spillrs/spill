@@ -21,7 +21,12 @@ async fn watch_dir_ingests_torrents_marks_duplicates_and_rejects_invalid_and_sym
         std::os::unix::fs::symlink(&external, watch_dir.join("linked.torrent")).unwrap();
         std::fs::write(watch_dir.join(".hidden.torrent"), &valid_meta).unwrap();
 
-        DaemonConfig::default().write(&root.0);
+        DaemonConfig {
+            active_downloads: 4,
+            active_seeds: 4,
+            ..DaemonConfig::default()
+        }
+        .write(&root.0);
         let config_path = root.0.join("config.toml");
         let existing = std::fs::read_to_string(&config_path).unwrap();
         std::fs::write(
@@ -110,4 +115,94 @@ fn relative_watch_dir_is_rejected_by_config_check() {
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[tokio::test]
+async fn watch_dir_recovers_leftover_claims_without_clobbering_replacements() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let root = Temp::new();
+        let watch_dir = root.0.join("watch");
+        std::fs::create_dir_all(&watch_dir).unwrap();
+
+        let downloads = root.0.join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+
+        let payloads = [
+            ("item-a", b"leftover-claim-payload".as_slice()),
+            ("item-b", b"replacement-payload".as_slice()),
+            ("item-c", b"fresh-payload".as_slice()),
+            ("item-d", b"numbered-claim-payload".as_slice()),
+        ];
+        for (name, bytes) in payloads {
+            std::fs::write(downloads.join(name), bytes).unwrap();
+        }
+        let claim_meta = seed_metainfo("item-a", payloads[0].1, None);
+        let replacement_meta = seed_metainfo("item-b", payloads[1].1, None);
+        let fresh_meta = seed_metainfo("item-c", payloads[2].1, None);
+        let numbered_claim_meta = seed_metainfo("item-d", payloads[3].1, None);
+
+        // Simulate an interrupted daemon that left behind claim files alongside a
+        // replacement at the original filename, a fresh torrent, and an unrelated hidden file.
+        std::fs::write(watch_dir.join(".dup.torrent.spill-claim"), &claim_meta).unwrap();
+        std::fs::write(watch_dir.join("dup.torrent"), &replacement_meta).unwrap();
+        std::fs::write(watch_dir.join("fresh.torrent"), &fresh_meta).unwrap();
+        std::fs::write(
+            watch_dir.join(".numbered.torrent.spill-claim.1"),
+            &numbered_claim_meta,
+        )
+        .unwrap();
+        std::fs::write(watch_dir.join(".unrelated-hidden.torrent"), &fresh_meta).unwrap();
+
+        DaemonConfig {
+            active_downloads: 4,
+            active_seeds: 4,
+            ..DaemonConfig::default()
+        }
+        .write(&root.0);
+        let config_path = root.0.join("config.toml");
+        let existing = std::fs::read_to_string(&config_path).unwrap();
+        std::fs::write(
+            &config_path,
+            format!("watch_dir = {}\n{existing}", json!(watch_dir)),
+        )
+        .unwrap();
+
+        let mut daemon = Daemon::start_config(&root.0).await;
+
+        let expected_markers = [
+            watch_dir.join("dup.torrent.added"),
+            watch_dir.join("dup.torrent.added.1"),
+            watch_dir.join("fresh.torrent.added"),
+            watch_dir.join("numbered.torrent.added"),
+        ];
+        loop {
+            if expected_markers.iter().all(|path| path.exists()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        assert!(!watch_dir.join(".dup.torrent.spill-claim").exists());
+        assert!(!watch_dir.join("dup.torrent").exists());
+        assert!(!watch_dir.join("fresh.torrent").exists());
+        assert!(!watch_dir.join(".numbered.torrent.spill-claim.1").exists());
+        assert!(watch_dir.join(".unrelated-hidden.torrent").exists());
+
+        let list = daemon.call(json!({"op":"list"})).await;
+        let torrents = list["torrents"].as_array().unwrap();
+        assert_eq!(torrents.len(), 4);
+        let mut names: Vec<&str> = torrents
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["item-a", "item-b", "item-c", "item-d"]);
+        for entry in torrents {
+            daemon.state(entry["id"].as_str().unwrap(), "seeding").await;
+        }
+
+        daemon.stop().await;
+    })
+    .await
+    .expect("watch_dir claim recovery test");
 }

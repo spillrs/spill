@@ -110,9 +110,19 @@ pub(in crate::engine) struct AnnounceOptions {
     pub(in crate::engine) completed_announce: Option<bool>,
     pub(in crate::engine) checkpoint: Arc<dyn Fn(bool) -> io::Result<()> + Send + Sync>,
 }
+struct Retiring {
+    url: String,
+    parsed: Option<Url>,
+    exchange: Pending,
+}
+impl Retiring {
+    fn matches(&self, tracker: &Tracker) -> bool {
+        self.url == tracker.status.url || (self.parsed.is_some() && self.parsed == tracker.url)
+    }
+}
 pub(in crate::engine) struct Announcer {
     trackers: Vec<Tracker>,
-    retiring: Vec<Pending>,
+    retiring: Vec<Retiring>,
     private: bool,
     announce_all_tiers: bool,
     selected: usize,
@@ -337,13 +347,18 @@ impl Announcer {
             tracker.next_announce = Instant::now();
         }
     }
+    fn is_retiring(&self, tracker: &Tracker) -> bool {
+        self.retiring
+            .iter()
+            .any(|retiring| retiring.matches(tracker))
+    }
     fn next_due(&self) -> Instant {
         if self.trackers.is_empty() {
             return Instant::now() + Duration::from_secs(60);
         }
         if self.private {
             let tracker = &self.trackers[self.selected];
-            return if tracker.disabled || tracker.pending.is_some() {
+            return if tracker.disabled || tracker.pending.is_some() || self.is_retiring(tracker) {
                 Instant::now() + Duration::from_secs(60)
             } else {
                 tracker.next_announce.max(tracker.next_allowed)
@@ -355,7 +370,7 @@ impl Announcer {
             if self.announce_all_tiers && done_tier == Some(tracker.status.tier) {
                 continue;
             }
-            if tracker.pending.is_none() {
+            if tracker.pending.is_none() && !self.is_retiring(tracker) {
                 let due = tracker.next_announce.max(tracker.next_allowed);
                 earliest = Some(earliest.map_or(due, |at: Instant| at.min(due)));
             }
@@ -517,6 +532,7 @@ impl Announcer {
                     && (!self.announce_all_tiers || !self.tier_completed(tier));
                 let completing = tier_completing && working;
                 if tracker.pending.is_none()
+                    && !self.is_retiring(tracker)
                     && (completing || now + Duration::from_secs(1) >= tracker.next_announce)
                     && (completing || now >= tracker.next_allowed)
                 {
@@ -539,20 +555,34 @@ impl Announcer {
                 }
             }
             let due = self.next_due();
-            let (index, result) = tokio::select! {
+            let reply = tokio::select! {
                 reply = std::future::poll_fn(|cx| {
-                    self.retiring
-                        .retain_mut(|exchange| exchange.as_mut().poll(cx).is_pending());
+                    let mut unblocked = false;
+                    self.retiring.retain_mut(|retiring| match retiring.exchange.as_mut().poll(cx) {
+                        std::task::Poll::Pending => true,
+                        std::task::Poll::Ready(_) => {
+                            if self.trackers.iter().any(|tracker| retiring.matches(tracker)) {
+                                unblocked = true;
+                            }
+                            false
+                        }
+                    });
+                    if unblocked {
+                        return std::task::Poll::Ready(None);
+                    }
                     for (index, tracker) in self.trackers.iter_mut().enumerate() {
                         if let Some((_, exchange)) = &mut tracker.pending
                             && let std::task::Poll::Ready(reply) = exchange.as_mut().poll(cx)
                         {
-                            return std::task::Poll::Ready((index, reply));
+                            return std::task::Poll::Ready(Some((index, reply)));
                         }
                     }
                     std::task::Poll::Pending
                 }) => reply,
                 _ = tokio::time::sleep_until(due), if !self.trackers.is_empty() => continue,
+            };
+            let Some((index, result)) = reply else {
+                continue;
             };
             let (sent_event, _) = self.trackers[index].pending.take().expect("exchange");
             let mut retry_interval = Duration::ZERO;
@@ -707,7 +737,11 @@ impl Announcer {
             }
             if tracker.registered && !tracker.disabled && self.retiring.len() < 128 {
                 let exchange = self.exchange(&tracker, Some(AnnounceEvent::Stopped));
-                self.retiring.push(exchange);
+                self.retiring.push(Retiring {
+                    url: tracker.status.url,
+                    parsed: tracker.url,
+                    exchange,
+                });
             }
         }
         self.trackers = merged;
@@ -766,7 +800,11 @@ impl Announcer {
                 )
             })
             .collect();
-        exchanges.extend(self.retiring.drain(..).map(|exchange| (None, exchange)));
+        exchanges.extend(
+            self.retiring
+                .drain(..)
+                .map(|retiring| (None, retiring.exchange)),
+        );
         if exchanges.is_empty() {
             return;
         }

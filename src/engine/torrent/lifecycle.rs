@@ -224,12 +224,19 @@ pub(super) async fn run(
                 stop
             };
             let record = |binding: &DestinationBinding| {
-                *recovery.lock().unwrap() = Some(RecoveryState {
-                    binding: binding.clone(),
-                    resume: None,
-                    completed_announces: Vec::new(),
-                });
-                if let Some(callback) = binding_callback {
+                {
+                    let mut guard = recovery.lock().unwrap();
+                    if let Some(state) = guard.as_mut() {
+                        state.binding = binding.clone();
+                    } else {
+                        *guard = Some(RecoveryState {
+                            binding: binding.clone(),
+                            resume: None,
+                            completed_announces: Vec::new(),
+                        });
+                    }
+                }
+                if let Some(callback) = binding_callback.as_ref() {
                     callback(binding.clone())?;
                 }
                 Ok(())
@@ -262,12 +269,24 @@ pub(super) async fn run(
                     record,
                     canceled,
                 ),
-                Destination::Recover { root, state } => provisioning::reopen_for_recovery(
-                    File::open(root)?,
-                    &prepared_meta,
-                    &state.binding,
-                    canceled,
-                ),
+                Destination::Recover { root, state } => {
+                    if state.binding.is_adopt_partial() && state.resume.is_none() {
+                        provisioning::resume_adopt_partial(
+                            File::open(root)?,
+                            &prepared_meta,
+                            &state.binding,
+                            record,
+                            canceled,
+                        )
+                    } else {
+                        provisioning::reopen_for_recovery(
+                            File::open(root)?,
+                            &prepared_meta,
+                            &state.binding,
+                            canceled,
+                        )
+                    }
+                }
                 Destination::Remote(_) => unreachable!("remote skips local provisioning"),
             })();
             // Only the provisioning cancellation probe marks this, not callback errors.

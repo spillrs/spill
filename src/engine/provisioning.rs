@@ -13,7 +13,7 @@ mod file;
 mod named;
 pub(in crate::engine) use named::{
     adopt_complete_cancellable, adopt_partial_cancellable, create, open_cancellable,
-    reopen_for_recovery,
+    reopen_for_recovery, resume_adopt_partial,
 };
 pub use named::{remove, verify};
 pub(in crate::engine) mod paths;
@@ -39,6 +39,8 @@ pub(in crate::engine) struct FileStorage {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DestinationBinding {
     read_only: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    adopt_partial: bool,
     paths: Vec<String>,
 }
 impl DestinationBinding {
@@ -46,6 +48,7 @@ impl DestinationBinding {
         let all = PayloadPaths::new(meta)?;
         Ok(Self {
             read_only,
+            adopt_partial: false,
             paths: all
                 .paths
                 .into_iter()
@@ -55,8 +58,16 @@ impl DestinationBinding {
                 .collect(),
         })
     }
+    pub(in crate::engine) fn new_adopt_partial(meta: &OwnedMetainfo) -> io::Result<Self> {
+        let mut binding = Self::new(meta, false)?;
+        binding.adopt_partial = true;
+        Ok(binding)
+    }
     pub fn is_read_only(&self) -> bool {
         self.read_only
+    }
+    pub(in crate::engine) fn is_adopt_partial(&self) -> bool {
+        self.adopt_partial
     }
     pub fn paths(&self) -> &[String] {
         &self.paths

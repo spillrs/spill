@@ -150,7 +150,13 @@ async fn magnet_selection_merges_before_metadata_and_survives_restart() {
         assert!(completed["verified_bytes"].as_u64().unwrap() < completed["total_bytes"].as_u64().unwrap());
         let files = daemon.call(json!({"op":"files","id":id})).await;
         for (index, file) in files["files"].as_array().unwrap().iter().enumerate() {
-            assert_eq!(file["priority"], if index == 0 || index == last { "normal" } else { "skip" });
+            let selected = index == 0 || index == last;
+            assert_eq!(file["priority"], if selected { "normal" } else { "skip" });
+            if selected {
+                assert_eq!(file["verified_bytes"], file["length"]);
+            } else if index == middle {
+                assert_eq!(file["verified_bytes"], 0);
+            }
         }
         let address = daemon.call(json!({"op":"health"})).await["listen"].as_str().unwrap().to_owned();
         let mut peer = tokio::net::TcpStream::connect(address).await.unwrap();

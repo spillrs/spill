@@ -100,13 +100,16 @@ function renderFileManifest(page, pending, filterText = '') {
     (dirty ? `<button class="primary" data-file-save ${busy || !online ? 'disabled' : ''}>Save changes (${dirty})</button><button class="secondary" data-file-discard ${busy ? 'disabled' : ''}>Discard</button>` : '') +
     `</div>`;
   const summary = page.total_files ? `${page.offset+1}–${page.offset+page.files.length} of ${page.total_files}` : '0 files';
-  return location + controls + (page.files.length ? telemetryTable([remote ? 'Torrent file' : 'Final path','Size','Priority'], page.files.map(f => {
+  return location + controls + (page.files.length ? telemetryTable([remote ? 'Torrent file' : 'Final path','Size','Done','Priority'], page.files.map(f => {
     const current = pending.has(f.index) ? pending.get(f.index) : f.priority;
     const shownPath = f.final_path ?? f.path;
     const label = f.padding ? `${shownPath} [padding]` : shownPath;
+    const verified = f.verified_bytes ?? 0;
+    const done = f.padding ? '—' : f.length === 0 ? '100%' : verified >= f.length ? '100%' : `${Math.min(99.9, 100 * verified / f.length).toFixed(1)}%`;
     return [
       `<span title="${esc(shownPath)}">${esc(label)}</span>`,
       byteValue(f.length),
+      f.padding ? '—' : `<span title="${esc(`${bytes(verified)} / ${bytes(f.length)}`)}">${done}</span>`,
       f.padding
         ? `<span class="neutral-bool">skip (padding)</span>`
         : `<select ${busy || !online ? 'disabled' : ''} data-file-priority="${f.index}" data-focus-key="priority-${f.index}" aria-label="Priority for ${esc(f.path)}">${['skip','normal','high'].map(p => `<option value="${p}" ${p === current ? 'selected' : ''}>${p}</option>`).join('')}</select>`

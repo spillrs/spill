@@ -462,18 +462,32 @@ fn list_text(rows: &[Value]) {
     }
 }
 fn files_text(files: &[Value]) {
-    println!("{:>5}  {:>10}  {:<8}  PATH", "INDEX", "SIZE", "PRIORITY");
+    println!(
+        "{:>5}  {:>10}  {:>6}  {:<8}  PATH",
+        "INDEX", "SIZE", "DONE", "PRIORITY"
+    );
     for file in files {
         let index = file["index"].as_u64().unwrap_or(0);
-        let length = human_bytes(file["length"].as_u64().unwrap_or(0));
+        let length_bytes = file["length"].as_u64().unwrap_or(0);
+        let length = human_bytes(length_bytes);
+        let padding = file["padding"] == true;
+        let done = if padding {
+            "-".to_owned()
+        } else if length_bytes == 0 {
+            "100%".to_owned()
+        } else {
+            let verified = file["verified_bytes"].as_u64().unwrap_or(0);
+            if verified >= length_bytes {
+                "100%".to_owned()
+            } else {
+                let pct = ((verified as f64 / length_bytes as f64) * 100.0).min(99.9);
+                format!("{pct:.1}%")
+            }
+        };
         let priority = file["priority"].as_str().unwrap_or("?");
         let path = clean(file["path"].as_str().unwrap_or(""));
-        let tag = if file["padding"] == true {
-            " [padding]"
-        } else {
-            ""
-        };
-        println!("{index:>5}  {length:>10}  {priority:<8}  {path}{tag}");
+        let tag = if padding { " [padding]" } else { "" };
+        println!("{index:>5}  {length:>10}  {done:>6}  {priority:<8}  {path}{tag}");
     }
 }
 fn get_text(row: &Value) {

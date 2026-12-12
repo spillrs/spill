@@ -381,6 +381,16 @@ impl TorrentHandle {
     pub fn file_priorities(&self) -> Option<Vec<crate::engine::selection::FilePriority>> {
         self.metadata.borrow().file_priorities.clone()
     }
+    /// Verified data bytes per manifest file once metadata is available,
+    /// indexed like `Layout::files`. Padding and empty files report zero.
+    pub fn file_verified_bytes(&self) -> Option<Vec<u64>> {
+        let meta = self.metainfo()?;
+        let map = self.status.borrow().progress.verified_piece_map.clone();
+        Some(crate::engine::selection::file_verified_bytes_from_map(
+            meta.layout(),
+            &map,
+        ))
+    }
     /// Retain the latest acknowledged binding and checkpoints for another execution.
     /// This is an in-memory observation; use [`Persistence`] for process recovery.
     pub fn recovery(&self) -> Option<RecoveryState> {

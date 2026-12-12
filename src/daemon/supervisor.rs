@@ -536,6 +536,34 @@ impl Supervisor {
         }
         view
     }
+    pub fn file_verified_bytes(&self, row: &Row) -> io::Result<Vec<u64>> {
+        let Some(meta) = row.parsed.as_deref() else {
+            return Ok(Vec::new());
+        };
+        if let Some(running) = self.running.get(&row.id)
+            && running.handle.snapshot().progress.recovered
+            && let Some(verified) = running.handle.file_verified_bytes()
+        {
+            return Ok(verified);
+        }
+        let layout = meta.layout();
+        if row.remote {
+            if let Some(header) = self.db.remote_load(&row.id).map_err(io_error)? {
+                return Ok(spill::engine::selection::file_verified_bytes(
+                    layout,
+                    &header.verified,
+                ));
+            }
+        } else if !row.checkpoint.resume.is_empty()
+            && let Ok(resume) = spill::protocol::resume::decode(meta, &row.checkpoint.resume)
+        {
+            return Ok(spill::engine::selection::file_verified_bytes(
+                layout,
+                &resume.verified,
+            ));
+        }
+        Ok(vec![0; layout.files().len()])
+    }
     pub async fn reannounce(
         &self,
         hash: spill::protocol::identity::TorrentIdentity,

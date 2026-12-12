@@ -73,7 +73,7 @@ IDs; `list` text mode displays a 12-character prefix for compact columns.
 | `status` | Daemon health followed by the torrent table (both included in `--json`). |
 | `get ID` | Concise summary for one torrent in text mode; complete JSON (settings, accounting, peers, trackers, DHT, storage) with `--json`. |
 | `set ID KEY=VALUE ...` | Change per-torrent settings. Values are JSON (numbers, `true`/`false`, arrays, sparse priority maps) or human rate/duration shorthands (`2MiB`, `500K`, `24h`, `7d`). See [Changing settings with `set`](#changing-settings-with-set). |
-| `files ID` | Aligned table of files in torrent order: index, size, priority, path (marking `[padding]` entries). Requires metadata. |
+| `files ID` | Aligned table of files in torrent order: index, size, verified progress, priority, path (marking `[padding]` entries). JSON includes `verified_bytes` per file. Requires metadata. |
 | `export ID [-o PATH]` | Export a torrent's stored `.torrent` metainfo bytes. Writes raw bytes to stdout by default, or to a new file with `-o` (never replacing an existing file or symlink). `--json` without `-o` prints `{"id","name","metainfo"}` (base64). Requires metadata. |
 | `pause ID... \| --all` | Stop one or more torrents (or all torrents) and keep them paused across restarts. |
 | `resume ID... \| --all` | Allow one or more paused torrents (or all torrents) to run again (they may wait for a free slot). |

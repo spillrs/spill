@@ -497,6 +497,7 @@ impl Control {
                     planned = spill::engine::provisioning::planned_paths(meta).ok();
                     planned.as_deref().unwrap_or_default()
                 };
+                let verified = supervisor.file_verified_bytes(&row)?;
                 let mut paths = paths.iter();
                 let files = meta.layout().files().iter().enumerate().map(|(index,f)| {
                     let final_path = (f.kind() == spill::protocol::metainfo::FileKind::Data)
@@ -504,7 +505,7 @@ impl Control {
                         .flatten();
                     json!({"index":index,"path":f.path().iter().map(|s|String::from_utf8_lossy(s)).collect::<Vec<_>>().join("/"),
                         "final_path":final_path,"padding":f.kind() == spill::protocol::metainfo::FileKind::Padding,
-                        "length":f.length(),"priority":priorities.file_priorities()[index]})
+                        "length":f.length(),"verified_bytes":verified[index],"priority":priorities.file_priorities()[index]})
                 }).collect::<Vec<_>>();
                 Ok(json!({"id":row.id,"destination":destination,"files":files}))
             }

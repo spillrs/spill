@@ -46,6 +46,8 @@ mod udp_trackers;
 mod urls;
 #[path = "daemon/v2.rs"]
 mod v2;
+#[path = "daemon/watch.rs"]
+mod watch;
 #[path = "daemon/web.rs"]
 mod web;
 #[path = "daemon/web_seeds.rs"]

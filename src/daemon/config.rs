@@ -18,6 +18,8 @@ pub(crate) const SEED_QUEUE_BYTES: usize = 32 * spill::engine::profile::BLOCK_LE
 pub struct Config {
     pub state_dir: PathBuf,
     pub download_dir: PathBuf,
+    #[serde(deserialize_with = "optional_path")]
+    pub watch_dir: Option<PathBuf>,
     pub control_socket: PathBuf,
     pub listen: SocketAddr,
     #[serde(deserialize_with = "web_listen")]
@@ -48,6 +50,12 @@ fn web_listen<'de, D: serde::Deserializer<'de>>(
         return Ok(None);
     }
     value.parse().map(Some).map_err(serde::de::Error::custom)
+}
+fn optional_path<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<PathBuf>, D::Error> {
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(value.filter(|s| !s.is_empty()).map(PathBuf::from))
 }
 fn mapping_gateway<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -119,6 +127,7 @@ impl Default for Config {
         Self {
             state_dir: state_dir(),
             download_dir: home().join("Downloads"),
+            watch_dir: None,
             control_socket: socket(),
             listen: "0.0.0.0:6881".parse().unwrap(),
             web_listen: Some("127.0.0.1:8080".parse().unwrap()),
@@ -159,6 +168,9 @@ impl Config {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
                 config.state_dir = expand_tilde(&config.state_dir)?;
                 config.download_dir = expand_tilde(&config.download_dir)?;
+                if let Some(dir) = &config.watch_dir {
+                    config.watch_dir = Some(expand_tilde(dir)?);
+                }
                 config.control_socket = expand_tilde(&config.control_socket)?;
                 Ok(config)
             }
@@ -208,6 +220,14 @@ impl Config {
                     format!("{name} must be an absolute path (or start with ~/ when HOME is set)"),
                 ));
             }
+        }
+        if let Some(path) = &self.watch_dir
+            && !path.is_absolute()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "watch_dir must be an absolute path (or start with ~/ when HOME is set)",
+            ));
         }
         Ok(())
     }

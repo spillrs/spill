@@ -4,14 +4,14 @@ spill reads a TOML 1.1 file only when started with `spill serve --config PATH`
 (or via the service registered by `spill service install`). Without it, every
 key below takes its default. Generate a commented starter file with
 `spill config init`. CLI flags on `spill serve`
-(`--listen`, `--web`, `--no-web`, `--download-dir`, `--state-dir`, `--socket`,
+(`--listen`, `--web`, `--no-web`, `--download-dir`, `--watch-dir`, `--state-dir`, `--socket`,
 `--active-downloads`, `--active-seeds`) override values from the config file or
 defaults. The file is limited to 64 KiB. Validate edits without touching a
 running daemon using `spill serve --config PATH --check`.
 
 Rules that apply to the whole file:
 
-- `state_dir`, `download_dir`, and `control_socket` must be absolute paths, or
+- `state_dir`, `download_dir`, `watch_dir`, and `control_socket` must be absolute paths, or
   start with `~/` (expanded against `HOME`). Environment variables are not expanded.
 - Unknown keys are errors, so typos are caught at startup.
 - Invalid values exit with code 2 before starting the runtime.
@@ -30,6 +30,7 @@ Downloads default to `~/Downloads` on both platforms. If you override
 |---|---|---|
 | `state_dir` | `~/.local/state/spill` | Catalog (`catalog.sqlite`), lock file and debug log (`debug.log`). Created with mode `0700`. Two daemons cannot share one state directory. Overriding `state_dir` does not move the default `control_socket`. |
 | `download_dir` | `~/Downloads` | Where new torrents are saved unless `add` gives an output directory. `spill serve` enforces umask `0077` (`0600` files / `0700` dirs) as part of its single-user design. |
+| `watch_dir` | unset | Optional directory scanned every second for regular non-hidden `.torrent` files (symlinks are ignored). Ingested files are added with daemon defaults and renamed to `.added`; invalid files that remain unchanged across two scans are renamed to `.failed`. |
 | `control_socket` | `$XDG_RUNTIME_DIR/spill.sock`, else `~/.local/state/spill/spill.sock` | Unix socket for `spill`. Created with mode `0600`. Independent of `state_dir`; set explicitly if running a second instance. |
 | `listen` | `"0.0.0.0:6881"` | Address and port for TCP peers and for uTP peers, the DHT and UDP trackers (UDP, same port). Both must be free. `"[::]:6881"` listens on IPv6 and IPv4 (dual-stack). |
 | `web_listen` | `"127.0.0.1:8080"` | Address for the web interface. Must be a loopback address. Set `""` (or pass `--no-web`) to disable HTTP. |

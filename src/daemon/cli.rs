@@ -50,6 +50,9 @@ pub struct ServeArgs {
     /// Default directory for downloaded torrents (relative paths resolve from the current directory).
     #[arg(long, value_name = "DIR")]
     pub download_dir: Option<PathBuf>,
+    /// Directory watched for new .torrent files to add automatically.
+    #[arg(long, value_name = "DIR")]
+    pub watch_dir: Option<PathBuf>,
     /// Directory for catalog, lock file, and debug log (relative paths resolve from the current directory).
     #[arg(long, value_name = "DIR")]
     pub state_dir: Option<PathBuf>,

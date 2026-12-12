@@ -18,6 +18,7 @@ mod settings;
 mod setup;
 mod supervisor;
 mod verify;
+mod watch;
 mod web;
 use clap::{CommandFactory, FromArgMatches, parser::ValueSource};
 use std::{
@@ -212,6 +213,9 @@ fn load_config(
     if let Some(dir) = &args.download_dir {
         config.download_dir = resolve_path(dir)?;
     }
+    if let Some(dir) = &args.watch_dir {
+        config.watch_dir = Some(resolve_path(dir)?);
+    }
     if let Some(dir) = &args.state_dir {
         config.state_dir = resolve_path(dir)?;
     }
@@ -242,6 +246,7 @@ fn check_config(
                 "config": args.config.as_ref().map(|p| p.display().to_string()),
                 "state_dir": config.state_dir,
                 "download_dir": config.download_dir,
+                "watch_dir": config.watch_dir,
                 "control_socket": config.control_socket,
                 "listen": config.listen,
                 "web_listen": config.web_listen,
@@ -426,6 +431,21 @@ async fn serve(
     } else {
         None
     };
+    let watcher = if let Some(dir) = config.watch_dir.clone() {
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("cannot create watch_dir {}: {e}", dir.display()),
+            )
+        })?;
+        Some(tokio::spawn(watch::run(
+            dir,
+            control.clone(),
+            stopping.clone(),
+        )))
+    } else {
+        None
+    };
     let mut clients = JoinSet::new();
     let mut dht_tick = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_secs(300),
@@ -504,6 +524,14 @@ async fn serve(
         s.shutdown.send_replace(true);
         s.joined_shutdown().await
     };
+    if let Some(mut watcher) = watcher
+        && tokio::time::timeout(Duration::from_secs(1), &mut watcher)
+            .await
+            .is_err()
+    {
+        watcher.abort();
+        let _ = watcher.await;
+    }
     if let Some(mut web) = web
         && tokio::time::timeout(Duration::from_secs(1), &mut web)
             .await

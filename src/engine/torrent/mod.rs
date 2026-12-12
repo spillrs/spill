@@ -44,6 +44,11 @@ pub enum Destination {
     Create(PathBuf),
     /// Verify an existing read-only seed without taking write/delete authority.
     Adopt(PathBuf),
+    /// Opt-in writable adoption of an existing directory or partial payload:
+    /// opens existing regular files in place (resizing if needed), creates
+    /// missing files as `.part`, and verifies every piece to retain matching
+    /// data and download only missing or mismatched pieces.
+    AdoptPartial(PathBuf),
     /// Reopen payload authorized by a previous binding in its original root.
     Recover { root: PathBuf, state: RecoveryState },
     /// Store verified pieces as S3 objects with external checkpoint persistence.

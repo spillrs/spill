@@ -61,6 +61,13 @@ pub(super) fn safe_name(raw: &[u8]) -> io::Result<Vec<u8>> {
     Ok(name)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::engine) enum OpenMode {
+    Create,
+    Recover,
+    AdoptPartial,
+}
+
 /// Validated on-disk paths, built once and indexed for file observations.
 #[derive(PartialEq, Eq)]
 pub(in crate::engine) struct PayloadPaths {
@@ -138,7 +145,7 @@ impl PayloadPaths {
         &self,
         payload: &File,
         layout: &Layout<'_>,
-        create: bool,
+        mode: OpenMode,
     ) -> io::Result<Vec<Option<File>>> {
         let mut files = Vec::with_capacity(self.paths.len());
         let mut seen = BTreeSet::new();
@@ -151,7 +158,7 @@ impl PayloadPaths {
                 // can recreate missing files; their new fingerprint forces recheck.
                 let parent = parent(payload, path, true)?;
                 let existing = stored_name(&parent, path)?;
-                if create && existing.is_some() {
+                if mode == OpenMode::Create && existing.is_some() {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
                         "file already exists; choose another output directory",
@@ -176,7 +183,14 @@ impl PayloadPaths {
                         let _ = unlinkat(&parent, name.as_os_str(), AtFlags::empty());
                         return Err(error);
                     }
-                } else if !create
+                } else if mode == OpenMode::AdoptPartial {
+                    if !meta.is_file() {
+                        return Err(invalid("destination requires regular files"));
+                    }
+                    if meta.len() != entry.length() {
+                        file.set_len(entry.length())?;
+                    }
+                } else if mode == OpenMode::Recover
                     && entry.length() > 0
                     && name == partial_name(path)
                     && meta.is_file()
@@ -198,6 +212,41 @@ impl PayloadPaths {
             })?);
         }
         Ok(files)
+    }
+    pub(in crate::engine) fn validate_adopt_partial(
+        &self,
+        root: &File,
+        layout: &Layout<'_>,
+    ) -> io::Result<()> {
+        let mut seen = BTreeSet::new();
+        for (path, entry) in self.paths.iter().zip(layout.files()) {
+            if entry.kind() != FileKind::Data {
+                continue;
+            }
+            let result = (|| {
+                if let Some(parent) = optional_parent(root, path)?
+                    && let Some(name) = stored_name(&parent, path)?
+                {
+                    let stat = statat(&parent, &name, AtFlags::SYMLINK_NOFOLLOW)?;
+                    if rustix::fs::FileType::from_raw_mode(stat.st_mode)
+                        != rustix::fs::FileType::RegularFile
+                    {
+                        return Err(invalid("destination requires regular files"));
+                    }
+                    if !seen.insert((stat.st_dev, stat.st_ino)) {
+                        return Err(invalid("payload files alias on this filesystem"));
+                    }
+                }
+                Ok(())
+            })();
+            result.map_err(|error: io::Error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("payload {}: {error}", OsStr::from_bytes(path).display()),
+                )
+            })?;
+        }
+        Ok(())
     }
     pub(in crate::engine) fn reject_existing(
         &self,

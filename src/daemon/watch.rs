@@ -90,6 +90,7 @@ async fn scan_once(
                 url: None,
                 output_dir: None,
                 remote: false,
+                adopt_partial: false,
                 paused: false,
                 settings: serde_json::Map::new(),
             })

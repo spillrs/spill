@@ -51,6 +51,8 @@ pub enum Request {
         #[serde(default)]
         remote: bool,
         #[serde(default)]
+        adopt_partial: bool,
+        #[serde(default)]
         paused: bool,
         #[serde(default)]
         settings: Map<String, Value>,
@@ -208,6 +210,7 @@ impl Control {
             url,
             output_dir,
             remote,
+            adopt_partial,
             ..
         } = &mut request
         {
@@ -223,6 +226,11 @@ impl Control {
             if *remote && output_dir.is_some() {
                 return Err(Error::Invalid(
                     "remote storage cannot use output_dir".into(),
+                ));
+            }
+            if *remote && *adopt_partial {
+                return Err(Error::Invalid(
+                    "remote storage cannot use adopt_partial".into(),
                 ));
             }
             if output_dir.as_ref().is_some_and(|path| !path.is_absolute()) {
@@ -298,6 +306,7 @@ impl Control {
                 url: _,
                 output_dir,
                 remote,
+                adopt_partial,
                 paused,
                 settings,
             } => {
@@ -348,6 +357,7 @@ impl Control {
                     magnet,
                     output_dir,
                     remote,
+                    adopt_partial,
                     intent: if paused { Intent::Paused } else { Intent::Run },
                     settings,
                     checkpoint: Checkpoint::default(),

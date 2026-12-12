@@ -12,7 +12,8 @@ use verify::{check_canceled, verify_content_cancellable};
 mod file;
 mod named;
 pub(in crate::engine) use named::{
-    adopt_complete_cancellable, create, open_cancellable, reopen_for_recovery,
+    adopt_complete_cancellable, adopt_partial_cancellable, create, open_cancellable,
+    reopen_for_recovery,
 };
 pub use named::{remove, verify};
 pub(in crate::engine) mod paths;

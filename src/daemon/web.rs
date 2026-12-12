@@ -164,6 +164,8 @@ struct Upload {
     #[serde(default)]
     remote: bool,
     #[serde(default)]
+    adopt_partial: bool,
+    #[serde(default)]
     paused: bool,
     settings: Option<String>,
 }
@@ -199,6 +201,7 @@ async fn upload(
             url: None,
             output_dir: options.output_dir,
             remote: options.remote,
+            adopt_partial: options.adopt_partial,
             paused: options.paused,
             settings,
         })

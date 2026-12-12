@@ -15,6 +15,9 @@ pub struct Arguments {
     /// Directory to save downloaded files (created if missing; defaults to current directory).
     #[arg(short, long, value_name = "DIR", default_value = ".")]
     output: PathBuf,
+    /// Adopt an existing partial directory in place, verifying matching pieces and downloading missing ones.
+    #[arg(long)]
+    adopt_partial: bool,
     /// Allow connecting to peers or trackers on private/loopback networks and enable LSD.
     #[arg(long)]
     allow_local_network: bool,
@@ -38,7 +41,12 @@ pub async fn run(args: &Arguments, json: bool) -> io::Result<()> {
         Limits::default(),
     )
     .await?;
-    let mut options = TorrentOptions::new(source, Destination::Open(output_dir.clone()));
+    let destination = if args.adopt_partial {
+        Destination::AdoptPartial(output_dir.clone())
+    } else {
+        Destination::Open(output_dir.clone())
+    };
+    let mut options = TorrentOptions::new(source, destination);
     options.run = RunPolicy::UntilComplete;
     let mut torrent = match session.admit(options) {
         Ok(handle) => handle,

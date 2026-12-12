@@ -89,7 +89,7 @@ pub(in crate::engine) fn open_cancellable(
     PayloadPaths::new(meta)?.reject_existing(&root, meta.layout())?;
     let binding = DestinationBinding::new(meta, false)?;
     record(&binding)?;
-    open_bound(root, meta, None, true, &canceled)
+    open_bound(root, meta, None, paths::OpenMode::Create, true, &canceled)
 }
 
 pub(in crate::engine) fn create(
@@ -103,7 +103,36 @@ pub(in crate::engine) fn create(
     check_canceled(&canceled)?;
     PayloadPaths::new(meta)?.reject_existing(&root, meta.layout())?;
     record(&DestinationBinding::new(meta, false)?)?;
-    open_bound(root, meta, None, true, &canceled)
+    open_bound(root, meta, None, paths::OpenMode::Create, true, &canceled)
+}
+
+/// Opt-in writable adoption of an existing partial folder: validates existing
+/// regular files, records a writable binding before mutating paths, resizes
+/// mismatched existing files in place, and creates missing files as `.part` so
+/// storage recovery verifies every piece and downloads only what is missing.
+pub(in crate::engine) fn adopt_partial_cancellable(
+    root: File,
+    meta: &OwnedMetainfo,
+    record: impl FnOnce(&DestinationBinding) -> io::Result<()>,
+    canceled: impl Fn() -> bool,
+) -> io::Result<FileStorage> {
+    let lock = create_lock(&root)?;
+    let _guard = lock.lock().unwrap();
+    check_canceled(&canceled)?;
+    if !root.metadata()?.is_dir() {
+        return Err(invalid("output is not a directory"));
+    }
+    PayloadPaths::new(meta)?.validate_adopt_partial(&root, meta.layout())?;
+    let binding = DestinationBinding::new(meta, false)?;
+    record(&binding)?;
+    open_bound(
+        root,
+        meta,
+        None,
+        paths::OpenMode::AdoptPartial,
+        false,
+        &canceled,
+    )
 }
 
 /// Probe final files without creating payloads, then verify once under the
@@ -134,13 +163,21 @@ pub(in crate::engine) fn reopen_for_recovery(
     binding: &DestinationBinding,
     canceled: impl Fn() -> bool,
 ) -> io::Result<FileStorage> {
-    open_bound(root, meta, Some(binding), false, &canceled)
+    open_bound(
+        root,
+        meta,
+        Some(binding),
+        paths::OpenMode::Recover,
+        false,
+        &canceled,
+    )
 }
 
 fn open_bound(
     root: File,
     meta: &OwnedMetainfo,
     binding: Option<&DestinationBinding>,
+    mode: paths::OpenMode,
     verify: bool,
     canceled: &dyn Fn() -> bool,
 ) -> io::Result<FileStorage> {
@@ -156,7 +193,7 @@ fn open_bound(
         return finish_read_only(root, paths, meta, files, binding, verify, canceled);
     }
     let record = check_binding(meta, binding, false)?;
-    let files = paths.files_at(&root, meta.layout(), binding.is_none())?;
+    let files = paths.files_at(&root, meta.layout(), mode)?;
     Ok(FileStorage::named(meta.clone(), files, root)?.with_binding(record, None))
 }
 

@@ -2,7 +2,7 @@
 
 ```text
 spill [--socket PATH] serve [--config PATH] [--check] [OPTIONS]
-spill [--json] download SOURCE [-o DIR] [--allow-local-network] [--no-port-mapping]
+spill [--json] download SOURCE [-o DIR] [--adopt-partial] [--allow-local-network] [--no-port-mapping]
 spill [--json] config init [--output PATH] [--force]
 spill [--json] service install [--config PATH] [--no-start] | print [--config PATH] | uninstall
 spill [--json] create [OPTIONS] TARGET
@@ -67,7 +67,7 @@ IDs; `list` text mode displays a 12-character prefix for compact columns.
 
 | Command | What it does |
 |---|---|
-| `add SOURCE... [--output DIR \| --remote] [--paused] [--set KEY=VALUE]...` | Add one or more local `.torrent` files (or `-` for stdin), `magnet:` links, or HTTP(S) torrent URLs. Relative `--output` paths resolve from the current directory; defaults to `download_dir`. `--remote` stores verified pieces in the configured [`[remote_storage]`](configuration.md#remote-s3-storage-remote_storage) bucket instead of local files (cannot be combined with `--output`). `--paused` prevents startup; repeated `--set` overrides daemon defaults before startup. Prints each torrent ID (one per line in text mode). Existing torrents are errors except for magnet `so` selection updates; see [File selection](torrents.md#file-selection). |
+| `add SOURCE... [--output DIR \| --remote] [--adopt-partial] [--paused] [--set KEY=VALUE]...` | Add one or more local `.torrent` files (or `-` for stdin), `magnet:` links, or HTTP(S) torrent URLs. Relative `--output` paths resolve from the current directory; defaults to `download_dir`. `--remote` stores verified pieces in the configured [`[remote_storage]`](configuration.md#remote-s3-storage-remote_storage) bucket instead of local files (cannot be combined with `--output` or `--adopt-partial`). `--adopt-partial` opts into adopting an existing partial directory in place (verifying matching pieces, repairing mismatched/truncated files, and downloading missing ones). `--paused` prevents startup; repeated `--set` overrides daemon defaults before startup. Prints each torrent ID (one per line in text mode). Existing torrents are errors except for magnet `so` selection updates; see [File selection](torrents.md#file-selection). |
 | `list [--watch]` | Compact table of torrents: 12-char ID, state, selected progress and `%`, rates, peers, ETA, name, and any `Error:` / `Tracker:` lines. `--watch` refreshes every second until Ctrl-C. |
 | `wait ID... [--timeout SECS]` | Poll the daemon until every specified torrent reaches completion. Exits non-zero immediately if a torrent records `last_error`, disappears, or exceeds `--timeout`. |
 | `status` | Daemon health followed by the torrent table (both included in `--json`). |
@@ -97,7 +97,7 @@ IDs; `list` text mode displays a 12-character prefix for compact columns.
 
 | Command | What it does |
 |---|---|
-| `download SOURCE [-o DIR] [--allow-local-network] [--no-port-mapping]` | One-shot download of a local `.torrent` (or `-`), magnet link, or HTTP(S) torrent URL into `DIR` (default `.`), then exit cleanly. |
+| `download SOURCE [-o DIR] [--adopt-partial] [--allow-local-network] [--no-port-mapping]` | One-shot download of a local `.torrent` (or `-`), magnet link, or HTTP(S) torrent URL into `DIR` (default `.`), then exit cleanly. Pass `--adopt-partial` to verify and reuse matching pieces from an existing partial directory in place. |
 | `config init [--output PATH] [--force]` | Write a commented starter config to the platform user config path (or `-` for stdout). |
 | `service install [--config PATH] [--no-start]` | Create a default config if missing, write the user systemd unit (Linux) or LaunchAgent plist (macOS) pointing to the current `spill` binary, and start it. |
 | `service print [--config PATH]` | Print the generated user-service definition to stdout without modifying files or service state. |

@@ -231,6 +231,7 @@ All destinations require an existing root directory:
 | `Open` | Create new payload, or verify and adopt an already complete seed. |
 | `Create` | Refuse existing payload. |
 | `Adopt` | Verify an existing read-only seed. |
+| `AdoptPartial` | Opt-in writable adoption of an existing partial directory: keep matching pieces, repair mismatched or truncated files, and download missing ones. |
 | `Recover` | Reopen a previous execution using its recorded destination binding and checkpoints. |
 | `Remote` | Store verified pieces as S3 objects with external checkpoint persistence. |
 

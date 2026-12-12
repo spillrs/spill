@@ -1019,6 +1019,7 @@ impl Supervisor {
                         completed_announces: row.checkpoint.completed_announces.clone(),
                     },
                 },
+                None if row.adopt_partial => Destination::AdoptPartial(row.output_dir.clone()),
                 None => Destination::Open(row.output_dir.clone()),
             }
         };

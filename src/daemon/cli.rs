@@ -102,6 +102,9 @@ pub enum Operation {
         /// Store verified pieces in the configured S3 bucket instead of local files.
         #[arg(long, conflicts_with = "output")]
         remote: bool,
+        /// Adopt an existing partial directory in place, verifying matching pieces and downloading missing ones.
+        #[arg(long, conflicts_with = "remote")]
+        adopt_partial: bool,
         /// Add paused, without starting discovery or payload I/O.
         #[arg(long)]
         paused: bool,
@@ -748,6 +751,7 @@ fn build_add_request(
     source: String,
     output: Option<PathBuf>,
     remote: bool,
+    adopt_partial: bool,
     paused: bool,
     settings: Vec<String>,
 ) -> Result<Request, Error> {
@@ -799,6 +803,7 @@ fn build_add_request(
         url,
         output_dir,
         remote,
+        adopt_partial,
         paused,
         settings: parse_values(settings)?,
     })
@@ -874,11 +879,13 @@ async fn run_batch(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_add(
     socket: &Path,
     sources: Vec<String>,
     output: Option<PathBuf>,
     remote: bool,
+    adopt_partial: bool,
     paused: bool,
     settings: Vec<String>,
     json: bool,
@@ -891,6 +898,7 @@ async fn run_add(
             source.clone(),
             output.clone(),
             remote,
+            adopt_partial,
             paused,
             settings.clone(),
         ) {
@@ -1137,10 +1145,21 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
             sources,
             output,
             remote,
+            adopt_partial,
             paused,
             settings,
         } => {
-            return run_add(&socket, sources, output, remote, paused, settings, json).await;
+            return run_add(
+                &socket,
+                sources,
+                output,
+                remote,
+                adopt_partial,
+                paused,
+                settings,
+                json,
+            )
+            .await;
         }
         Operation::Pause { ids, all } => {
             let ids = resolve_ids(&socket, ids, all).await?;

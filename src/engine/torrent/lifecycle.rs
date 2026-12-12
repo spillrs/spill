@@ -255,6 +255,12 @@ pub(super) async fn run(
                     record(storage.binding())?;
                     Ok(storage)
                 }
+                Destination::AdoptPartial(root) => provisioning::adopt_partial_cancellable(
+                    File::open(root)?,
+                    &prepared_meta,
+                    record,
+                    canceled,
+                ),
                 Destination::Recover { root, state } => provisioning::reopen_for_recovery(
                     File::open(root)?,
                     &prepared_meta,

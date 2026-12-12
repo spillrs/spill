@@ -378,3 +378,120 @@ async fn payload_removal_preserves_unrelated_files_and_removes_catalog_entry() {
     );
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn adopt_partial_reuses_verified_files_repairs_truncated_and_fetches_missing() {
+    use base64::{Engine, prelude::BASE64_STANDARD};
+    let root = Temp::new();
+    let source = WebSeed::files(
+        &[
+            ("/test/a", b"aaaa"),
+            ("/test/b", b"bbbb"),
+            ("/test/c", b"cccc"),
+        ],
+        false,
+    )
+    .await;
+    let bytes = multifile_metainfo(
+        &source.url,
+        &[
+            ("a", b"aaaa", false),
+            ("b", b"bbbb", false),
+            ("c", b"cccc", false),
+        ],
+    );
+    let output = root.0.join("downloads");
+    std::fs::create_dir_all(output.join("test")).unwrap();
+    // File a is complete and valid; file b is truncated and corrupt; file c is missing.
+    std::fs::write(output.join("test/a"), b"aaaa").unwrap();
+    std::fs::write(output.join("test/b"), b"xx").unwrap();
+
+    let mut daemon = Daemon::start(&root.0, DaemonConfig::default()).await;
+    // remote + adopt_partial must be rejected.
+    let bad = daemon
+        .raw(json!({
+            "op": "add",
+            "metainfo": BASE64_STANDARD.encode(&bytes),
+            "remote": true,
+            "adopt_partial": true
+        }))
+        .await;
+    assert_eq!(bad["code"], 2);
+
+    // Add paused first, restart daemon, then resume to prove adopt_partial persists in catalog.
+    let id = daemon
+        .call(json!({
+            "op": "add",
+            "metainfo": BASE64_STANDARD.encode(&bytes),
+            "output_dir": output,
+            "adopt_partial": true,
+            "paused": true
+        }))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    daemon.state(&id, "paused").await;
+    daemon.stop().await;
+
+    let mut daemon = Daemon::start_config(&root.0).await;
+    daemon.call(json!({"op": "resume", "id": id})).await;
+    let row = daemon.state(&id, "seeding").await;
+    assert_eq!(row["verified_bytes"], 12);
+    assert_eq!(std::fs::read(output.join("test/a")).unwrap(), b"aaaa");
+    assert_eq!(std::fs::read(output.join("test/b")).unwrap(), b"bbbb");
+    assert_eq!(std::fs::read(output.join("test/c")).unwrap(), b"cccc");
+    // File a's piece (piece 0) was already valid on disk and must NOT have been fetched.
+    {
+        let requests = source.requests.lock().unwrap();
+        assert!(
+            !requests.iter().any(|(path, _, _)| path == "/test/a"),
+            "already-verified file a should not be re-downloaded: {requests:?}"
+        );
+        assert!(requests.iter().any(|(path, _, _)| path == "/test/b"));
+        assert!(requests.iter().any(|(path, _, _)| path == "/test/c"));
+    }
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn adopt_partial_rejects_symlinks_without_modifying_targets() {
+    use spill::engine::{
+        Destination, Limits, NetworkOptions, RunPolicy, Session, TorrentOptions, TorrentSource,
+    };
+    let root = Temp::new();
+    let downloads = root.0.join("downloads");
+    std::fs::create_dir_all(downloads.join("test")).unwrap();
+    let outside = root.0.join("outside.txt");
+    std::fs::write(&outside, b"keep").unwrap();
+    std::os::unix::fs::symlink(&outside, downloads.join("test/a")).unwrap();
+
+    let source = WebSeed::files(&[("/test/a", b"aaaa"), ("/test/b", b"bbbb")], false).await;
+    let bytes = multifile_metainfo(&source.url, &[("a", b"aaaa", false), ("b", b"bbbb", false)]);
+    let meta = spill::engine::parse_owned(&bytes).unwrap();
+    let session = Session::bind(
+        NetworkOptions {
+            allow_local_network: true,
+            ..Default::default()
+        },
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    let mut options = TorrentOptions::new(
+        TorrentSource::Metainfo(meta),
+        Destination::AdoptPartial(downloads.clone()),
+    );
+    options.run = RunPolicy::UntilComplete;
+    options.settings.web_seeds = true;
+    let handle = session.admit(options).unwrap();
+    let err = handle.join().await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(
+        handle.recovery().is_none(),
+        "binding must not be recorded on validation failure"
+    );
+    assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
+    assert!(!downloads.join("test/b.part").exists());
+    session.shutdown().await.unwrap();
+}

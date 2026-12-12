@@ -30,6 +30,8 @@ mod holepunch;
 mod hybrid;
 #[path = "engine/lifecycle.rs"]
 mod lifecycle;
+#[path = "engine/live_controls.rs"]
+mod live_controls;
 #[path = "engine/lsd.rs"]
 mod lsd;
 #[path = "engine/magnets_v2.rs"]

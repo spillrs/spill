@@ -455,43 +455,55 @@ async fn adopt_partial_reuses_verified_files_repairs_truncated_and_fetches_missi
 }
 
 #[tokio::test]
-async fn adopt_partial_rejects_symlinks_without_modifying_targets() {
-    use spill::engine::{
-        Destination, Limits, NetworkOptions, RunPolicy, Session, TorrentOptions, TorrentSource,
-    };
+async fn failed_adopt_partial_on_locked_file_grants_no_delete_authority() {
+    use base64::{Engine, prelude::BASE64_STANDARD};
     let root = Temp::new();
-    let downloads = root.0.join("downloads");
-    std::fs::create_dir_all(downloads.join("test")).unwrap();
-    let outside = root.0.join("outside.txt");
-    std::fs::write(&outside, b"keep").unwrap();
-    std::os::unix::fs::symlink(&outside, downloads.join("test/a")).unwrap();
+    let output = root.0.join("downloads");
+    std::fs::create_dir_all(output.join("test")).unwrap();
+    let existing = output.join("test/a");
+    std::fs::write(&existing, b"aaaa").unwrap();
+    let bytes = multifile_metainfo(
+        "http://127.0.0.1:1/",
+        &[("a", b"aaaa", false), ("b", b"bbbb", false)],
+    );
+    // Hold an exclusive flock simulating another torrent/process owning the file.
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&existing)
+        .unwrap();
+    rustix::fs::flock(&held, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
 
-    let source = WebSeed::files(&[("/test/a", b"aaaa"), ("/test/b", b"bbbb")], false).await;
-    let bytes = multifile_metainfo(&source.url, &[("a", b"aaaa", false), ("b", b"bbbb", false)]);
-    let meta = spill::engine::parse_owned(&bytes).unwrap();
-    let session = Session::bind(
-        NetworkOptions {
-            allow_local_network: true,
+    let mut daemon = Daemon::start(
+        &root.0,
+        DaemonConfig {
+            web_seeds: false,
             ..Default::default()
         },
-        Limits::default(),
     )
-    .await
-    .unwrap();
-    let mut options = TorrentOptions::new(
-        TorrentSource::Metainfo(meta),
-        Destination::AdoptPartial(downloads.clone()),
+    .await;
+    let id = daemon
+        .call(json!({
+            "op": "add",
+            "metainfo": BASE64_STANDARD.encode(&bytes),
+            "output_dir": output,
+            "adopt_partial": true
+        }))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    daemon.failed(&id).await;
+    // Release the external lock before removing with delete_payload=true.
+    drop(held);
+    let removed = daemon
+        .call(json!({"op": "remove", "id": id, "delete_payload": true}))
+        .await;
+    assert_eq!(removed["deleted_payload"], false);
+    assert_eq!(
+        std::fs::read(&existing).unwrap(),
+        b"aaaa",
+        "failed adopt_partial must never grant delete authority over an externally locked file"
     );
-    options.run = RunPolicy::UntilComplete;
-    options.settings.web_seeds = true;
-    let handle = session.admit(options).unwrap();
-    let err = handle.join().await.unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-    assert!(
-        handle.recovery().is_none(),
-        "binding must not be recorded on validation failure"
-    );
-    assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
-    assert!(!downloads.join("test/b.part").exists());
-    session.shutdown().await.unwrap();
+    daemon.stop().await;
 }

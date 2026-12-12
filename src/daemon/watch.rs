@@ -1,10 +1,13 @@
 //! Watch-directory ingestion for `.torrent` files.
 //! Runs on the daemon's control dispatcher without touching engine invariants.
 use crate::control::{Control, Request};
+use rustix::fs::{Mode, OFlags, RenameFlags, openat, renameat_with};
 use std::{
     collections::HashMap,
     ffi::OsString,
-    io,
+    fs::File,
+    io::{self, Read},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -12,16 +15,28 @@ use tokio::sync::watch;
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
-type Fingerprint = (u64, Option<SystemTime>);
+type Fingerprint = (u64, u64, u64, Option<SystemTime>);
 
-struct Candidate {
-    path: PathBuf,
-    len: u64,
-    modified: Option<SystemTime>,
+enum Claimed {
+    Skipped,
+    TooLarge {
+        claim_name: OsString,
+        size: u64,
+    },
+    Ready {
+        claim_name: OsString,
+        bytes: Vec<u8>,
+    },
+}
+
+enum Probe {
+    Skipped,
+    Defer(Fingerprint),
+    Claim,
 }
 
 pub async fn run(dir: PathBuf, control: Control, mut stop: watch::Receiver<bool>) {
-    let mut invalid_seen: HashMap<PathBuf, Fingerprint> = HashMap::new();
+    let mut invalid_seen: HashMap<OsString, Fingerprint> = HashMap::new();
     let mut tick = tokio::time::interval(SCAN_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -41,12 +56,12 @@ pub async fn run(dir: PathBuf, control: Control, mut stop: watch::Receiver<bool>
 async fn scan_once(
     dir: &Path,
     control: &Control,
-    invalid_seen: &mut HashMap<PathBuf, Fingerprint>,
+    invalid_seen: &mut HashMap<OsString, Fingerprint>,
     stop: &watch::Receiver<bool>,
 ) {
     let scan_dir = dir.to_path_buf();
-    let candidates = match tokio::task::spawn_blocking(move || list_candidates(&scan_dir)).await {
-        Ok(Ok(candidates)) => candidates,
+    let names = match tokio::task::spawn_blocking(move || list_candidates(&scan_dir)).await {
+        Ok(Ok(names)) => names,
         Ok(Err(error)) => {
             tracing::warn!(watch_dir = %dir.display(), %error, "watch_dir_scan_failed");
             return;
@@ -56,32 +71,70 @@ async fn scan_once(
             return;
         }
     };
-    invalid_seen.retain(|path, _| candidates.iter().any(|c| &c.path == path));
-    for candidate in candidates {
+    invalid_seen.retain(|name, _| names.contains(name));
+    for name in names {
         if *stop.borrow() {
             break;
         }
-        if candidate.len > spill::engine::profile::MAX_META as u64 {
-            tracing::warn!(
-                file = %candidate.path.display(),
-                size = candidate.len,
-                "watch_dir_file_too_large"
-            );
-            mark_file_async(candidate.path, "failed").await;
-            continue;
-        }
-        let read_path = candidate.path.clone();
-        let bytes = match tokio::task::spawn_blocking(move || read_regular(&read_path)).await {
-            Ok(Ok(Some(bytes))) => bytes,
-            Ok(Ok(None)) => continue,
+        let prev_invalid = invalid_seen.get(&name).copied();
+        let probe_dir = dir.to_path_buf();
+        let probe_name = name.clone();
+        let probe = match tokio::task::spawn_blocking(move || {
+            probe_candidate(&probe_dir, &probe_name, prev_invalid)
+        })
+        .await
+        {
+            Ok(Ok(probe)) => probe,
             Ok(Err(error)) => {
-                tracing::warn!(file = %candidate.path.display(), %error, "watch_dir_read_failed");
+                tracing::warn!(file = %dir.join(&name).display(), %error, "watch_dir_read_failed");
                 continue;
             }
             Err(error) => {
-                tracing::warn!(file = %candidate.path.display(), %error, "watch_dir_read_panicked");
+                tracing::warn!(file = %dir.join(&name).display(), %error, "watch_dir_read_panicked");
                 continue;
             }
+        };
+        match probe {
+            Probe::Skipped => continue,
+            Probe::Defer(fp) => {
+                invalid_seen.insert(name, fp);
+                continue;
+            }
+            Probe::Claim => {}
+        }
+
+        // Claim the directory entry atomically before reading and ingesting it so a
+        // concurrent replacement at the original name is never marked by this cycle.
+        let claim_dir = dir.to_path_buf();
+        let claim_name = name.clone();
+        let claimed = match tokio::task::spawn_blocking(move || {
+            claim_and_read(&claim_dir, &claim_name)
+        })
+        .await
+        {
+            Ok(Ok(claimed)) => claimed,
+            Ok(Err(error)) => {
+                tracing::warn!(file = %dir.join(&name).display(), %error, "watch_dir_claim_failed");
+                continue;
+            }
+            Err(error) => {
+                tracing::warn!(file = %dir.join(&name).display(), %error, "watch_dir_claim_panicked");
+                continue;
+            }
+        };
+        let (claim_name, bytes) = match claimed {
+            Claimed::Skipped => continue,
+            Claimed::TooLarge { claim_name, size } => {
+                invalid_seen.remove(&name);
+                tracing::warn!(
+                    file = %dir.join(&name).display(),
+                    size,
+                    "watch_dir_file_too_large"
+                );
+                finalize_claim(dir, &name, claim_name, "failed").await;
+                continue;
+            }
+            Claimed::Ready { claim_name, bytes } => (claim_name, bytes),
         };
         let reply = control
             .handle(Request::Add {
@@ -97,43 +150,39 @@ async fn scan_once(
             .await;
         match reply.code {
             0 => {
-                invalid_seen.remove(&candidate.path);
+                invalid_seen.remove(&name);
                 let id = reply.data["id"].as_str().unwrap_or("");
-                tracing::info!(file = %candidate.path.display(), torrent_id = id, "watch_dir_added");
-                mark_file_async(candidate.path, "added").await;
+                tracing::info!(file = %dir.join(&name).display(), torrent_id = id, "watch_dir_added");
+                finalize_claim(dir, &name, claim_name, "added").await;
             }
             2 if reply.error.as_deref() == Some("torrent already exists") => {
-                invalid_seen.remove(&candidate.path);
-                tracing::info!(file = %candidate.path.display(), "watch_dir_duplicate");
-                mark_file_async(candidate.path, "added").await;
+                invalid_seen.remove(&name);
+                tracing::info!(file = %dir.join(&name).display(), "watch_dir_duplicate");
+                finalize_claim(dir, &name, claim_name, "added").await;
             }
             2 => {
-                let fp = (candidate.len, candidate.modified);
-                if invalid_seen.get(&candidate.path) == Some(&fp) {
-                    invalid_seen.remove(&candidate.path);
-                    tracing::warn!(
-                        file = %candidate.path.display(),
-                        error = reply.error.as_deref().unwrap_or("invalid metainfo"),
-                        "watch_dir_failed"
-                    );
-                    mark_file_async(candidate.path, "failed").await;
-                } else {
-                    invalid_seen.insert(candidate.path, fp);
-                }
+                invalid_seen.remove(&name);
+                tracing::warn!(
+                    file = %dir.join(&name).display(),
+                    error = reply.error.as_deref().unwrap_or("invalid metainfo"),
+                    "watch_dir_failed"
+                );
+                finalize_claim(dir, &name, claim_name, "failed").await;
             }
             _ => {
                 tracing::warn!(
-                    file = %candidate.path.display(),
+                    file = %dir.join(&name).display(),
                     code = reply.code,
                     error = reply.error.as_deref().unwrap_or("add failed"),
                     "watch_dir_transient_error"
                 );
+                restore_claim(dir, &name, claim_name).await;
             }
         }
     }
 }
 
-fn list_candidates(dir: &Path) -> io::Result<Vec<Candidate>> {
+fn list_candidates(dir: &Path) -> io::Result<Vec<OsString>> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = match entry {
@@ -154,49 +203,132 @@ fn list_candidates(dir: &Path) -> io::Result<Vec<Candidate>> {
         if name_str.starts_with('.') {
             continue;
         }
-        let path = entry.path();
-        if !path
+        if !Path::new(name_str)
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("torrent"))
         {
             continue;
         }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.file_type().is_file() {
-            continue;
-        }
-        out.push(Candidate {
-            path,
-            len: meta.len(),
-            modified: meta.modified().ok(),
-        });
+        out.push(name);
     }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out.sort();
     Ok(out)
 }
 
-fn read_regular(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+fn open_dir(dir: &Path) -> io::Result<File> {
+    let file = File::open(dir)?;
+    if !file.metadata()?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "watch_dir is not a directory",
+        ));
+    }
+    Ok(file)
+}
+
+fn read_bounded_nofollow(
+    dir: &File,
+    name: &OsString,
+) -> io::Result<Option<(Fingerprint, Vec<u8>)>> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let file: File = match openat(dir, name, flags, Mode::empty()) {
+        Ok(fd) => fd.into(),
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::LOOP) => return Ok(None),
+        Err(error) => return Err(error.into()),
     };
-    if !meta.file_type().is_file() {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Ok(None);
     }
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+    let fp = (meta.dev(), meta.ino(), meta.len(), meta.modified().ok());
+    let limit = spill::engine::profile::MAX_META as u64 + 1;
+    let mut bytes = Vec::with_capacity(meta.len().min(limit) as usize);
+    file.take(limit).read_to_end(&mut bytes)?;
+    Ok(Some((fp, bytes)))
+}
+
+fn probe_candidate(
+    dir: &Path,
+    name: &OsString,
+    prev_invalid: Option<Fingerprint>,
+) -> io::Result<Probe> {
+    let dir_fd = open_dir(dir)?;
+    let Some((fp, bytes)) = read_bounded_nofollow(&dir_fd, name)? else {
+        return Ok(Probe::Skipped);
+    };
+    if bytes.len() > spill::engine::profile::MAX_META {
+        return Ok(Probe::Claim);
+    }
+    if spill::engine::parse_owned(&bytes).is_ok() {
+        return Ok(Probe::Claim);
+    }
+    if prev_invalid == Some(fp) {
+        Ok(Probe::Claim)
+    } else {
+        Ok(Probe::Defer(fp))
     }
 }
 
-async fn mark_file_async(path: PathBuf, suffix: &'static str) {
-    let file_path = path.clone();
-    match tokio::task::spawn_blocking(move || mark_file(&path, suffix)).await {
+fn claim_and_read(dir: &Path, name: &OsString) -> io::Result<Claimed> {
+    let dir_fd = open_dir(dir)?;
+    let Some(claim_name) = claim_entry(&dir_fd, name)? else {
+        return Ok(Claimed::Skipped);
+    };
+    match read_bounded_nofollow(&dir_fd, &claim_name) {
+        Ok(Some(((_, _, len, _), bytes))) => {
+            if bytes.len() > spill::engine::profile::MAX_META {
+                Ok(Claimed::TooLarge {
+                    claim_name,
+                    size: len.max(bytes.len() as u64),
+                })
+            } else {
+                Ok(Claimed::Ready { claim_name, bytes })
+            }
+        }
+        Ok(None) => {
+            // Entry was swapped to a non-regular file or symlink right before claiming;
+            // restore it without modifying or ingesting it.
+            let _ = renameat_with(&dir_fd, &claim_name, &dir_fd, name, RenameFlags::NOREPLACE);
+            Ok(Claimed::Skipped)
+        }
+        Err(error) => {
+            let _ = renameat_with(&dir_fd, &claim_name, &dir_fd, name, RenameFlags::NOREPLACE);
+            Err(error)
+        }
+    }
+}
+
+fn claim_entry(dir: &File, name: &OsString) -> io::Result<Option<OsString>> {
+    for attempt in 0u32..1000 {
+        let mut target = OsString::from(".");
+        target.push(name);
+        target.push(".spill-claim");
+        if attempt > 0 {
+            target.push(format!(".{attempt}"));
+        }
+        match renameat_with(dir, name, dir, &target, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(Some(target)),
+            Err(rustix::io::Errno::EXIST) => continue,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate claim name in watch_dir",
+    ))
+}
+
+async fn finalize_claim(dir: &Path, original: &OsString, claim: OsString, suffix: &'static str) {
+    let dir_path = dir.to_path_buf();
+    let original_name = original.clone();
+    let file_path = dir.join(original);
+    match tokio::task::spawn_blocking(move || {
+        move_claimed(&dir_path, &original_name, &claim, suffix)
+    })
+    .await
+    {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
             tracing::warn!(file = %file_path.display(), suffix, %error, "watch_dir_mark_failed");
@@ -207,29 +339,53 @@ async fn mark_file_async(path: PathBuf, suffix: &'static str) {
     }
 }
 
-fn mark_file(path: &Path, suffix: &str) -> io::Result<()> {
+fn move_claimed(dir: &Path, original: &OsString, claim: &OsString, suffix: &str) -> io::Result<()> {
+    let dir_fd = open_dir(dir)?;
     for attempt in 0u32..1000 {
-        let mut target = OsString::from(path.as_os_str());
+        let mut target = original.clone();
         target.push(".");
         target.push(suffix);
         if attempt > 0 {
             target.push(format!(".{attempt}"));
         }
-        let target = PathBuf::from(target);
-        match std::fs::hard_link(path, &target) {
-            Ok(()) => return std::fs::remove_file(path),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(_) => {
-                if std::fs::symlink_metadata(&target).is_ok() {
-                    continue;
-                }
-                return std::fs::rename(path, &target);
-            }
+        match renameat_with(&dir_fd, claim, &dir_fd, &target, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(rustix::io::Errno::EXIST) => continue,
+            Err(rustix::io::Errno::NOENT) => return Ok(()),
+            Err(error) => return Err(error.into()),
         }
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
         "could not allocate destination name in watch_dir",
     ))
+}
+
+async fn restore_claim(dir: &Path, original: &OsString, claim: OsString) {
+    let dir_path = dir.to_path_buf();
+    let original_name = original.clone();
+    let file_path = dir.join(original);
+    match tokio::task::spawn_blocking(move || -> io::Result<()> {
+        let dir_fd = open_dir(&dir_path)?;
+        match renameat_with(
+            &dir_fd,
+            &claim,
+            &dir_fd,
+            &original_name,
+            RenameFlags::NOREPLACE,
+        ) {
+            Ok(()) | Err(rustix::io::Errno::EXIST | rustix::io::Errno::NOENT) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(file = %file_path.display(), %error, "watch_dir_restore_failed");
+        }
+        Err(error) => {
+            tracing::warn!(file = %file_path.display(), %error, "watch_dir_restore_panicked");
+        }
+    }
 }

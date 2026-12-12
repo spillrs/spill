@@ -80,6 +80,7 @@ struct Tracker {
     next_announce: Instant,
     fails: u8,
     disabled: bool,
+    completed_delivered: bool,
     pending: Option<(Option<AnnounceEvent>, Pending)>,
 }
 impl Tracker {
@@ -111,6 +112,7 @@ pub(in crate::engine) struct AnnounceOptions {
 }
 pub(in crate::engine) struct Announcer {
     trackers: Vec<Tracker>,
+    retiring: Vec<Pending>,
     private: bool,
     announce_all_tiers: bool,
     selected: usize,
@@ -124,7 +126,6 @@ pub(in crate::engine) struct Announcer {
     udp: crate::engine::session::udp::Transport,
     completed_pending: bool,
     completed_acknowledged: bool,
-    completed_pending_tiers: BTreeSet<usize>,
     completed_delivered_any: bool,
     checkpoint: Arc<dyn Fn(bool) -> io::Result<()> + Send + Sync>,
     // A select! cancellation must not abandon an in-progress acknowledgement.
@@ -160,6 +161,7 @@ impl Announcer {
                         next_announce: Instant::now(),
                         fails: 0,
                         disabled: false,
+                        completed_delivered: false,
                         pending: None,
                         status: TrackerStatus {
                             swarm: hash,
@@ -228,17 +230,9 @@ impl Announcer {
             return Ok(None);
         }
         let completed_pending = completed_announce == Some(false);
-        let completed_pending_tiers = if completed_pending && announce_all_tiers {
-            parsed
-                .iter()
-                .filter(|t| !t.disabled)
-                .map(|t| t.status.tier)
-                .collect()
-        } else {
-            BTreeSet::new()
-        };
         Ok(Some(Self {
             trackers: parsed,
+            retiring: Vec::new(),
             private,
             announce_all_tiers,
             selected: 0,
@@ -258,7 +252,6 @@ impl Announcer {
             udp,
             completed_pending,
             completed_acknowledged: completed_announce == Some(true),
-            completed_pending_tiers,
             completed_delivered_any: false,
             checkpoint,
             checkpoint_job: None,
@@ -274,19 +267,22 @@ impl Announcer {
             self.reannounce();
         }
     }
-    fn active_tiers(&self) -> BTreeSet<usize> {
-        self.trackers
-            .iter()
-            .filter(|t| !t.disabled)
-            .map(|t| t.status.tier)
-            .collect()
-    }
     fn working_tiers(&self) -> BTreeSet<usize> {
         self.trackers
             .iter()
             .filter(|t| !t.disabled && t.fails == 0)
             .map(|t| t.status.tier)
             .collect()
+    }
+    fn tier_completed(&self, tier: usize) -> bool {
+        self.trackers
+            .iter()
+            .any(|t| t.status.tier == tier && t.completed_delivered)
+    }
+    fn all_working_tiers_completed(&self) -> bool {
+        self.working_tiers()
+            .into_iter()
+            .all(|tier| self.tier_completed(tier))
     }
     pub(in crate::engine) async fn request(&mut self, event: AnnounceEvent) -> io::Result<()> {
         match event {
@@ -295,8 +291,8 @@ impl Announcer {
                 self.acknowledge().await?;
                 self.completed_pending = true;
                 self.completed_delivered_any = false;
-                if self.announce_all_tiers {
-                    self.completed_pending_tiers = self.active_tiers();
+                for tracker in &mut self.trackers {
+                    tracker.completed_delivered = false;
                 }
             }
             AnnounceEvent::Completed => return Ok(()),
@@ -326,7 +322,6 @@ impl Announcer {
         if self.join_checkpoint().await? == Some(true) {
             self.completed_pending = false;
             self.completed_acknowledged = true;
-            self.completed_pending_tiers.clear();
         }
         Ok(())
     }
@@ -343,6 +338,9 @@ impl Announcer {
         }
     }
     fn next_due(&self) -> Instant {
+        if self.trackers.is_empty() {
+            return Instant::now() + Duration::from_secs(60);
+        }
         if self.private {
             let tracker = &self.trackers[self.selected];
             return if tracker.disabled || tracker.pending.is_some() {
@@ -378,6 +376,9 @@ impl Announcer {
             .sum()
     }
     pub(in crate::engine) fn snapshots(&self) -> Vec<TrackerStatus> {
+        if self.trackers.is_empty() {
+            return Vec::new();
+        }
         let mut active = vec![false; self.trackers.len()];
         if self.private {
             active[self.selected] = true;
@@ -497,6 +498,9 @@ impl Announcer {
     pub(in crate::engine) async fn next(&mut self) -> io::Result<Event> {
         self.acknowledge().await?;
         loop {
+            if self.trackers.is_empty() && self.retiring.is_empty() {
+                std::future::pending::<()>().await;
+            }
             let now = Instant::now();
             let mut done_tier = None;
             for index in 0..self.trackers.len() {
@@ -510,7 +514,7 @@ impl Announcer {
                 }
                 let working = tracker.fails == 0;
                 let tier_completing = self.completion_pending()
-                    && (!self.announce_all_tiers || self.completed_pending_tiers.contains(&tier));
+                    && (!self.announce_all_tiers || !self.tier_completed(tier));
                 let completing = tier_completing && working;
                 if tracker.pending.is_none()
                     && (completing || now + Duration::from_secs(1) >= tracker.next_announce)
@@ -537,6 +541,8 @@ impl Announcer {
             let due = self.next_due();
             let (index, result) = tokio::select! {
                 reply = std::future::poll_fn(|cx| {
+                    self.retiring
+                        .retain_mut(|exchange| exchange.as_mut().poll(cx).is_pending());
                     for (index, tracker) in self.trackers.iter_mut().enumerate() {
                         if let Some((_, exchange)) = &mut tracker.pending
                             && let std::task::Poll::Ready(reply) = exchange.as_mut().poll(cx)
@@ -546,7 +552,7 @@ impl Announcer {
                     }
                     std::task::Poll::Pending
                 }) => reply,
-                _ = tokio::time::sleep_until(due) => continue,
+                _ = tokio::time::sleep_until(due), if !self.trackers.is_empty() => continue,
             };
             let (sent_event, _) = self.trackers[index].pending.take().expect("exchange");
             let mut retry_interval = Duration::ZERO;
@@ -588,19 +594,10 @@ impl Announcer {
                         Instant::now() + reply.interval
                     };
                     tracker.fails = 0;
-                    let completed_tier = tracker.status.tier;
                     if matches!(sent_event, Some(AnnounceEvent::Completed)) {
-                        if self.announce_all_tiers {
-                            self.completed_pending_tiers.remove(&completed_tier);
-                            self.completed_delivered_any = true;
-                            let remaining = self.working_tiers();
-                            self.completed_pending_tiers
-                                .retain(|tier| remaining.contains(tier));
-                            if self.completed_pending_tiers.is_empty() {
-                                self.start_checkpoint(true);
-                                self.acknowledge().await?;
-                            }
-                        } else {
+                        tracker.completed_delivered = true;
+                        self.completed_delivered_any = true;
+                        if !self.announce_all_tiers || self.all_working_tiers_completed() {
                             self.start_checkpoint(true);
                             self.acknowledge().await?;
                         }
@@ -658,14 +655,10 @@ impl Announcer {
                         if self.announce_all_tiers
                             && self.completed_pending
                             && self.completed_delivered_any
+                            && self.all_working_tiers_completed()
                         {
-                            let remaining = self.working_tiers();
-                            self.completed_pending_tiers
-                                .retain(|tier| remaining.contains(tier));
-                            if self.completed_pending_tiers.is_empty() {
-                                self.start_checkpoint(true);
-                                self.acknowledge().await?;
-                            }
+                            self.start_checkpoint(true);
+                            self.acknowledge().await?;
                         }
                     }
                     return Ok(Event::StatusChanged);
@@ -685,11 +678,7 @@ impl Announcer {
             .flatten()
             .any(|raw| String::from_utf8_lossy(raw) == active.status.url.as_str())
     }
-    pub(in crate::engine) async fn set_tiers(
-        &mut self,
-        tiers: Vec<Vec<Vec<u8>>>,
-        counters: Counters,
-    ) -> io::Result<bool> {
+    pub(in crate::engine) fn set_tiers(&mut self, tiers: Vec<Vec<Vec<u8>>>, counters: Counters) {
         self.update_counters(counters);
         let parsed = Self::parse_trackers(tiers, self.hash, self.private, self.announce_all_tiers);
         let old_selected_url = self
@@ -711,40 +700,15 @@ impl Announcer {
                 merged.push(new_tracker);
             }
         }
-        let mut removed: Vec<Tracker> = old_by_url.into_values().collect();
-        for tracker in &mut removed {
+        for mut tracker in old_by_url.into_values() {
             tracker.pending = None;
             if !tracker.restart {
                 tracker.stopped_counters = Some(tracker.session_counters(counters));
             }
-        }
-        let mut exchanges: Vec<_> = removed
-            .iter()
-            .enumerate()
-            .filter(|(_, tracker)| tracker.registered && !tracker.disabled)
-            .map(|(index, tracker)| (index, self.exchange(tracker, Some(AnnounceEvent::Stopped))))
-            .collect();
-        if !exchanges.is_empty() {
-            let _ = timeout(
-                Duration::from_secs(5),
-                std::future::poll_fn(|cx| {
-                    exchanges.retain_mut(|(index, exchange)| match exchange.as_mut().poll(cx) {
-                        std::task::Poll::Pending => true,
-                        std::task::Poll::Ready(reply) => {
-                            if reply.is_ok_and(|reply| reply.error.is_none()) {
-                                removed[*index].registered = false;
-                            }
-                            false
-                        }
-                    });
-                    if exchanges.is_empty() {
-                        std::task::Poll::Ready(())
-                    } else {
-                        std::task::Poll::Pending
-                    }
-                }),
-            )
-            .await;
+            if tracker.registered && !tracker.disabled && self.retiring.len() < 128 {
+                let exchange = self.exchange(&tracker, Some(AnnounceEvent::Stopped));
+                self.retiring.push(exchange);
+            }
         }
         self.trackers = merged;
         if self.private {
@@ -764,20 +728,14 @@ impl Announcer {
         } else {
             self.selected = 0;
         }
-        if self.completed_pending && self.announce_all_tiers {
-            let active = self.active_tiers();
-            if self.completed_delivered_any {
-                self.completed_pending_tiers
-                    .retain(|tier| active.contains(tier));
-                if self.completed_pending_tiers.is_empty() {
-                    self.start_checkpoint(true);
-                    self.acknowledge().await?;
-                }
-            } else {
-                self.completed_pending_tiers = active;
-            }
+        if self.announce_all_tiers
+            && self.completed_pending
+            && self.completed_delivered_any
+            && self.checkpoint_job.is_none()
+            && self.all_working_tiers_completed()
+        {
+            self.start_checkpoint(true);
         }
-        Ok(!self.trackers.is_empty())
     }
     pub(in crate::engine) async fn retire_tracker(&mut self, previous: usize, counters: Counters) {
         if !self.trackers[previous].restart {
@@ -793,6 +751,7 @@ impl Announcer {
         for tracker in &mut self.trackers {
             tracker.pending = None;
         }
+        self.retiring.clear();
         self.join_checkpoint().await.map(|_| ())
     }
     async fn stop_trackers(&mut self, indices: &[usize]) {
@@ -802,19 +761,25 @@ impl Announcer {
             .filter(|&index| self.trackers[index].registered && !self.trackers[index].disabled)
             .map(|index| {
                 (
-                    index,
+                    Some(index),
                     self.exchange(&self.trackers[index], Some(AnnounceEvent::Stopped)),
                 )
             })
             .collect();
+        exchanges.extend(self.retiring.drain(..).map(|exchange| (None, exchange)));
+        if exchanges.is_empty() {
+            return;
+        }
         let _ = timeout(
             Duration::from_secs(5),
             std::future::poll_fn(|cx| {
                 exchanges.retain_mut(|(index, exchange)| match exchange.as_mut().poll(cx) {
                     std::task::Poll::Pending => true,
                     std::task::Poll::Ready(reply) => {
-                        if reply.is_ok_and(|reply| reply.error.is_none()) {
-                            self.trackers[*index].registered = false;
+                        if let Some(index) = *index
+                            && reply.is_ok_and(|reply| reply.error.is_none())
+                        {
+                            self.trackers[index].registered = false;
                         }
                         false
                     }
@@ -829,7 +794,10 @@ impl Announcer {
         .await;
     }
     pub(in crate::engine) async fn shutdown(&mut self) -> io::Result<()> {
-        let checkpoint = self.drain().await;
+        for tracker in &mut self.trackers {
+            tracker.pending = None;
+        }
+        let checkpoint = self.join_checkpoint().await.map(|_| ());
         self.stop_trackers(&(0..self.trackers.len()).collect::<Vec<_>>())
             .await;
         checkpoint

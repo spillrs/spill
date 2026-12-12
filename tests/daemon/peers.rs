@@ -383,10 +383,10 @@ async fn live_add_peers_connects_running_torrent_and_rejects_private_and_paused(
         let leech_id = leecher.add(&metainfo, None).await;
         leecher.state(&leech_id, "downloading").await;
 
-        let added = leecher
+        let queued = leecher
             .call(json!({"op":"add_peers","id":leech_id,"peers":[seed_addr]}))
             .await;
-        assert_eq!(added["added"], 1);
+        assert_eq!(queued["queued"], 1);
         leecher.state(&leech_id, "seeding").await;
         assert_eq!(
             std::fs::read(leech_root.0.join("downloads/blob")).unwrap(),
@@ -428,106 +428,4 @@ async fn live_add_peers_connects_running_torrent_and_rejects_private_and_paused(
     })
     .await
     .expect("daemon live add_peers test");
-}
-
-#[tokio::test]
-async fn engine_handle_add_peers_delivers_live_peers_and_rejects_private() {
-    use spill::engine::{
-        Destination, Limits, NetworkOptions, RunPolicy, Session, TorrentOptions, TorrentSettings,
-        TorrentSource,
-    };
-    tokio::time::timeout(Duration::from_secs(30), async {
-        let seed_root = Temp::new();
-        let payload = vec![0xA5u8; 64 * 1024];
-        std::fs::write(seed_root.0.join("data"), &payload).unwrap();
-        let metainfo = seed_metainfo("data", &payload, None);
-
-        let seeder = Session::bind(
-            NetworkOptions {
-                listen: "127.0.0.1:0".parse().unwrap(),
-                allow_local_network: true,
-                ..Default::default()
-            },
-            Limits::default(),
-        )
-        .await
-        .unwrap();
-        let mut seed_opts = TorrentOptions::new(
-            TorrentSource::from_metainfo_bytes(&metainfo).unwrap(),
-            Destination::Adopt(seed_root.0.clone()),
-        );
-        seed_opts.settings = TorrentSettings {
-            trackers: false,
-            dht: false,
-            pex: false,
-            web_seeds: false,
-            ..Default::default()
-        };
-        let seed_handle = seeder.admit(seed_opts).unwrap();
-        seed_handle.wait_complete().await.unwrap();
-
-        let leech_root = Temp::new();
-        let leecher = Session::bind(
-            NetworkOptions {
-                listen: "127.0.0.1:0".parse().unwrap(),
-                allow_local_network: true,
-                ..Default::default()
-            },
-            Limits::default(),
-        )
-        .await
-        .unwrap();
-        let mut leech_opts = TorrentOptions::new(
-            TorrentSource::from_metainfo_bytes(&metainfo).unwrap(),
-            Destination::Open(leech_root.0.clone()),
-        );
-        leech_opts.run = RunPolicy::UntilComplete;
-        leech_opts.settings = TorrentSettings {
-            trackers: false,
-            dht: false,
-            pex: false,
-            web_seeds: false,
-            ..Default::default()
-        };
-        let leech_handle = leecher.admit(leech_opts).unwrap();
-        leech_handle.add_peers(&[seeder.local_addr()]).unwrap();
-        leech_handle.outcome().await.require_complete().unwrap();
-        assert_eq!(std::fs::read(leech_root.0.join("data")).unwrap(), payload);
-
-        // Private metainfo rejects add_peers.
-        let priv_root = Temp::new();
-        let priv_src = Temp::new();
-        std::fs::write(priv_src.0.join("secret"), b"secret").unwrap();
-        let private_meta = spill::engine::create::create(
-            &priv_src.0.join("secret"),
-            &spill::engine::create::Options {
-                private: true,
-                announce: vec![vec!["http://127.0.0.1:1/announce".into()]],
-                piece_length: 32 * 1024,
-                ..Default::default()
-            },
-            &mut |_, _| Ok(()),
-        )
-        .unwrap()
-        .metainfo;
-        let mut priv_opts = TorrentOptions::new(
-            TorrentSource::from_metainfo_bytes(&private_meta).unwrap(),
-            Destination::Open(priv_root.0.clone()),
-        );
-        priv_opts.settings = TorrentSettings {
-            trackers: false,
-            dht: false,
-            pex: false,
-            web_seeds: false,
-            ..Default::default()
-        };
-        let priv_handle = leecher.admit(priv_opts).unwrap();
-        let err = priv_handle.add_peers(&[seeder.local_addr()]).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-
-        leecher.shutdown().await.unwrap();
-        seeder.shutdown().await.unwrap();
-    })
-    .await
-    .expect("engine handle add_peers test");
 }

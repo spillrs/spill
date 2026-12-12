@@ -243,11 +243,7 @@ async fn serve(
                                 while inbound.try_recv().is_ok() {}
                             }
                             let counters = super::observation::tracker_counters(transfer)?;
-                            tokio::select! {
-                                biased;
-                                _ = stop.changed() => return Ok(TorrentExit::StopRequested),
-                                result = network.set_tracker_tiers(options, counters) => result?,
-                            }
+                            network.set_tracker_tiers(options, counters)?;
                             discovery_dirty = true;
                             observation_dirty = true;
                             progress.mark_diagnostics_dirty();

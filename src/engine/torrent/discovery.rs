@@ -39,7 +39,7 @@ impl Discovery {
             .iter()
             .any(|announcer| announcer.would_switch_private(&tiers))
     }
-    pub(super) async fn set_tracker_tiers(
+    pub(super) fn set_tracker_tiers(
         &mut self,
         options: &RuntimeOptions,
         counters: crate::engine::discovery::Counters,
@@ -86,13 +86,9 @@ impl Discovery {
             }
             return Ok(());
         }
-        let mut kept = Vec::with_capacity(self.announces.len());
-        for mut announcer in std::mem::take(&mut self.announces) {
-            if announcer.set_tiers(tiers.clone(), counters).await? {
-                kept.push(announcer);
-            }
+        for announcer in &mut self.announces {
+            announcer.set_tiers(tiers.clone(), counters);
         }
-        self.announces = kept;
         Ok(())
     }
     pub(super) async fn setup(

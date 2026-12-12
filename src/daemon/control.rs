@@ -462,7 +462,7 @@ impl Control {
                     ));
                 }
                 supervisor.add_peers(&row.id, &peers)?;
-                Ok(json!({"id": row.id, "added": peers.len()}))
+                Ok(json!({"id": row.id, "queued": peers.len()}))
             }
             Request::Get { id } => {
                 let row = find(&supervisor.db, &id)?;

@@ -112,8 +112,10 @@ future executions; the library does not persist rate changes.
   Set `Some(duration)` if you want an incomplete execution to exit with
   `TorrentExit::NoProgress` after a stall.
 - `TorrentOptions::initial_peers` supplies direct initial peers (rejected for
-  private metainfo), `TorrentHandle::add_peers(&[SocketAddr])` injects
-  additional direct peers into a running public torrent without restarting it,
+  private metainfo), `TorrentHandle::add_peers(&[SocketAddr])` queues
+  additional direct peers for a running public torrent without restarting it
+  (filtered by network policy, deduplication, contact caps, and ignored once
+  wanted content is complete),
   and `TorrentHandle::set_tracker_tiers(Option<Vec<Vec<String>>>)` updates
   BEP 12 tracker tiers live without restarting a running torrent.
 - `Limits` bounds aggregate resources; each torrent has a `Profile` and
@@ -233,7 +235,7 @@ All destinations require an existing root directory:
 | `Open` | Create new payload, or verify and adopt an already complete seed. |
 | `Create` | Refuse existing payload. |
 | `Adopt` | Verify an existing read-only seed. |
-| `AdoptPartial` | Opt-in writable adoption of an existing partial directory: keep matching pieces, repair mismatched or truncated files, and download missing ones. |
+| `AdoptPartial` | Opt-in writable adoption of an existing partial directory: leases existing single-link regular files (refusing symlinks and hard-linked files), records a writable binding (granting write and `provisioning::remove` delete authority), keeps matching pieces, repairs mismatched or truncated files, and downloads missing ones. |
 | `Recover` | Reopen a previous execution using its recorded destination binding and checkpoints. |
 | `Remote` | Store verified pieces as S3 objects with external checkpoint persistence. |
 

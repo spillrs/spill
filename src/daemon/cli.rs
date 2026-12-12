@@ -1309,8 +1309,8 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
                 "files" => files_text(response.data["files"].as_array().map_or(&[], Vec::as_slice)),
                 "add-peers" => {
                     println!(
-                        "Added {} peer(s) to {}",
-                        response.data["added"].as_u64().unwrap_or(0),
+                        "Queued {} peer(s) for {}",
+                        response.data["queued"].as_u64().unwrap_or(0),
                         response.data["id"].as_str().unwrap_or("")
                     );
                 }

@@ -87,7 +87,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::unix::AsyncFd,
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
     net::{TcpListener, TcpStream},
     sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch},
     task::{JoinHandle, JoinSet},
@@ -1056,7 +1056,7 @@ async fn route(
                 }
             },
             accepted = accepts.accept(|| listener.accept()), if pending.len() < limits.pending_handshakes => {
-                let (socket, source) = match accepted { Ok(value) => value, Err(error) => break Err(error) };
+                let (mut socket, source) = match accepted { Ok(value) => value, Err(error) => break Err(error) };
                 let Some(permit) = admission.acquire(source.ip()) else {
                     tracing::trace!(transport="tcp",reason="handshake_limit","inbound_rejected");
                     continue;
@@ -1066,31 +1066,14 @@ async fn route(
                     // A recovering torrent must not hold listener permits in its inbox.
                     let _permit = permit;
                     let deadline = tokio::time::Instant::now() + limits.handshake_timeout;
-                    let prepare = async {
-                        let (prefix, mut socket) = peek::<20>(socket).await?;
-                        let (hash, negotiated) = if prefix == *b"\x13BitTorrent protocol" {
-                            if encryption == PeerEncryption::Required {
-                                return Err(io::Error::new(io::ErrorKind::InvalidData, "plaintext peer refused"));
-                            }
-                            let (bytes, stream) = peek::<HANDSHAKE_LEN>(socket).await?;
-                            socket = stream;
-                            let (hello, _) = Handshake::decode(&bytes).map_err(io::Error::other)?;
-                            (hello.info_hash, None)
-                        } else {
-                            let codec = crate::engine::peer_io::encryption::responder(encryption.methods())?;
-                            let lookup = routes.clone();
-                            let negotiated = crate::engine::peer_io::encryption::exchange(&mut socket, codec, Vec::new(), move |key| lookup.lock().unwrap().encrypted.get(&key).copied()).await?;
-                            (negotiated.wire_key, Some(Box::new(negotiated)))
-                        };
-                        Ok::<_, io::Error>((hash, socket, negotiated))
-                    };
+                    let prepare = prepare_inbound(&mut socket, &routes, encryption, deadline);
                     match tokio::time::timeout_at(deadline, prepare).await {
-                        Ok(Ok((hash, socket, negotiated))) => {
+                        Ok(Ok((hash, prepared))) => {
                             let sender = routes.lock().unwrap().get(&hash).cloned();
                             if let Some(sender) = sender {
                                 match socket.into_std() {
                                     Ok(socket) => {
-                                        if let Err(error) = sender.try_send(Inbound::Tcp(socket, crate::engine::peer_io::Prepared { negotiated, deadline })) {
+                                        if let Err(error) = sender.try_send(Inbound::Tcp(socket, prepared)) {
                                             tracing::trace!(transport="tcp",reason=if matches!(error,mpsc::error::TrySendError::Full(_)){"torrent_inbox_full"}else{"torrent_stopped"},"inbound_rejected");
                                         }
                                     }
@@ -1134,33 +1117,12 @@ async fn route_utp(
                     // A recovering torrent must not hold listener permits in its inbox.
                     let _permit = permit;
                     let deadline = tokio::time::Instant::now() + limits.handshake_timeout;
-                    let prepare = async {
-                        let mut prefix = [0; 20];
-                        if socket.peek(&mut prefix).await? != prefix.len() {
-                            return Err(io::ErrorKind::UnexpectedEof.into());
-                        }
-                        if prefix == *b"\x13BitTorrent protocol" {
-                            if encryption == PeerEncryption::Required {
-                                return Err(io::Error::new(io::ErrorKind::InvalidData, "plaintext peer refused"));
-                            }
-                            let mut bytes = [0; HANDSHAKE_LEN];
-                            if socket.peek(&mut bytes).await? != bytes.len() {
-                                return Err(io::ErrorKind::UnexpectedEof.into());
-                            }
-                            let (hello, _) = Handshake::decode(&bytes).map_err(io::Error::other)?;
-                            Ok((hello.info_hash, None))
-                        } else {
-                            let codec = crate::engine::peer_io::encryption::responder(encryption.methods())?;
-                            let lookup = routes.clone();
-                            let negotiated = crate::engine::peer_io::encryption::exchange(&mut socket, codec, Vec::new(), move |key| lookup.lock().unwrap().encrypted.get(&key).copied()).await?;
-                            Ok::<_, io::Error>((negotiated.wire_key, Some(Box::new(negotiated))))
-                        }
-                    };
+                    let prepare = prepare_inbound(&mut socket, &routes, encryption, deadline);
                     match tokio::time::timeout_at(deadline, prepare).await {
-                        Ok(Ok((hash, negotiated))) => {
+                        Ok(Ok((hash, prepared))) => {
                             let sender = routes.lock().unwrap().get(&hash).cloned();
                             if let Some(sender) = sender {
-                                match sender.try_send(Inbound::Utp(socket, crate::engine::peer_io::Prepared { negotiated, deadline })) {
+                                match sender.try_send(Inbound::Utp(socket, prepared)) {
                                     Ok(()) => return,
                                     Err(error) => {
                                         tracing::trace!(transport="utp",reason=if matches!(error,mpsc::error::TrySendError::Full(_)){"torrent_inbox_full"}else{"torrent_stopped"},"inbound_rejected");
@@ -1207,32 +1169,42 @@ async fn drain_handshakes(pending: &mut JoinSet<()>) -> io::Result<()> {
     }
     result
 }
-async fn peek<const N: usize>(socket: TcpStream) -> io::Result<([u8; N], TcpStream)> {
-    // Own the readiness guard while routing: TcpStream::peek retains readable
-    // readiness for an unchanged prefix and would spin on fragmented input.
-    // Tokio's replacement registration API requires unsafe. The deprecated
-    // safe constructor is sound for this owned std TcpStream: its descriptor
-    // cannot be replaced or closed while registered, and we never use get_mut.
-    #[allow(deprecated)]
-    let socket = AsyncFd::new(socket.into_std()?)?;
-    let mut bytes = [0; N];
-    loop {
-        let mut ready = socket.readable().await?;
-        let closed = ready.ready().is_read_closed();
-        // Clear BEFORE peeking. Bytes arriving before the clear are included in
-        // this peek; bytes arriving after it produce another readiness event.
-        // Clearing after a partial peek could lose the final fragment's wakeup.
-        ready.clear_ready();
-        let length = match socket.get_ref().peek(&mut bytes) {
-            Ok(length) => length,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(error) => return Err(error),
-        };
-        if length == bytes.len() {
-            return Ok((bytes, TcpStream::from_std(socket.into_inner())?));
+async fn prepare_inbound(
+    socket: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    routes: &Routes,
+    encryption: PeerEncryption,
+    deadline: tokio::time::Instant,
+) -> io::Result<([u8; 20], crate::engine::peer_io::Prepared)> {
+    use crate::engine::peer_io::{Prepared, encryption as mse};
+
+    let mut bytes = [0; HANDSHAKE_LEN];
+    let (prefix, rest) = bytes.split_at_mut(20);
+    socket.read_exact(prefix).await?;
+    let (hash, hello, negotiated) = if prefix == b"\x13BitTorrent protocol" {
+        if encryption == PeerEncryption::Required {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "plaintext peer refused",
+            ));
         }
-        if length == 0 || closed {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-    }
+        socket.read_exact(rest).await?;
+        let (hello, _) = Handshake::decode(&bytes).map_err(io::Error::other)?;
+        (hello.info_hash, Some(hello), None)
+    } else {
+        let codec = mse::responder(encryption.methods())?;
+        let lookup = routes.clone();
+        let negotiated = mse::exchange(socket, codec, Vec::new(), prefix, move |key| {
+            lookup.lock().unwrap().encrypted.get(&key).copied()
+        })
+        .await?;
+        (negotiated.wire_key, None, Some(Box::new(negotiated)))
+    };
+    Ok((
+        hash,
+        Prepared {
+            hello,
+            negotiated,
+            deadline,
+        },
+    ))
 }

@@ -133,7 +133,12 @@ async fn handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     events: &mpsc::Sender<PeerEvent>,
     encryption: crate::protocol::peer::mse::Method,
 ) -> io::Result<()> {
-    let HandshakeStart { role, deadline, .. } = start;
+    let HandshakeStart {
+        role,
+        deadline,
+        hello,
+        ..
+    } = start;
     let mut local = context.local.clone();
     if Instant::now() >= deadline {
         return Err(handshake_expired());
@@ -143,9 +148,14 @@ async fn handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             local.info_hash = hash;
             writer.write_all(&local.encode()).await?;
         }
-        let mut bytes = [0; HANDSHAKE_LEN];
-        reader.read_exact(&mut bytes).await?;
-        let (mut remote, _) = Handshake::decode(&bytes).map_err(invalid_data)?;
+        let mut remote = match hello {
+            Some(hello) => hello,
+            None => {
+                let mut bytes = [0; HANDSHAKE_LEN];
+                reader.read_exact(&mut bytes).await?;
+                Handshake::decode(&bytes).map_err(invalid_data)?.0
+            }
+        };
         let reply = matches!(role, Role::Inbound);
         let addressed = match role {
             Role::Inbound => context

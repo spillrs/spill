@@ -28,29 +28,6 @@ impl Stream {
     pub(in crate::engine) fn split(self) -> (ReadHalf<Self>, WriteHalf<Self>) {
         tokio::io::split(self)
     }
-    /// Wait for the requested prefix, or EOF, without consuming any bytes.
-    pub(in crate::engine) async fn peek(&self, bytes: &mut [u8]) -> io::Result<usize> {
-        std::future::poll_fn(|cx| {
-            let mut mux = self.mux.lock().unwrap();
-            let e = mux
-                .entries
-                .get_mut(&self.key)
-                .expect("owned uTP connection");
-            if e.connection.failed {
-                return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
-            }
-            if e.connection.received.len() >= bytes.len() || e.connection.eof() {
-                let n = e.connection.received.len().min(bytes.len());
-                for (out, &byte) in bytes[..n].iter_mut().zip(&e.connection.received) {
-                    *out = byte;
-                }
-                return Poll::Ready(Ok(n));
-            }
-            e.reader = Some(cx.waker().clone());
-            Poll::Pending
-        })
-        .await
-    }
     pub(in crate::engine) fn reset(&self) {
         let mut mux = self.mux.lock().unwrap();
         let stamp = mux.stamp(Instant::now());

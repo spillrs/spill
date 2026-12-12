@@ -48,25 +48,30 @@ pub(super) async fn initiate<S: AsyncRead + AsyncWrite + Unpin>(
     })
     .await
     .map_err(io::Error::other)?;
-    exchange(socket, codec, output, |_| None).await
+    exchange(socket, codec, output, &[], |_| None).await
 }
 
 pub(in crate::engine) async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     socket: &mut S,
     mut codec: Negotiation,
     mut output: Vec<u8>,
+    prefix: &[u8],
     mut lookup: impl FnMut([u8; 20]) -> Option<[u8; 20]> + Send + 'static,
 ) -> io::Result<Negotiated> {
     let mut bytes = [0; 4096];
+    bytes[..prefix.len()].copy_from_slice(prefix);
+    let mut buffered = prefix.len();
     loop {
         socket.write_all(&output).await?;
-        let count = socket.read(&mut bytes).await?;
-        if count == 0 {
+        let read = socket.read(&mut bytes[buffered..]).await?;
+        if read == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 crate::protocol::peer::mse::Error::Truncated,
             ));
         }
+        let count = buffered + read;
+        buffered = 0;
         let progress = if codec.ready_for_dh(count) {
             let chunk = bytes[..count].to_vec();
             let permit = DH_SLOTS

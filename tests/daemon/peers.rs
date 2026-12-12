@@ -285,17 +285,18 @@ async fn inbound_handshake_bursts_fill_available_peer_slots() {
                     let source = format!("127.0.0.{}:0", identity + 1);
                     socket.bind(source.parse().unwrap()).unwrap();
                     let mut peer = socket.connect(address).await.unwrap();
+                    peer.set_nodelay(true).unwrap();
                     barrier.wait().await;
-                    peer.write_all(
-                        &Handshake {
-                            reserved: [0; 8],
-                            info_hash: hash,
-                            peer_id: [identity; 20],
-                        }
-                        .encode(),
-                    )
-                    .await
-                    .unwrap();
+                    let hello = Handshake {
+                        reserved: [0; 8],
+                        info_hash: hash,
+                        peer_id: [identity; 20],
+                    }
+                    .encode();
+                    for chunk in [&hello[..7], &hello[7..25], &hello[25..]] {
+                        peer.write_all(chunk).await.unwrap();
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
                     let mut hello = [0; 68];
                     peer.read_exact(&mut hello)
                         .await

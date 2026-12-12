@@ -125,12 +125,14 @@ pub(in crate::engine) enum PeerSocket {
     WebSeed(Box<crate::engine::webseed::Seed>),
 }
 pub(in crate::engine) struct Prepared {
+    pub(in crate::engine) hello: Option<Handshake>,
     pub(in crate::engine) negotiated: Option<Box<crate::protocol::peer::mse::Negotiated>>,
     pub(in crate::engine) deadline: Instant,
 }
 struct HandshakeStart {
     role: Role,
     deadline: Instant,
+    hello: Option<Handshake>,
     negotiated: Option<Box<crate::protocol::peer::mse::Negotiated>>,
 }
 
@@ -349,9 +351,11 @@ impl Peers {
                 let result = match socket {
                     PeerSocket::Connected(socket, role, prepared) => {
                         let Prepared {
+                            hello,
                             negotiated,
                             deadline,
                         } = prepared.unwrap_or(Prepared {
+                            hello: None,
                             negotiated: None,
                             deadline,
                         });
@@ -360,6 +364,7 @@ impl Peers {
                             HandshakeStart {
                                 role,
                                 deadline,
+                                hello,
                                 negotiated,
                             },
                             context,

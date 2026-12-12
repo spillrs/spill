@@ -688,6 +688,12 @@ impl Shell {
     ) {
         self.core.select_files(selection);
     }
+    pub(in crate::engine) fn select_files_live(
+        &mut self,
+        selection: crate::engine::selection::FileSelection,
+    ) -> io::Result<()> {
+        self.feed(Input::SelectFiles(selection))
+    }
     pub(in crate::engine) fn writer_free_slots(&self) -> usize {
         self.writer.as_ref().map_or(0, Writer::capacity)
     }

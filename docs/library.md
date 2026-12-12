@@ -130,8 +130,9 @@ future executions; the library does not persist rate changes.
   `wanted_verified_bytes`, `wanted_bytes`, `phase`); `changed().await` observes
   latest-value updates, returning `false` after the final report.
   `handle.file_priorities()` returns the effective priorities once metadata is
-  available (including BEP 53 `so=` selections), and `handle.file_verified_bytes()`
-  reports verified data bytes per manifest file.
+  available (including BEP 53 `so=` selections), `handle.set_file_priorities(&priorities)`
+  updates file priorities live without restarting a running torrent, and
+  `handle.file_verified_bytes()` reports verified data bytes per manifest file.
 - `wait_complete()` waits for wanted-content completion, not termination.
   `join()` joins termination and returns any execution error (even on a clean
   incomplete stop). `outcome().await.require_complete()` joins termination and

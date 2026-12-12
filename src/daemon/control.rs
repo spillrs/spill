@@ -380,20 +380,39 @@ impl Control {
                     {
                         return Err(crate::catalog::Error::Duplicate.into());
                     }
-                    if magnet_selection(&existing, &magnet)?.is_some() {
-                        supervisor.stop(&existing.id).await?;
-                        // Resolution may have published metadata while stop was joining.
-                        let current = supervisor.db.row(&existing.id)?.expect("existing torrent");
-                        let updated = magnet_selection(&current, &magnet).and_then(|selection| {
-                            if let Some((settings, uri)) = selection {
-                                supervisor
-                                    .db
-                                    .selection(&existing.id, &settings, uri.as_deref())?;
+                    if let Some((settings, uri)) = magnet_selection(&existing, &magnet)? {
+                        if existing.parsed.is_some()
+                            && (!supervisor.is_running(&existing.id)
+                                || supervisor.is_running_transfer(&existing.id))
+                        {
+                            supervisor
+                                .db
+                                .selection(&existing.id, &settings, uri.as_deref())?;
+                            if !supervisor.set_torrent_file_priorities(
+                                &existing.id,
+                                &settings.file_priorities,
+                            )? {
+                                supervisor.reconcile().await?;
                             }
-                            Ok(())
-                        });
-                        supervisor.reconcile().await?;
-                        updated?;
+                        } else {
+                            supervisor.stop(&existing.id).await?;
+                            // Resolution may have published metadata while stop was joining.
+                            let current =
+                                supervisor.db.row(&existing.id)?.expect("existing torrent");
+                            let updated =
+                                magnet_selection(&current, &magnet).and_then(|selection| {
+                                    if let Some((settings, uri)) = selection {
+                                        supervisor.db.selection(
+                                            &existing.id,
+                                            &settings,
+                                            uri.as_deref(),
+                                        )?;
+                                    }
+                                    Ok(())
+                                });
+                            supervisor.reconcile().await?;
+                            updated?;
+                        }
                     }
                     return Ok(json!({"id":existing.id}));
                 }
@@ -443,12 +462,14 @@ impl Control {
                 let row = find(&supervisor.db, &id)?;
                 let settings = patch_row_settings(&row, values.clone())?;
                 validate_settings(&row, &settings)?;
-                let rate_only = Settings {
+                let live_only = Settings {
                     download_limit: settings.download_limit,
                     upload_limit: settings.upload_limit,
+                    file_priorities: settings.file_priorities.clone(),
                     ..row.settings.clone()
                 } == settings;
-                let settings = if rate_only {
+                let priorities_changed = row.settings.file_priorities != settings.file_priorities;
+                let settings = if live_only && !priorities_changed {
                     let settings = supervisor.db.set_bandwidth(
                         &row.id,
                         settings.download_limit,
@@ -459,6 +480,22 @@ impl Control {
                         settings.download_limit,
                         settings.upload_limit,
                     );
+                    settings
+                } else if live_only
+                    && row.parsed.is_some()
+                    && (!supervisor.is_running(&row.id) || supervisor.is_running_transfer(&row.id))
+                {
+                    supervisor.db.settings(&row.id, &settings)?;
+                    supervisor.set_torrent_bandwidth(
+                        &row.id,
+                        settings.download_limit,
+                        settings.upload_limit,
+                    );
+                    if !supervisor
+                        .set_torrent_file_priorities(&row.id, &settings.file_priorities)?
+                    {
+                        supervisor.reconcile().await?;
+                    }
                     settings
                 } else {
                     supervisor.stop(&row.id).await?;

@@ -146,6 +146,8 @@ pub(in crate::engine) struct Network {
 /// Fully constructed runtime inputs; no builder placeholders or consumed storage.
 pub(in crate::engine) struct RuntimeOptions {
     pub(in crate::engine) reannounce: watch::Receiver<()>,
+    pub(in crate::engine) file_priorities:
+        watch::Receiver<Option<crate::engine::selection::FileSelection>>,
     pub(in crate::engine) completed_announces: Vec<([u8; 20], bool)>,
     pub(in crate::engine) announce_checkpoint:
         Arc<dyn Fn([u8; 20], bool) -> io::Result<()> + Send + Sync>,
@@ -341,15 +343,17 @@ pub struct TorrentProgress {
 pub struct TorrentHandle {
     bandwidth: crate::engine::bandwidth::Throttle,
     reannounce: watch::Sender<()>,
+    file_priorities: watch::Sender<Option<crate::engine::selection::FileSelection>>,
     direct_peers: tokio::sync::mpsc::Sender<Vec<SocketAddr>>,
     stop: watch::Sender<bool>,
     status: watch::Receiver<TorrentStatus>,
-    seeding_since: Arc<std::sync::OnceLock<tokio::time::Instant>>,
+    seeding_since: Arc<observation::SeedingTimer>,
     join: Arc<JoinBarrier>,
     hash: TorrentIdentity,
     metadata: watch::Receiver<lifecycle::Metadata>,
     recovery: Arc<std::sync::Mutex<Option<RecoveryState>>>,
     inspection: bool,
+    recheck: bool,
 }
 impl std::fmt::Debug for TorrentHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -436,6 +440,35 @@ impl TorrentHandle {
             },
         );
     }
+    /// Changes this execution's file priorities without restarting it.
+    /// Requires resolved metadata; rejected for metadata inspections, rechecks,
+    /// or executions that are no longer running.
+    /// This does not persist priorities for a later execution.
+    pub fn set_file_priorities(
+        &self,
+        priorities: &[crate::engine::selection::FilePriority],
+    ) -> io::Result<()> {
+        if self.inspection {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "metadata inspection has no payload",
+            ));
+        }
+        if self.recheck {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "recheck cannot change file priorities",
+            ));
+        }
+        let meta = self.metainfo().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "metadata is not available")
+        })?;
+        let selection =
+            crate::engine::selection::FileSelection::from_priorities(meta.layout(), priorities)?;
+        self.file_priorities
+            .send(Some(selection))
+            .map_err(|_| io::Error::new(io::ErrorKind::NotConnected, "torrent is not running"))
+    }
     pub fn reannounce(&self) {
         self.reannounce.send_replace(());
     }
@@ -482,10 +515,11 @@ impl TorrentHandle {
         if matches!(
             status.progress.phase,
             TorrentPhase::Seeding | TorrentPhase::Stopping
-        ) && let Some(since) = self.seeding_since.get()
-        {
-            status.progress.seeding_duration =
-                status.progress.seeding_duration.max(since.elapsed());
+        ) {
+            status.progress.seeding_duration = status
+                .progress
+                .seeding_duration
+                .max(self.seeding_since.elapsed());
         }
         status
     }
@@ -614,10 +648,12 @@ impl TorrentHandle {
             error: None,
         });
         let (reannounce, requests) = watch::channel(());
+        let (file_priorities_tx, file_priorities_rx) = watch::channel(None);
         let (direct_peers, direct_peers_rx) = tokio::sync::mpsc::channel(64);
         let (stop, stopping) = watch::channel(false);
         let (status, observer) = watch::channel(initial);
-        let seeding_since = Arc::new(std::sync::OnceLock::new());
+        let seeding_since = Arc::new(observation::SeedingTimer::default());
+        let recheck = options.run == RunPolicy::Recheck;
         let resources = Arc::new(Mutex::new(lifecycle::Resources::default()));
         let inner_resources = resources.clone();
         let inner_status = status.clone();
@@ -638,6 +674,7 @@ impl TorrentHandle {
                         rechecks,
                         upload_reads,
                         requests,
+                        file_priorities: file_priorities_rx,
                         direct_peers: direct_peers_rx,
                         stop: stopping,
                         status: inner_status,
@@ -692,10 +729,12 @@ impl TorrentHandle {
                 inspection,
                 bandwidth: live_bandwidth,
                 reannounce,
+                file_priorities: file_priorities_tx,
                 direct_peers,
                 stop,
                 status: observer,
                 seeding_since,
+                recheck,
                 join: Arc::new(JoinBarrier {
                     _resources: resources,
                     state: Mutex::new(JoinState {

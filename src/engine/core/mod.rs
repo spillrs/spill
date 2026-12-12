@@ -131,6 +131,7 @@ pub(in crate::engine) enum Input<'a> {
     TrackerChanged,
     Contacts(Vec<SocketAddr>),
     Settings(TorrentSettings),
+    SelectFiles(selection::FileSelection),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::engine) enum AnnounceEvent {
@@ -619,6 +620,9 @@ impl Torrent {
                     self.select_files(selected);
                 }
                 self.mark_all_dirty();
+            }
+            Input::SelectFiles(selected) => {
+                self.select_files_live(selected);
             }
         }
         Ok(())

@@ -39,6 +39,7 @@ async fn drive(
     direct_peers: tokio::sync::mpsc::Receiver<Vec<std::net::SocketAddr>>,
     stop: &mut watch::Receiver<bool>,
     status: &Status,
+    metadata: &watch::Sender<super::lifecycle::Metadata>,
     progress: &mut Observer,
 ) -> io::Result<TorrentExit> {
     if *stop.borrow() {
@@ -74,6 +75,7 @@ async fn drive(
         direct_peers,
         stop,
         status,
+        metadata,
         inbound,
         progress,
     )
@@ -88,6 +90,7 @@ async fn serve(
     mut direct_peers: tokio::sync::mpsc::Receiver<Vec<std::net::SocketAddr>>,
     stop: &mut watch::Receiver<bool>,
     status: &Status,
+    metadata: &watch::Sender<super::lifecycle::Metadata>,
     mut inbound: tokio::sync::mpsc::Receiver<crate::engine::session::Inbound>,
     progress: &mut Observer,
 ) -> io::Result<TorrentExit> {
@@ -97,6 +100,8 @@ async fn serve(
     let mut dial_tick = tokio::time::interval(Duration::from_millis(250));
     dial_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut reannounce = options.reannounce.clone();
+    let mut file_priorities = options.file_priorities.clone();
+    let mut file_priorities_open = true;
     let mut inbound_open = true;
     let mut direct_peers_open = true;
     loop {
@@ -193,6 +198,37 @@ async fn serve(
                     a.reannounce();
                 }
                 discovery_dirty = true;
+            },
+            changed = file_priorities.changed(), if file_priorities_open => {
+                match changed {
+                    Ok(()) => {
+                        if let Some(selection) = file_priorities.borrow_and_update().clone() {
+                            let priorities = selection.file_priorities().to_vec();
+                            transfer.select_files_live(selection)?;
+                            metadata.send_modify(|m| m.file_priorities = Some(priorities));
+                            let p = transfer.progress()?;
+                            let incomplete = !transfer.wanted_complete();
+                            if incomplete {
+                                progress.pause_seeding();
+                                completion_deadline = None;
+                            }
+                            status.send_modify(|s| {
+                                super::observation::apply_progress(&p, &mut s.progress);
+                                s.progress.full_complete = p.verified_bytes == p.total_bytes;
+                                s.progress.verified_pieces = transfer.verified_count();
+                                if incomplete {
+                                    s.progress.completed = false;
+                                    if s.progress.phase == TorrentPhase::Seeding {
+                                        s.progress.phase = TorrentPhase::Downloading;
+                                    }
+                                }
+                            });
+                            discovery_dirty = true;
+                            observation_dirty = true;
+                        }
+                    }
+                    Err(_) => file_priorities_open = false,
+                }
             },
             peers = async {
                 if direct_peers_open {
@@ -412,6 +448,7 @@ impl Resources {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     resources: &mut Resources,
     mut options: RuntimeOptions,
@@ -419,7 +456,8 @@ pub(super) async fn run(
     direct_peers: tokio::sync::mpsc::Receiver<Vec<std::net::SocketAddr>>,
     mut stop: watch::Receiver<bool>,
     status: watch::Sender<TorrentStatus>,
-    seeding_since: Arc<std::sync::OnceLock<Instant>>,
+    metadata: watch::Sender<super::lifecycle::Metadata>,
+    seeding_since: Arc<super::observation::SeedingTimer>,
 ) -> io::Result<()> {
     let Resources {
         writer: writer_slot,
@@ -462,6 +500,12 @@ pub(super) async fn run(
             return other.map(|_| ());
         }
     };
+    if let Some(selection) = options.file_priorities.borrow_and_update().clone() {
+        let priorities = selection.file_priorities().to_vec();
+        options.settings.file_priorities = priorities.clone();
+        options.selection = selection;
+        metadata.send_modify(|m| m.file_priorities = Some(priorities));
+    }
     let pieces: Arc<[bool]> = (0..options.metainfo.layout().piece_count())
         .map(|i| crate::engine::bitfield::has(&verified, i))
         .collect();
@@ -522,6 +566,7 @@ pub(super) async fn run(
         direct_peers,
         &mut stop,
         &status,
+        &metadata,
         progress,
     )
     .await;

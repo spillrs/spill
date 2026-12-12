@@ -146,9 +146,10 @@ spill set ID 'file_priorities=[]'      # back to all files
 
 - Quote values that contain braces, brackets, or spaces so your shell passes them intact.
 - `download_limit` and `upload_limit` accept raw bytes/second or binary units (`B`, `K`/`KiB`, `M`/`MiB`, `G`/`GiB`, with optional `/s`). `seed_time` accepts raw seconds or duration units (`s`, `m`, `h`, `d`).
-- Changing only `download_limit` or `upload_limit` applies live without
-  restarting a running torrent and is saved across daemon restarts. Other changes
-  stop and restart a running torrent with the new settings. A paused torrent stays paused.
+- Changing only `download_limit`, `upload_limit`, or `file_priorities` (once
+  metadata is resolved) applies live without restarting a running torrent and is
+  saved across daemon restarts. Other changes stop and restart a running torrent
+  with the new settings. A paused torrent stays paused.
 - `file_priorities` accepts either a sparse JSON object mapping zero-based file
   indices to priorities (`{"3":"skip"}`) or a full array with one entry per file
   in `spill files` order (including padding files, which must be `"skip"`).

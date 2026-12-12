@@ -37,10 +37,11 @@ pub(super) struct Context {
     pub rechecks: Arc<Semaphore>,
     pub upload_reads: Arc<Semaphore>,
     pub requests: watch::Receiver<()>,
+    pub file_priorities: watch::Receiver<Option<crate::engine::selection::FileSelection>>,
     pub direct_peers: tokio::sync::mpsc::Receiver<Vec<std::net::SocketAddr>>,
     pub stop: watch::Receiver<bool>,
     pub status: watch::Sender<TorrentStatus>,
-    pub seeding_since: Arc<std::sync::OnceLock<tokio::time::Instant>>,
+    pub seeding_since: Arc<observation::SeedingTimer>,
     pub metadata: watch::Sender<Metadata>,
     pub recovery: Arc<std::sync::Mutex<Option<RecoveryState>>>,
     pub inspection: bool,
@@ -336,6 +337,7 @@ pub(super) async fn run(
     }
     let runtime_options = RuntimeOptions {
         reannounce: context.requests,
+        file_priorities: context.file_priorities,
         completed_announces,
         announce_checkpoint: Arc::new(move |hash, delivered| {
             if let Some(callback) = &announce {
@@ -369,6 +371,7 @@ pub(super) async fn run(
         context.direct_peers,
         context.stop,
         context.status,
+        context.metadata,
         context.seeding_since,
     )
     .await

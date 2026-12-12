@@ -248,3 +248,177 @@ async fn unrelated_set_overlapping_magnet_resolution_preserves_selection() {
     .await
     .expect("unrelated set preserves magnet selection");
 }
+
+#[tokio::test]
+async fn live_file_priority_change_does_not_restart_or_disconnect_peers() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let root = Temp::new();
+        let source = WebSeed::files(
+            &[
+                ("/test/a", b"aaaa"),
+                ("/test/b", b"bbbb"),
+                ("/test/c", b"cccc"),
+            ],
+            false,
+        )
+        .await;
+        let bytes = multifile_metainfo(
+            &source.url,
+            &[
+                ("a", b"aaaa", false),
+                ("b", b"bbbb", false),
+                ("c", b"cccc", false),
+            ],
+        );
+        let meta = spill::engine::parse_owned(&bytes).unwrap();
+        let mut daemon = Daemon::start(
+            &root.0,
+            DaemonConfig {
+                web_seeds: true,
+                utp: Some(false),
+                ..Default::default()
+            },
+        )
+        .await;
+        let id = daemon
+            .call(json!({
+                "op": "add",
+                "metainfo": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes),
+                "settings": {"file_priorities": ["normal", "skip", "skip"]}
+            }))
+            .await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let seeded = daemon.state(&id, "seeding").await;
+        assert_eq!(seeded["verified_bytes"], 4);
+
+        // Connect a live peer and verify priority expansion happens in-place without disconnecting it.
+        let address = daemon.call(json!({"op": "health"})).await["listen"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut peer = tokio::net::TcpStream::connect(address).await.unwrap();
+        crate::v2_peer::initiate(&mut peer, meta.info_hash().wire_key(), 88, false).await;
+
+        daemon
+            .call(json!({
+                "op": "set",
+                "id": id,
+                "values": {"file_priorities": ["normal", "high", "skip"]}
+            }))
+            .await;
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut got_b = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(frame) = tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                crate::v2_peer::read_frame(&mut peer),
+            )
+            .await
+            {
+                frame.expect("live file_priorities update disconnected peer");
+            }
+            let row = daemon.call(json!({"op": "get", "id": id})).await;
+            if row["state"] == "seeding" && row["verified_bytes"] == 8 {
+                got_b = true;
+                break;
+            }
+        }
+        assert!(got_b, "expected live priority expansion to download file b");
+        assert_eq!(
+            std::fs::read(root.0.join("downloads/test/b")).unwrap(),
+            b"bbbb"
+        );
+        // Peer must still be alive after the live update and re-completion.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), async {
+                loop {
+                    crate::v2_peer::read_frame(&mut peer)
+                        .await
+                        .expect("peer disconnected after live file_priorities");
+                }
+            })
+            .await
+            .is_err()
+        );
+        let files = daemon.call(json!({"op": "files", "id": id})).await;
+        assert_eq!(files["files"][0]["verified_bytes"], 4);
+        assert_eq!(files["files"][1]["verified_bytes"], 4);
+        assert_eq!(files["files"][2]["verified_bytes"], 0);
+        drop(peer);
+        daemon.stop().await;
+    })
+    .await
+    .expect("live file priority update without restart");
+}
+
+#[tokio::test]
+async fn engine_handle_set_file_priorities_updates_live_and_rejects_invalid() {
+    use spill::engine::{
+        Destination, FilePriority, Limits, NetworkOptions, RunPolicy, Session, TorrentOptions,
+        TorrentSource,
+    };
+
+    let root = Temp::new();
+    let downloads = root.0.join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+    let source = WebSeed::files(&[("/test/a", b"aaaa"), ("/test/b", b"bbbb")], false).await;
+    let bytes = multifile_metainfo(&source.url, &[("a", b"aaaa", false), ("b", b"bbbb", false)]);
+    let meta = spill::engine::parse_owned(&bytes).unwrap();
+    let session = Session::bind(
+        NetworkOptions {
+            allow_local_network: true,
+            ..Default::default()
+        },
+        Limits::default(),
+    )
+    .await
+    .unwrap();
+    let mut options = TorrentOptions::new(
+        TorrentSource::Metainfo(meta),
+        Destination::Open(downloads.clone()),
+    );
+    options.run = RunPolicy::Persistent;
+    options.settings.web_seeds = true;
+    options.settings.file_priorities = vec![FilePriority::Normal, FilePriority::Skip];
+    let mut handle = session.admit(options).unwrap();
+    handle.wait_complete().await.unwrap();
+    assert_eq!(handle.file_verified_bytes().unwrap(), vec![4, 0]);
+    assert_eq!(
+        handle.file_priorities().unwrap(),
+        vec![FilePriority::Normal, FilePriority::Skip]
+    );
+    // Wrong length must be rejected with InvalidInput.
+    let err = handle
+        .set_file_priorities(&[FilePriority::Normal])
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    // Expand selection live to download the second file.
+    handle
+        .set_file_priorities(&[FilePriority::Normal, FilePriority::High])
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let p = handle.snapshot().progress;
+            if p.completed && p.verified_bytes == 8 {
+                break;
+            }
+            assert!(handle.changed().await);
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(handle.file_verified_bytes().unwrap(), vec![4, 4]);
+    assert_eq!(
+        handle.file_priorities().unwrap(),
+        vec![FilePriority::Normal, FilePriority::High]
+    );
+    handle.stop().await.unwrap();
+    let err = handle
+        .set_file_priorities(&[FilePriority::Normal, FilePriority::Normal])
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotConnected);
+    session.shutdown().await.unwrap();
+}

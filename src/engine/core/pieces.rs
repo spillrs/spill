@@ -87,6 +87,17 @@ impl Torrent {
             let range = self.meta.layout().piece_range(index).expect("piece");
             self.hash_failed_bytes += range.end - range.start;
             self.hash_failed_pieces += 1;
+            if has(&self.excluded, index) {
+                let source = self.picker.culprit(index);
+                self.actions.push(Action::Discard { piece: index });
+                self.picker.finish(index);
+                return Ok(Event::PieceRetry {
+                    index,
+                    retry: 0,
+                    corrupt: true,
+                    source,
+                });
+            }
             return self.restart_piece(index, true);
         }
         self.mark_verified(index);
@@ -111,6 +122,7 @@ impl Torrent {
         }
         set(&mut self.excluded, index);
         set(&mut self.verified, index);
+        self.flushed = false;
         self.picker.unrequested(index, false);
         self.verified_count += 1;
         for peer in &mut self.remotes {

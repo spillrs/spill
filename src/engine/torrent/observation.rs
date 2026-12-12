@@ -51,9 +51,37 @@ pub(super) struct Peer {
     pub(super) downloaded: u64,
     pub(super) uploaded: u64,
 }
+#[derive(Default)]
+pub(super) struct SeedingTimer(std::sync::Mutex<(std::time::Duration, Option<Instant>)>);
+impl SeedingTimer {
+    pub(super) fn start(&self) {
+        let mut state = self.0.lock().unwrap();
+        if state.1.is_none() {
+            state.1 = Some(Instant::now());
+        }
+    }
+    pub(super) fn pause(&self) {
+        let mut state = self.0.lock().unwrap();
+        if let Some(since) = state.1.take() {
+            state.0 += since.elapsed();
+        }
+    }
+    pub(super) fn elapsed(&self) -> std::time::Duration {
+        let state = self.0.lock().unwrap();
+        state.0
+            + state
+                .1
+                .as_ref()
+                .map_or(std::time::Duration::ZERO, Instant::elapsed)
+    }
+    pub(super) fn is_active(&self) -> bool {
+        self.0.lock().unwrap().1.is_some()
+    }
+}
+
 pub(super) struct Observer {
     status: Status,
-    seeding_since: Arc<std::sync::OnceLock<Instant>>,
+    seeding_since: Arc<SeedingTimer>,
     endpoints: HashMap<ConnectionId, Peer>,
     history: HashMap<String, (Instant, Option<String>)>,
     map_count: Option<u32>,
@@ -74,7 +102,7 @@ impl Observer {
     pub(super) fn new(status: Status) -> Self {
         Self {
             status,
-            seeding_since: Arc::new(std::sync::OnceLock::new()),
+            seeding_since: Arc::new(SeedingTimer::default()),
             endpoints: HashMap::new(),
             history: HashMap::new(),
             map_count: None,
@@ -87,16 +115,18 @@ impl Observer {
             tracker_exchanges: 0,
         }
     }
-    pub(super) fn set_seeding_since(&mut self, seeding_since: Arc<std::sync::OnceLock<Instant>>) {
+    pub(super) fn set_seeding_since(&mut self, seeding_since: Arc<SeedingTimer>) {
         self.seeding_since = seeding_since;
     }
+    pub(super) fn pause_seeding(&self) {
+        self.seeding_since.pause();
+        let elapsed = self.seeding_since.elapsed();
+        self.status.send_modify(|s| {
+            s.progress.seeding_duration = s.progress.seeding_duration.max(elapsed);
+        });
+    }
     pub(super) fn freeze_seeding(&self) {
-        if let Some(since) = self.seeding_since.get() {
-            let elapsed = since.elapsed();
-            self.status.send_modify(|s| {
-                s.progress.seeding_duration = s.progress.seeding_duration.max(elapsed);
-            });
-        }
+        self.pause_seeding();
     }
     pub(super) fn needs_report(
         &self,
@@ -176,7 +206,7 @@ impl Observer {
     ) -> io::Result<Option<TorrentExit>> {
         match event {
             Event::Complete => {
-                self.seeding_since.get_or_init(Instant::now);
+                self.seeding_since.start();
                 self.diagnostics_dirty = true;
                 status.send_modify(|s| {
                     s.progress.completed = true;
@@ -281,7 +311,7 @@ impl Observer {
         discovery: &Discovery,
         status: &Status,
     ) -> io::Result<()> {
-        let seeding_duration = self.seeding_since.get().map(Instant::elapsed);
+        let seeding_duration = self.seeding_since.elapsed();
         let p = transfer.progress()?;
         let uploaded = transfer.uploaded_bytes();
         let elapsed = self.sampled.elapsed().as_secs_f64().max(0.001);
@@ -296,7 +326,7 @@ impl Observer {
             && (self.diagnostics_dirty
                 || tracker_exchanges != self.tracker_exchanges
                 || !self.endpoints.is_empty()
-                || self.seeding_since.get().is_none()
+                || !self.seeding_since.is_active()
                 || self
                     .last_diagnostics
                     .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(30)));
@@ -384,9 +414,7 @@ impl Observer {
         };
         self.publish_map(transfer, status);
         status.send_modify(|s| {
-            if let Some(duration) = seeding_duration {
-                s.progress.seeding_duration = duration;
-            }
+            s.progress.seeding_duration = s.progress.seeding_duration.max(seeding_duration);
             if let Some(diagnostics) = diagnostics {
                 s.diagnostics = Some(diagnostics);
             }

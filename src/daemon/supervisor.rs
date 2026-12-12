@@ -264,6 +264,9 @@ impl Supervisor {
             }
         }
     }
+    pub fn is_running(&self, id: &str) -> bool {
+        self.running.contains_key(id)
+    }
     pub fn is_running_transfer(&self, id: &str) -> bool {
         self.running
             .get(id)
@@ -1083,6 +1086,23 @@ impl Supervisor {
     pub fn set_torrent_bandwidth(&self, id: &str, download: u64, upload: u64) {
         if let Some(running) = self.running.get(id) {
             running.handle.set_bandwidth_limits(download, upload);
+        }
+    }
+    pub fn set_torrent_file_priorities(
+        &self,
+        id: &str,
+        priorities: &[spill::engine::selection::FilePriority],
+    ) -> io::Result<bool> {
+        let Some(running) = self.running.get(id) else {
+            return Ok(false);
+        };
+        if running.recheck || running.quarantined {
+            return Ok(false);
+        }
+        match running.handle.set_file_priorities(priorities) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(false),
+            Err(error) => Err(error),
         }
     }
     pub fn set_bandwidth(&self, download: Option<u64>, upload: Option<u64>) -> Value {

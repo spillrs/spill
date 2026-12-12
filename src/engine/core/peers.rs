@@ -186,6 +186,72 @@ impl Torrent {
         self.wanted_verified_bytes = selection.verified_bytes(self.meta.layout(), &self.verified);
         self.selection = Some(selection);
     }
+    pub(in crate::engine) fn select_files_live(
+        &mut self,
+        selection: crate::engine::selection::FileSelection,
+    ) {
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|current| current.file_priorities() == selection.file_priorities())
+        {
+            return;
+        }
+        let was_complete = self.wanted_complete();
+        self.excluded.clone_from(&self.verified);
+        self.picker.set_priorities(selection.piece_priorities());
+        self.wanted_remaining = 0;
+        for (index, priority) in selection.piece_priorities().iter().enumerate() {
+            if *priority == crate::engine::selection::FilePriority::Skip {
+                set(&mut self.excluded, index as u32);
+            } else if !has(&self.verified, index as u32) {
+                self.wanted_remaining += 1;
+            }
+        }
+        let skipped_active: Vec<u32> = self
+            .picker
+            .pieces()
+            .filter(|piece| !piece.hashing && has(&self.excluded, piece.index))
+            .map(|piece| piece.index)
+            .collect();
+        for index in skipped_active {
+            for peer in &mut self.remotes {
+                let to_cancel: Vec<BlockRequest> = peer
+                    .asked
+                    .iter()
+                    .copied()
+                    .filter(|request| request.index == index)
+                    .collect();
+                for request in to_cancel {
+                    if !peer.cancels.contains(&request) {
+                        peer.cancels.push_back(request);
+                    }
+                }
+            }
+            self.picker.finish(index);
+            self.actions.push(Action::Discard { piece: index });
+        }
+        for index in 0..self.meta.layout().piece_count() {
+            if self.picker.piece(index).is_none() {
+                self.picker.unrequested(index, !has(&self.excluded, index));
+            }
+        }
+        self.wanted_verified_bytes = selection.verified_bytes(self.meta.layout(), &self.verified);
+        self.selection = Some(selection);
+        for peer in &mut self.remotes {
+            peer.first_needed = first_difference(&peer.pieces, &self.excluded, 0);
+            peer.dirty = true;
+        }
+        self.choker_dirty = true;
+        if was_complete && !self.wanted_complete() {
+            self.duplex.completion_reported = false;
+            self.flushed = false;
+            self.useful_at = self.now;
+            self.stall_reported = false;
+            self.picker.clear_wait_stall();
+        }
+        self.mark_all_dirty();
+    }
     pub(in crate::engine) fn wanted_complete(&self) -> bool {
         self.metadata.is_none() && self.wanted_remaining == 0
     }

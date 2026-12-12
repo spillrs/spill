@@ -149,15 +149,11 @@ pub fn create(
     if files.is_empty() {
         return Err(invalid("source directory contains no files"));
     }
-    files.sort_unstable_by(|a, b| match options.format {
-        // Whole-path ordering preserves mktorrent output: '/' sorts after '-'.
-        Format::V1 => a
-            .source
-            .as_os_str()
-            .as_bytes()
-            .cmp(b.source.as_os_str().as_bytes()),
-        Format::V2 | Format::Hybrid => a.path.cmp(&b.path),
-    });
+    match options.format {
+        // mktorrent orders by whole paths with '/' regardless of the host separator.
+        Format::V1 => files.sort_by_cached_key(|file| file.path.join(&b'/')),
+        Format::V2 | Format::Hybrid => files.sort_unstable_by(|a, b| a.path.cmp(&b.path)),
+    }
     let last_nonempty = files.iter().rposition(|f| f.metadata.len() != 0);
     let mut total = 0u128;
     let p = u128::from(options.piece_length);

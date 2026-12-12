@@ -115,6 +115,7 @@ async fn created_directory_is_reproducible_and_transfers_across_file_boundaries(
         std::fs::write(bundle.join(".hidden"), b"h").unwrap();
         std::fs::write(bundle.join("nested/0-empty"), []).unwrap();
         std::fs::write(bundle.join("nested-first"), b"prefix").unwrap();
+        std::fs::write(bundle.join("nested0"), []).unwrap();
         for format in [Format::V1, Format::V2, Format::Hybrid] {
             let mut options = Options {
                 format,
@@ -166,7 +167,7 @@ async fn created_directory_is_reproducible_and_transfers_across_file_boundaries(
                         Sha1::digest(chunk).as_slice()
                     );
                 }
-                assert_eq!(meta.layout().files().len(), 7);
+                assert_eq!(meta.layout().files().len(), 8);
             }
             let paths: Vec<_> = meta
                 .layout()
@@ -183,7 +184,12 @@ async fn created_directory_is_reproducible_and_transfers_across_file_boundaries(
                 .iter()
                 .position(|p| p == &vec![b"nested-first".as_slice()])
                 .unwrap();
+            let sibling = paths
+                .iter()
+                .position(|p| p == &vec![b"nested0".as_slice()])
+                .unwrap();
             assert_eq!(nested < prefix, format != Format::V1);
+            assert!(nested < sibling);
             let network = || NetworkOptions {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 allow_local_network: true,

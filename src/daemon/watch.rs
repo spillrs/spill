@@ -15,6 +15,7 @@ use tokio::sync::watch;
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 const CLAIM_MARKER: &str = ".spill-claim";
+const MAX_NAME_BYTES: usize = 255;
 
 type Fingerprint = (u64, u64, u64, Option<SystemTime>);
 
@@ -388,14 +389,40 @@ fn claim_and_read(dir: &Path, name: &OsString) -> io::Result<Claimed> {
     }
 }
 
+fn bounded_name(prefix: &str, original: &OsString, suffix: &str) -> OsString {
+    let Some(text) = original.to_str() else {
+        let mut target = OsString::from(prefix);
+        target.push(original);
+        target.push(suffix);
+        return target;
+    };
+    let available = MAX_NAME_BYTES.saturating_sub(prefix.len() + suffix.len());
+    if text.len() <= available {
+        return OsString::from(format!("{prefix}{text}{suffix}"));
+    }
+    if let Some(dot) = text.rfind('.')
+        && dot > 0
+    {
+        let (stem, ext) = text.split_at(dot);
+        if ext.len() < available {
+            let cut = stem.floor_char_boundary(available - ext.len());
+            if cut > 0 {
+                return OsString::from(format!("{prefix}{}{ext}{suffix}", &stem[..cut]));
+            }
+        }
+    }
+    let cut = text.floor_char_boundary(available);
+    OsString::from(format!("{prefix}{}{suffix}", &text[..cut]))
+}
+
 fn claim_entry(dir: &File, name: &OsString) -> io::Result<Option<OsString>> {
     for attempt in 0u32..1000 {
-        let mut target = OsString::from(".");
-        target.push(name);
-        target.push(CLAIM_MARKER);
-        if attempt > 0 {
-            target.push(format!(".{attempt}"));
-        }
+        let suffix = if attempt == 0 {
+            CLAIM_MARKER.to_owned()
+        } else {
+            format!("{CLAIM_MARKER}.{attempt}")
+        };
+        let target = bounded_name(".", name, &suffix);
         match renameat_with(dir, name, dir, &target, RenameFlags::NOREPLACE) {
             Ok(()) => return Ok(Some(target)),
             Err(rustix::io::Errno::EXIST) => continue,
@@ -431,12 +458,12 @@ async fn finalize_claim(dir: &Path, original: &OsString, claim: OsString, suffix
 fn move_claimed(dir: &Path, original: &OsString, claim: &OsString, suffix: &str) -> io::Result<()> {
     let dir_fd = open_dir(dir)?;
     for attempt in 0u32..1000 {
-        let mut target = original.clone();
-        target.push(".");
-        target.push(suffix);
-        if attempt > 0 {
-            target.push(format!(".{attempt}"));
-        }
+        let full_suffix = if attempt == 0 {
+            format!(".{suffix}")
+        } else {
+            format!(".{suffix}.{attempt}")
+        };
+        let target = bounded_name("", original, &full_suffix);
         match renameat_with(&dir_fd, claim, &dir_fd, &target, RenameFlags::NOREPLACE) {
             Ok(()) => return Ok(()),
             Err(rustix::io::Errno::EXIST) => continue,

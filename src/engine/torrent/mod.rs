@@ -102,6 +102,10 @@ pub struct Persistence {
     /// Acknowledge magnet metainfo and background hybrid layer rebuilds.
     /// Content completion does not wait for rebuilt layers; stop can cancel the rebuild.
     pub resolved: Option<Box<dyn Fn(OwnedMetainfo) -> io::Result<()> + Send + Sync>>,
+    /// Acknowledge the destination binding before creating or modifying payload files.
+    /// During [`Destination::AdoptPartial`], this callback can be invoked twice: first with a
+    /// pending adoption binding before sizing or creating files, and again with the finalized
+    /// binding once provisioning completes. Callers should replace any previously stored binding.
     pub binding: Option<Box<dyn Fn(DestinationBinding) -> io::Result<()> + Send + Sync>>,
     pub checkpoint: Option<Checkpoint>,
     /// Persist completion delivery separately for each swarm key.

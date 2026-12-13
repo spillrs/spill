@@ -26,6 +26,7 @@ mod hybrid_magnets;
 mod lifecycle;
 #[path = "daemon/peers.rs"]
 mod peers;
+#[cfg(unix)]
 #[path = "daemon/port_mapping.rs"]
 mod port_mapping;
 #[path = "daemon/private_trackers.rs"]
@@ -46,9 +47,13 @@ mod udp_trackers;
 mod urls;
 #[path = "daemon/v2.rs"]
 mod v2;
+#[cfg(unix)]
 #[path = "daemon/watch.rs"]
 mod watch;
 #[path = "daemon/web.rs"]
 mod web;
 #[path = "daemon/web_seeds.rs"]
 mod web_seeds;
+#[cfg(windows)]
+#[path = "daemon/windows.rs"]
+mod windows;

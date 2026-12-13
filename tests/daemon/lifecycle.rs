@@ -71,17 +71,7 @@ async fn ipv6_restart_keeps_dht_enabled_for_saved_torrents() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while tokio::net::UnixStream::connect(&daemon.socket)
-            .await
-            .is_err()
-        {
-            assert!(daemon.child.try_wait().unwrap().is_none());
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    daemon.wait_ready().await;
     let row = daemon.state(&id, "seeding").await;
     assert_eq!(row["settings"]["dht"], true);
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -106,7 +96,10 @@ async fn ipv6_restart_keeps_dht_enabled_for_saved_torrents() {
 #[tokio::test]
 async fn startup_migrates_catalog_and_restart_preserves_checkpoints_and_rejects_newer_versions() {
     let root = Temp::new();
+    #[cfg(unix)]
     std::fs::create_dir_all(root.0.join("state")).unwrap();
+    #[cfg(windows)]
+    clack_private_fs::create_dir(&root.0.join("state")).unwrap();
     let db = rusqlite::Connection::open(root.0.join("state/catalog.sqlite")).unwrap();
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
@@ -154,7 +147,7 @@ async fn startup_migrates_catalog_and_restart_preserves_checkpoints_and_rejects_
     let payload = root.0.join("downloads/x");
     let modified = std::fs::metadata(&payload).unwrap().modified().unwrap();
     std::fs::write(&payload, b"bad").unwrap();
-    let modified = modified + Duration::from_nanos(1);
+    let modified = modified + Duration::from_secs(1);
     std::fs::File::options()
         .write(true)
         .open(&payload)

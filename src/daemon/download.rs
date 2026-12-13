@@ -36,8 +36,8 @@ pub async fn run(args: &Arguments, json: bool) -> io::Result<()> {
             listen: SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
             dht: Some(DhtOptions::default()),
             allow_local_network: args.allow_local_network,
-            lsd: args.allow_local_network,
-            port_mapping: (!args.no_port_mapping).then_some(Gateway::Discover),
+            lsd: cfg!(unix) && args.allow_local_network,
+            port_mapping: (cfg!(unix) && !args.no_port_mapping).then_some(Gateway::Discover),
             ..Default::default()
         },
         Limits::default(),

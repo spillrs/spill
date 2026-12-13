@@ -22,7 +22,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 )]
 pub struct Cli {
     #[arg(long, global = true)]
-    /// Unix control socket path (client commands default to SPILL_SOCKET or platform default; serve overrides control_socket).
+    /// Unix socket path or Windows control instance (clients also respect SPILL_SOCKET).
     pub socket: Option<PathBuf>,
     #[arg(long, global = true)]
     /// Print response data (and errors) as JSON for automation.
@@ -50,7 +50,7 @@ pub struct ServeArgs {
     /// Default directory for downloaded torrents (relative paths resolve from the current directory).
     #[arg(long, value_name = "DIR")]
     pub download_dir: Option<PathBuf>,
-    /// Directory watched for new .torrent files to add automatically.
+    /// Directory watched for new .torrent files to add automatically (Unix only).
     #[arg(long, value_name = "DIR")]
     pub watch_dir: Option<PathBuf>,
     /// Directory for catalog, lock file, and debug log (relative paths resolve from the current directory).
@@ -234,7 +234,7 @@ impl Error {
     }
 }
 pub async fn query(path: &Path, request: &Request) -> Result<Response, Error> {
-    let mut stream = tokio::net::UnixStream::connect(path).await.map_err(|e| {
+    let mut stream = crate::endpoint::connect(path).await.map_err(|e| {
         Error::Transport(format!(
             "{}: {e} (start with 'spill serve' or pass --socket)",
             path.display()

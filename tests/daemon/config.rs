@@ -1,6 +1,6 @@
 #[cfg(target_os = "macos")]
 use crate::common::multifile_metainfo;
-use crate::common::{BIN, Daemon, DaemonConfig};
+use crate::common::{BIN, Daemon, DaemonConfig, control_endpoint};
 use crate::payload::{Temp, seed_metainfo};
 use std::time::Duration;
 
@@ -16,9 +16,14 @@ listen = "127.0.0.1:0"
 "#,
         serde_json::json!(root.0.join("state")),
         serde_json::json!(root.0.join("downloads")),
-        serde_json::json!(root.0.join("control.sock")),
+        serde_json::json!(control_endpoint(&root.0)),
     );
     for (invalid, message) in [
+        #[cfg(windows)]
+        (
+            r#"watch_dir = 'C:\watch'"#,
+            "watch_dir is not supported on Windows",
+        ),
         (
             "active_downloads = 0\nactive_seeds = 0",
             "nonzero active cap",
@@ -82,7 +87,7 @@ listen = "127.0.0.1:0"
             stderr.contains(message),
             "{invalid}: expected {message:?}, got {stderr}"
         );
-        assert!(!root.0.join("control.sock").exists(), "{invalid}");
+        assert!(!root.0.join("state").exists(), "{invalid}");
     }
 }
 
@@ -90,19 +95,26 @@ listen = "127.0.0.1:0"
 async fn platform_default_paths_work_for_daemon_and_cli() {
     let root = Temp::new();
     // Keep Darwin's default socket path within sockaddr_un's pathname limit.
+    #[cfg(unix)]
     let home = Temp(std::path::Path::new("/tmp").join(root.0.file_name().unwrap()));
+    #[cfg(windows)]
+    let home = Temp::new();
     std::fs::create_dir_all(home.0.join("Downloads")).unwrap();
     std::fs::write(home.0.join("Downloads/x"), b"abc").unwrap();
     let runtime = root.0.join("runtime");
     std::fs::create_dir_all(&runtime).unwrap();
     #[cfg(target_os = "macos")]
     let state = home.0.join("Library/Application Support/spill");
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     let state = home.0.join(".local/state/spill");
+    #[cfg(windows)]
+    let state = runtime.join("spill/state");
     #[cfg(target_os = "macos")]
     let socket = state.join("spill.sock");
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     let socket = runtime.join("spill.sock");
+    #[cfg(windows)]
+    let socket = std::path::PathBuf::from("default");
     let config = root.0.join("defaults.toml");
     std::fs::write(
         &config,
@@ -115,6 +127,8 @@ async fn platform_default_paths_work_for_daemon_and_cli() {
         .args(["serve", "--config"])
         .arg(config)
         .env("HOME", &home.0)
+        .env("USERPROFILE", &home.0)
+        .env("LOCALAPPDATA", &runtime)
         .env("XDG_RUNTIME_DIR", &runtime)
         .kill_on_drop(true)
         .spawn()
@@ -136,6 +150,8 @@ async fn platform_default_paths_work_for_daemon_and_cli() {
     let output = tokio::process::Command::new(BIN)
         .args(["--json", "get", &id])
         .env("HOME", &home.0)
+        .env("USERPROFILE", &home.0)
+        .env("LOCALAPPDATA", &runtime)
         .env("XDG_RUNTIME_DIR", runtime)
         .output()
         .await
@@ -187,7 +203,7 @@ async fn platform_default_paths_work_for_daemon_and_cli() {
         .args([
             "--json",
             "--socket",
-            "alt.sock",
+            "alt-sock",
             "serve",
             "--check",
             "--no-web",
@@ -216,14 +232,19 @@ async fn platform_default_paths_work_for_daemon_and_cli() {
         root.0.join("dl").to_str().unwrap()
     );
     assert_eq!(overridden["state_dir"], root.0.join("st").to_str().unwrap());
+    #[cfg(windows)]
+    assert_eq!(overridden["control_socket"], "alt-sock");
+    #[cfg(unix)]
     assert_eq!(
         overridden["control_socket"],
-        root.0.join("alt.sock").to_str().unwrap()
+        root.0.join("alt-sock").to_str().unwrap()
     );
     assert_eq!(overridden["active_downloads"], 2);
     assert_eq!(overridden["active_seeds"], 500);
 }
 
+// An IPv6-only UDP bind does not reliably block a dual-stack bind on Winsock.
+#[cfg(unix)]
 #[tokio::test]
 async fn omitted_listen_falls_back_to_ipv4_on_ipv6_port_conflict_while_explicit_fails() {
     use serde_json::json;

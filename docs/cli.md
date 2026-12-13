@@ -1,7 +1,7 @@
 # Command line
 
 ```text
-spill [--socket PATH] serve [--config PATH] [--check] [OPTIONS]
+spill [--socket PATH_OR_NAME] serve [--config PATH] [--check] [OPTIONS]
 spill [--json] download SOURCE [-o DIR] [--adopt-partial] [--allow-local-network] [--no-port-mapping]
 spill [--json] config init [--output PATH] [--force]
 spill [--json] service install [--config PATH] [--no-start] | print [--config PATH] | uninstall
@@ -9,7 +9,7 @@ spill [--json] create [OPTIONS] TARGET
 spill [--json] inspect SOURCE
 spill [--json] verify FILE.torrent --path DIR
 spill [--json] extract ID --output DIR [--config PATH] [--catalog PATH] [--region REGION] [--path-style]
-spill [--socket PATH] [--json] COMMAND
+spill [--socket PATH_OR_NAME] [--json] COMMAND
 spill --version
 ```
 
@@ -17,21 +17,28 @@ spill --version
 stderr (respecting `NO_COLOR`) and appending detailed logs to
 `<state_dir>/debug.log`. Pass `--check` to validate configuration without
 starting the daemon. Quick flags (`--listen ADDR`, `--web ADDR`, `--no-web`,
-`--download-dir DIR`, `--watch-dir DIR`, `--state-dir DIR`, `--socket PATH`,
+`--download-dir DIR`, `--watch-dir DIR` (Unix only), `--state-dir DIR`, `--socket PATH_OR_NAME`,
 `--active-downloads N`, `--active-seeds N`) override values from `--config` or
-built-in defaults; relative directory and socket flags resolve from the current
-directory. When started under systemd with `Type=notify`, `spill serve` signals
+built-in defaults; relative directory flags and Unix socket paths resolve from
+the current directory. When started under systemd with `Type=notify`, `spill serve` signals
 readiness over `NOTIFY_SOCKET`. See [Logging](configuration.md#logging-logging)
 for filters.
 
 `spill download`, `spill config`, `spill service`, `spill create`,
-`spill inspect`, and `spill verify` work without a running daemon.
-Client commands talk to a running daemon over its Unix socket. Without `--socket`
+`spill inspect`, and `spill verify` work without a running daemon. Windows
+runs the daemon in the foreground only: `spill service` is unsupported there.
+Stop with `spill shutdown`, Ctrl-C or Ctrl-Break. Closing the console is
+best effort; use `spill shutdown` to wait for a clean stop.
+
+Client commands use a Unix socket or a local Windows named pipe. Without `--socket`
 (or the `SPILL_SOCKET` environment variable), client commands use:
 
 - Linux: `$XDG_RUNTIME_DIR/spill.sock`, falling back to
   `~/.local/state/spill/spill.sock`.
 - macOS: `~/Library/Application Support/spill/spill.sock`.
+- Windows: the `default` instance. `--socket NAME` and `SPILL_SOCKET` take the
+  configured instance name, not a pipe path. The pipe is restricted to the
+  current Windows user, and the CLI verifies its owner before sending requests.
 
 Pass `--socket` (or export `SPILL_SOCKET`) if your config sets a different
 `control_socket`. `--socket` is accepted for `spill serve` (overriding
@@ -116,7 +123,7 @@ While the daemon is running, export a consistent catalog snapshot to a new file 
 spill export-catalog /absolute/backup/catalog.sqlite
 ```
 
-This command uses the Unix control socket and does not copy payloads. It includes metainfo, tracker completion state, and the latest acknowledged S3 bitmap and piece guards. Do not substitute a copy of the live SQLite main file. Keep the snapshot on independent storage; its age limits how much download progress can be recovered.
+This command uses the daemon control endpoint and does not copy payloads. It includes metainfo, tracker completion state, and the latest acknowledged S3 bitmap and piece guards. Do not substitute a copy of the live SQLite main file. Keep the snapshot on independent storage; its age limits how much download progress can be recovered.
 
 With the daemon stopped, restore into an empty state directory:
 
@@ -471,8 +478,10 @@ rechecks. Removing and re-adding a torrent starts its accounting afresh. See
 
 ## Control protocol
 
-Client commands send one JSON object per line to the socket and read one JSON
-response line. Other programs can do the same, for example with `socat`:
+Client commands send one JSON object per line to the control endpoint and
+read one JSON response line. Windows automation should use `spill --json`,
+which verifies the named-pipe server's identity. On Unix, other programs can
+connect directly, for example with `socat`:
 
 ```sh
 # Linux (when XDG_RUNTIME_DIR is set)

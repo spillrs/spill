@@ -1,4 +1,4 @@
-//! One user, one Linux and macOS daemon, one current-thread runtime.
+//! One user, one daemon, one current-thread runtime.
 mod catalog;
 mod cli;
 mod config;
@@ -6,6 +6,7 @@ mod control;
 mod create;
 mod download;
 mod encoding;
+mod endpoint;
 mod extract;
 #[path = "../http.rs"]
 mod http;
@@ -16,19 +17,14 @@ mod observation;
 mod remote_storage;
 mod settings;
 mod setup;
+mod state;
 mod supervisor;
 mod verify;
+#[cfg(unix)]
 mod watch;
 mod web;
 use clap::{CommandFactory, FromArgMatches, parser::ValueSource};
-use std::{
-    fs::OpenOptions,
-    io,
-    os::unix::fs::{FileTypeExt, PermissionsExt},
-    process::ExitCode,
-    sync::Arc,
-    time::Duration,
-};
+use std::{io, process::ExitCode, sync::Arc, time::Duration};
 use tokio::{sync::Mutex, task::JoinSet};
 
 fn print_error(error: impl std::fmt::Display, code: u8, json: bool) {
@@ -220,7 +216,14 @@ fn load_config(
         config.state_dir = resolve_path(dir)?;
     }
     if let Some(path) = socket {
-        config.control_socket = resolve_path(path)?;
+        #[cfg(unix)]
+        {
+            config.control_socket = resolve_path(path)?;
+        }
+        #[cfg(windows)]
+        {
+            config.control_socket = path.to_owned();
+        }
     }
     if let Some(downloads) = args.active_downloads {
         config.active_downloads = downloads;
@@ -277,15 +280,25 @@ fn macos_file_limit() -> io::Result<u64> {
         .map_err(io::Error::other)
 }
 async fn interrupt() -> io::Result<()> {
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! { result = tokio::signal::ctrl_c() => result, _ = term.recv() => Ok(()) }
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! { result = tokio::signal::ctrl_c() => result, _ = term.recv() => Ok(()) }
+    }
+    #[cfg(windows)]
+    {
+        let mut brk = tokio::signal::windows::ctrl_break()?;
+        let mut close = tokio::signal::windows::ctrl_close()?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = brk.recv() => Ok(()),
+            _ = close.recv() => Ok(()),
+        }
+    }
 }
-async fn serve(
-    args: &cli::ServeArgs,
-    socket: Option<&std::path::Path>,
-    logging: &mut logging::Logging,
-) -> io::Result<()> {
-    let config = load_config(args, socket)?;
+
+#[cfg(unix)]
+fn init_unix() -> io::Result<()> {
     let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
     let target = limit.maximum.unwrap_or(1 << 20);
     // Darwin rejects an infinite soft limit even when the hard limit is infinite.
@@ -309,58 +322,25 @@ async fn serve(
         let _ = raised;
     }
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
-    std::fs::create_dir_all(&config.state_dir).map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!(
-                "cannot create state_dir {}: {e}",
-                config.state_dir.display()
-            ),
-        )
-    })?;
-    std::fs::set_permissions(&config.state_dir, std::fs::Permissions::from_mode(0o700)).map_err(
-        |e| {
+    Ok(())
+}
+
+async fn serve(
+    args: &cli::ServeArgs,
+    socket: Option<&std::path::Path>,
+    logging: &mut logging::Logging,
+) -> io::Result<()> {
+    let config = load_config(args, socket)?;
+    #[cfg(unix)]
+    init_unix()?;
+    let lock = state::prepare(&config.state_dir)
+        .and_then(|()| state::lock(&config.state_dir))
+        .map_err(|error| {
             io::Error::new(
-                e.kind(),
-                format!(
-                    "cannot set permissions on state_dir {}: {e}",
-                    config.state_dir.display()
-                ),
-            )
-        },
-    )?;
-    let lock_path = config.state_dir.join("daemon.lock");
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!("cannot open {}: {e}", lock_path.display()),
+                error.kind(),
+                format!("state_dir {}: {error}", config.state_dir.display()),
             )
         })?;
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
-        |e| {
-            let err: io::Error = e.into();
-            if err.kind() == io::ErrorKind::WouldBlock {
-                io::Error::new(
-                    io::ErrorKind::AddrInUse,
-                    format!(
-                        "state directory {} is already locked by another spill daemon",
-                        config.state_dir.display()
-                    ),
-                )
-            } else {
-                io::Error::new(
-                    err.kind(),
-                    format!("cannot lock {}: {err}", lock_path.display()),
-                )
-            }
-        },
-    )?;
     logging.configure(&config.logging, &config.state_dir, lock)?;
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -368,44 +348,7 @@ async fn serve(
         state_dir = %config.state_dir.display(),
         "daemon_starting"
     );
-    if let Some(parent) = config.control_socket.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!(
-                    "cannot create control_socket directory {}: {e}",
-                    parent.display()
-                ),
-            )
-        })?;
-    }
-    if let Ok(metadata) = std::fs::symlink_metadata(&config.control_socket) {
-        if !metadata.file_type().is_socket()
-            || std::os::unix::net::UnixStream::connect(&config.control_socket).is_ok()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrInUse,
-                format!(
-                    "control socket already in use: {}",
-                    config.control_socket.display()
-                ),
-            ));
-        }
-        std::fs::remove_file(&config.control_socket)?;
-    }
-    let listener = tokio::net::UnixListener::bind(&config.control_socket).map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!(
-                "cannot bind control_socket {}: {e}",
-                config.control_socket.display()
-            ),
-        )
-    })?;
-    std::fs::set_permissions(
-        &config.control_socket,
-        std::fs::Permissions::from_mode(0o600),
-    )?;
+    let listener = endpoint::Listener::bind(&config.control_socket)?;
     let db = catalog::Catalog::open(&config.state_dir.join("catalog.sqlite"))
         .map_err(io::Error::other)?;
     let supervisor = supervisor::Supervisor::new(config.clone(), db, logging.health())
@@ -435,6 +378,7 @@ async fn serve(
     } else {
         None
     };
+    #[cfg(unix)]
     let watcher = if let Some(dir) = config.watch_dir.clone() {
         std::fs::create_dir_all(&dir).map_err(|e| {
             io::Error::new(
@@ -469,6 +413,7 @@ async fn serve(
         web_ui = %web_url,
         "daemon_ready"
     );
+    #[cfg(unix)]
     sd_notify("READY=1");
     let result: io::Result<()> = async {
         let mut deadline = update_deadline(
@@ -486,9 +431,9 @@ async fn serve(
                 _ = stopping.changed() => break,
                 result = &mut interrupted => { result?; break; }
                 accepted = listener.accept(), if clients.len() < 64 => {
-                    let (stream,_) = accepted?;
+                    let stream = accepted?;
                     let control = control.clone();
-                    clients.spawn(async move { control::unix_client(stream,control).await });
+                    clients.spawn(async move { control::serve_client(stream, control).await });
                 }
                 Some(result) = clients.join_next(), if !clients.is_empty() => { if let Err(e) = result { tracing::warn!(error = %e, "control_client_failed"); } }
                 _ = events.notified() => {
@@ -521,6 +466,7 @@ async fn serve(
         Ok(())
     }.await;
     tracing::info!("daemon_shutdown_requested");
+    #[cfg(unix)]
     sd_notify("STOPPING=1");
     drop(listener);
     let joined = {
@@ -528,6 +474,7 @@ async fn serve(
         s.shutdown.send_replace(true);
         s.joined_shutdown().await
     };
+    #[cfg(unix)]
     if let Some(mut watcher) = watcher
         && tokio::time::timeout(Duration::from_secs(1), &mut watcher)
             .await
@@ -557,6 +504,7 @@ async fn serve(
     {
         clients.shutdown().await;
     }
+    #[cfg(unix)]
     std::fs::remove_file(&config.control_socket)?;
     let result = result.and(joined);
     tracing::info!(clean = result.is_ok(), "daemon_shutdown_complete");
@@ -585,6 +533,7 @@ fn update_deadline(
     }
 }
 
+#[cfg(unix)]
 fn sd_notify(state: &str) {
     let Some(socket) = std::env::var_os("NOTIFY_SOCKET").filter(|v| !v.is_empty()) else {
         return;

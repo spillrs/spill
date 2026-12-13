@@ -142,6 +142,13 @@ sudo install -m 0755 target/release/spill /usr/local/bin/spill
 The single `spill` binary runs the daemon with `spill serve`; other commands,
 such as `spill list` or `spill download`, control the daemon or work offline.
 
+To build this checkout on x64 Windows, install stable Rust for
+`x86_64-pc-windows-msvc` and Visual Studio C++ Build Tools, then run
+`cargo build --release --locked` and start `target\release\spill.exe serve`
+from PowerShell. Use another terminal for `spill.exe health` and
+`spill.exe shutdown`. Windows service installation and release packaging are
+not part of this checkout's foreground support.
+
 ## Run it once
 
 ```sh

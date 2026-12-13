@@ -1,9 +1,8 @@
 //! stderr belongs to the terminal/service manager; debug.log is append-only.
 use serde::Deserialize;
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{self, IsTerminal, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     sync::{
         Arc,
@@ -69,7 +68,7 @@ pub(crate) struct Logging {
     health: Arc<Health>,
     startup: Option<tracing::subscriber::DefaultGuard>,
     // Retain state ownership until queued writes have drained.
-    _state_lock: Option<File>,
+    _state_lock: Option<crate::state::Lock>,
     worker: Option<(SyncSender<Message>, JoinHandle<()>)>,
 }
 impl Logging {
@@ -89,7 +88,7 @@ impl Logging {
         &mut self,
         config: &Config,
         state: &Path,
-        lock: File,
+        lock: crate::state::Lock,
     ) -> io::Result<()> {
         self._state_lock = Some(lock);
         let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| config.console_filter.clone());
@@ -97,21 +96,12 @@ impl Logging {
         let file_filter = parse_filter(&config.file_filter)?;
         let outputs: Box<dyn Layer<Registry> + Send + Sync> = if config.file_enabled {
             let path = state.join("debug.log");
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(&path)
-                .and_then(|file| {
-                    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-                    Ok(file)
-                })
-                .map_err(|error| {
-                    io::Error::other(format!(
-                        "cannot initialize debug log {}: {error}",
-                        path.display()
-                    ))
-                })?;
+            let file = crate::state::open_log(&path).map_err(|error| {
+                io::Error::other(format!(
+                    "cannot initialize debug log {}: {error}",
+                    path.display()
+                ))
+            })?;
             let (sender, receiver) = mpsc::sync_channel(1024);
             let health = self.health.clone();
             let writer = Queue {
@@ -177,8 +167,12 @@ struct Console {
 }
 impl Console {
     fn new() -> Self {
+        #[cfg(not(unix))]
+        let journal = false;
         // JOURNAL_STREAM is inherited; verify stderr still names that stream after redirection.
+        #[cfg(unix)]
         let journal = std::env::var("JOURNAL_STREAM").ok().is_some_and(|stream| {
+            use std::os::unix::fs::MetadataExt;
             std::fs::metadata("/dev/stderr")
                 .is_ok_and(|m| stream == format!("{}:{}", m.dev(), m.ino()))
         });

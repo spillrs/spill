@@ -577,34 +577,33 @@ async fn queued_punch_upgrades_keep_priority_and_restore_original_dials_after_ex
             .await
             .unwrap();
             let mut sockets = Vec::new();
-            for _ in 0..4 {
-                sockets.push(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            while sockets.len() < 4 {
+                let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                match UdpSocket::bind(tcp.local_addr().unwrap()).await {
+                    Ok(udp) => sockets.push((udp, tcp)),
+                    Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+                    Err(error) => panic!("bind paired UDP socket: {error}"),
+                }
             }
-            sockets.sort_by_key(|socket| {
+            sockets.sort_by_key(|(udp, _)| {
                 spill::protocol::peer::priority::priority(
                     session.local_addr(),
-                    socket.local_addr().unwrap(),
+                    udp.local_addr().unwrap(),
                 )
             });
-            let guard = sockets.pop().unwrap();
-            let other = sockets.pop().unwrap();
-            let ordinary = sockets.pop().unwrap();
-            let punch = sockets.pop().unwrap();
+            let (guard, guard_tcp) = sockets.pop().unwrap();
+            let (other, other_tcp) = sockets.pop().unwrap();
+            let (ordinary, ordinary_tcp) = sockets.pop().unwrap();
+            let (punch, tcp) = sockets.pop().unwrap();
             // Make fallback rejection independent of the OS's TCP SYN retry delay.
             let mut reject_fallback = tokio::task::JoinSet::new();
-            for socket in [&guard, &other, &ordinary] {
-                let listener = tokio::net::TcpListener::bind(socket.local_addr().unwrap())
-                    .await
-                    .unwrap();
+            for listener in [guard_tcp, other_tcp, ordinary_tcp] {
                 reject_fallback.spawn(async move {
                     loop {
                         drop(listener.accept().await.unwrap());
                     }
                 });
             }
-            let tcp = tokio::net::TcpListener::bind(punch.local_addr().unwrap())
-                .await
-                .unwrap();
             let second =
                 spill::engine::parse_owned(&seed_metainfo("y", b"other torrent", None)).unwrap();
             let second_root = Temp::new();

@@ -182,9 +182,65 @@ impl Row {
 }
 
 fn dir_identity(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.dev(), meta.ino()))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let file = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .ok()?;
+        let info = winapi_util::file::information(&file).ok()?;
+        Some((info.volume_serial_number(), info.file_index()))
+    }
+}
+
+#[cfg(windows)]
+fn windows_names(binding: &DestinationBinding) -> impl Iterator<Item = Vec<u16>> + '_ {
+    binding.paths().iter().flat_map(|path| {
+        let name: Vec<_> = path.encode_utf16().collect();
+        let part = name.iter().copied().chain(".part".encode_utf16()).collect();
+        [name, part]
+    })
+}
+
+#[cfg(windows)]
+fn windows_compare(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
+    win_text_sys::compare_string_ordinal(a, b, win_text_sys::Case::Insensitive)
+        .expect("bounded UTF-16 paths")
+}
+
+#[cfg(windows)]
+fn windows_overlap(paths: &[Vec<u16>], mut name: Vec<u16>) -> bool {
+    if paths
+        .binary_search_by(|path| windows_compare(path, &name))
+        .is_ok()
+    {
+        return true;
+    }
+    let slash = u16::from(b'/');
+    for (index, &unit) in name.iter().enumerate() {
+        if unit == slash
+            && paths
+                .binary_search_by(|path| windows_compare(path, &name[..index]))
+                .is_ok()
+        {
+            return true;
+        }
+    }
+    name.push(slash);
+    let index = paths.partition_point(|path| windows_compare(path, &name).is_lt());
+    paths
+        .get(index)
+        .and_then(|path| path.get(..name.len()))
+        .is_some_and(|prefix| windows_compare(prefix, &name).is_eq())
 }
 
 fn verified_piece_bytes(layout: &spill::protocol::metainfo::Layout<'_>, bits: &[u8]) -> u64 {
@@ -295,6 +351,8 @@ fn migrate_text_records(c: &Connection) -> Result<()> {
 
 impl Catalog {
     pub fn open(path: &Path) -> Result<Self> {
+        #[cfg(windows)]
+        crate::state::check_catalog(path)?;
         let mut c = Connection::open(path)?;
         c.busy_timeout(std::time::Duration::from_secs(5))?;
         c.execute_batch(
@@ -724,8 +782,24 @@ impl Catalog {
         if !binding.is_read_only() {
             let target_dir = &state.rows[&seq].output_dir;
             let target_id = dir_identity(target_dir);
+            #[cfg(unix)]
             let new_paths: std::collections::HashSet<&str> =
                 binding.paths().iter().map(String::as_str).collect();
+            #[cfg(windows)]
+            let new_paths = {
+                let mut paths: Vec<_> = windows_names(binding).collect();
+                paths.sort_unstable_by(|a, b| windows_compare(a, b));
+                paths
+            };
+            let overlaps = |existing: &DestinationBinding| {
+                #[cfg(unix)]
+                return existing
+                    .paths()
+                    .iter()
+                    .any(|path| new_paths.contains(path.as_str()));
+                #[cfg(windows)]
+                windows_names(existing).any(|path| windows_overlap(&new_paths, path))
+            };
             for other in state.rows.values() {
                 if other.id == id || other.remote {
                     continue;
@@ -737,10 +811,7 @@ impl Catalog {
                 }
                 if let Some(existing) = &other.created_files
                     && !existing.is_read_only()
-                    && existing
-                        .paths()
-                        .iter()
-                        .any(|path| new_paths.contains(path.as_str()))
+                    && overlaps(existing)
                 {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::AlreadyExists,

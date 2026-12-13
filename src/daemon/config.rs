@@ -1,4 +1,4 @@
-//! Single-user Linux and macOS configuration. Torrent defaults use the engine's settings schema.
+//! Single-user daemon configuration. Torrent defaults use the engine's settings schema.
 use crate::settings::Settings;
 use serde::Deserialize;
 use spill::engine::profile::Profile;
@@ -92,8 +92,10 @@ fn mapping_gateway<'de, D: serde::Deserializer<'de>>(
         .map(Some)
         .map_err(serde::de::Error::custom)
 }
+const HOME_VARIABLE: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+
 pub fn home() -> PathBuf {
-    std::env::var_os("HOME")
+    std::env::var_os(HOME_VARIABLE)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
 }
@@ -101,15 +103,31 @@ pub fn home() -> PathBuf {
 fn state_dir() -> PathBuf {
     home().join("Library/Application Support/spill")
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn state_dir() -> PathBuf {
     home().join(".local/state/spill")
+}
+#[cfg(windows)]
+fn data_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join("AppData/Local"))
+        .join("spill")
+}
+#[cfg(windows)]
+fn state_dir() -> PathBuf {
+    data_dir().join("state")
 }
 #[cfg(target_os = "macos")]
 pub fn socket() -> PathBuf {
     state_dir().join("spill.sock")
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub fn socket() -> PathBuf {
+    PathBuf::from("default")
+}
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn socket() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|v| !v.is_empty())
@@ -121,7 +139,11 @@ pub fn socket() -> PathBuf {
 pub fn default_config_path() -> PathBuf {
     state_dir().join("spill.toml")
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub fn default_config_path() -> PathBuf {
+    data_dir().join("spill.toml")
+}
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn default_config_path() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
@@ -133,14 +155,14 @@ pub fn expand_tilde(path: &Path) -> io::Result<PathBuf> {
     let Ok(rest) = path.strip_prefix("~") else {
         return Ok(path.to_path_buf());
     };
-    let home = std::env::var_os("HOME")
+    let home = std::env::var_os(HOME_VARIABLE)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "cannot expand '~': HOME must be set to an absolute path",
+                format!("cannot expand '~': {HOME_VARIABLE} must be set to an absolute path"),
             )
         })?;
     Ok(if rest.as_os_str().is_empty() {
@@ -161,7 +183,7 @@ impl Default for Config {
             allow_local_network: false,
             utp: true,
             peer_encryption: spill::engine::session::PeerEncryption::default(),
-            port_mapping: true,
+            port_mapping: cfg!(unix),
             port_mapping_gateway: None,
             peers: Profile::DEFAULT.peers,
             session_peers: None,
@@ -195,10 +217,13 @@ impl Config {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
                 config.state_dir = expand_tilde(&config.state_dir)?;
                 config.download_dir = expand_tilde(&config.download_dir)?;
-                if let Some(dir) = &config.watch_dir {
-                    config.watch_dir = Some(expand_tilde(dir)?);
+                #[cfg(unix)]
+                {
+                    if let Some(dir) = &config.watch_dir {
+                        config.watch_dir = Some(expand_tilde(dir)?);
+                    }
+                    config.control_socket = expand_tilde(&config.control_socket)?;
                 }
-                config.control_socket = expand_tilde(&config.control_socket)?;
                 Ok(config)
             }
             None => Ok(Self::default()),
@@ -239,15 +264,17 @@ impl Config {
         for (name, path) in [
             ("state_dir", &self.state_dir),
             ("download_dir", &self.download_dir),
-            ("control_socket", &self.control_socket),
         ] {
             if !path.is_absolute() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("{name} must be an absolute path (or start with ~/ when HOME is set)"),
+                    format!(
+                        "{name} must be an absolute path (or start with ~/ when {HOME_VARIABLE} is set)"
+                    ),
                 ));
             }
         }
+        #[cfg(unix)]
         if let Some(path) = &self.watch_dir
             && !path.is_absolute()
         {
@@ -256,7 +283,22 @@ impl Config {
                 "watch_dir must be an absolute path (or start with ~/ when HOME is set)",
             ));
         }
-        Ok(())
+        #[cfg(windows)]
+        {
+            if self.watch_dir.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "watch_dir is not supported on Windows",
+                ));
+            }
+            if self.port_mapping || self.port_mapping_gateway.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "port mapping is not supported on Windows",
+                ));
+            }
+        }
+        crate::endpoint::validate(&self.control_socket)
     }
     pub fn profile(&self) -> Profile {
         Profile {

@@ -62,6 +62,8 @@ fn bind_tcp(address: SocketAddr) -> io::Result<TcpListener> {
     };
     let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     configure_v6(&socket, address)?;
+    // Winsock SO_REUSEADDR can let a second listener bind the same live port.
+    #[cfg(unix)]
     socket.set_reuse_address(true)?;
     socket.set_nonblocking(true)?;
     socket.bind(&address.into())?;
@@ -497,6 +499,7 @@ impl Session {
             dht.validate(network.listen)?;
         }
         // An ephemeral TCP port may already be taken for UDP; pick another.
+        // Winsock can report WSAEACCES for reserved or exclusive UDP ports.
         let mut attempts = if network.listen.port() == 0 { 16 } else { 1 };
         let (listener, address, mut udp) = loop {
             let listener = bind_tcp(network.listen)?;
@@ -504,7 +507,10 @@ impl Session {
             attempts -= 1;
             match udp::Transport::bind(address) {
                 Ok(udp) => break (listener, address, udp),
-                Err(error) if attempts > 0 && error.kind() == io::ErrorKind::AddrInUse => {}
+                Err(error)
+                    if attempts > 0
+                        && (error.kind() == io::ErrorKind::AddrInUse
+                            || (cfg!(windows) && error.raw_os_error() == Some(10013))) => {}
                 Err(error) => return Err(error),
             }
         };

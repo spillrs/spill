@@ -11,8 +11,11 @@ running daemon using `spill serve --config PATH --check`.
 
 Rules that apply to the whole file:
 
-- `state_dir`, `download_dir`, `watch_dir`, and `control_socket` must be absolute paths, or
-  start with `~/` (expanded against `HOME`). Environment variables are not expanded.
+- `state_dir` and `download_dir` must be absolute paths, or start with `~/`
+  (expanded against `HOME` on Unix or `USERPROFILE` on Windows). Unix
+  `watch_dir` and `control_socket` follow the same rules. On Windows,
+  `watch_dir` is unsupported and `control_socket` is an instance name.
+  Environment variables in the file are not expanded.
 - Unknown keys are errors, so typos are caught at startup.
 - Invalid values exit with code 2 before starting the runtime.
 - `[defaults]` is copied into each torrent when it is added. Changing it later
@@ -23,18 +26,31 @@ Rules that apply to the whole file:
 The table shows Linux path defaults. On macOS, `state_dir` defaults to
 `~/Library/Application Support/spill` and `control_socket` to
 `~/Library/Application Support/spill/spill.sock` (ignoring `XDG_RUNTIME_DIR`).
-Downloads default to `~/Downloads` on both platforms. If you override
-`state_dir`, set `control_socket` too; its default is independent of that override.
+Downloads default to `~/Downloads`. If you override `state_dir`, set
+`control_socket` too; its default is independent of that override.
+
+On Windows, `state_dir` defaults to `%LOCALAPPDATA%\spill\state` and
+`spill config init` writes `%LOCALAPPDATA%\spill\spill.toml`. Use a new directory
+on local NTFS for custom state or restore targets. If the directory exists,
+spill verifies its protected owner-only ACL and refuses it if it is not private;
+it does not rewrite ACLs. The catalog, lock and debug log are private to the
+current user. Windows `control_socket` defaults to `default` and accepts 1–64
+ASCII letters, digits, hyphens or underscores. Set both a different instance
+name and a different `state_dir` to run a second daemon.
+
+Router mapping and multicast local service discovery are unavailable on Windows.
+`port_mapping` defaults to `false` and both enabling it and setting a gateway
+are rejected. `allow_local_network` still permits direct LAN connections.
 
 | Key | Default | Meaning |
 |---|---|---|
 | `state_dir` | `~/.local/state/spill` | Catalog (`catalog.sqlite`), lock file and debug log (`debug.log`). Created with mode `0700`. Two daemons cannot share one state directory. Overriding `state_dir` does not move the default `control_socket`. |
-| `download_dir` | `~/Downloads` | Where new torrents are saved unless `add` gives an output directory. `spill serve` enforces umask `0077` (`0600` files / `0700` dirs) as part of its single-user design. |
-| `watch_dir` | unset | Optional directory scanned every second for regular non-hidden `.torrent` files (symlinks are ignored). Entries are atomically claimed before reading (and leftover claims recover on restart without clobbering replacements), ingested with daemon defaults, and moved to bounded `<= 255`-byte `.added` markers; invalid files unchanged across two scans move to `.failed`. |
+| `download_dir` | `~/Downloads` | Where new torrents are saved unless `add` gives an output directory. On Unix, `spill serve` enforces umask `0077` (`0600` files / `0700` dirs). Windows local writable payloads are limited to 1 GiB per destination; read-only seeds are not size-limited by this rule. |
+| `watch_dir` | unset | Unix only. Optional directory scanned every second for regular non-hidden `.torrent` files (symlinks are ignored). Entries are atomically claimed before reading (and leftover claims recover on restart without clobbering replacements), ingested with daemon defaults, and moved to bounded `<= 255`-byte `.added` markers; invalid files unchanged across two scans move to `.failed`. |
 | `control_socket` | `$XDG_RUNTIME_DIR/spill.sock`, else `~/.local/state/spill/spill.sock` | Unix socket for `spill`. Created with mode `0600`. Independent of `state_dir`; set explicitly if running a second instance. |
 | `listen` | `"[::]:6881"` | Address and port for TCP peers and for uTP peers, the DHT and UDP trackers (UDP, same port). Both must be free. Defaults to dual-stack IPv6 + IPv4, falling back to `"0.0.0.0:6881"` if IPv6/dual-stack binding is unavailable or conflicts with an IPv6-only listener. Explicit `listen` values never silently fall back. |
 | `web_listen` | `"127.0.0.1:8080"` | Address for the web interface. Must be a loopback address. Set `""` (or pass `--no-web`) to disable HTTP. |
-| `allow_local_network` | `false` | Allow outbound connections to private, loopback and link-local addresses (LAN peers, a tracker on your network), and enable BEP 14 local service discovery for torrents with `dht = true`. LSD uses multicast UDP port 6771; peer destinations still cannot be multicast, unspecified, broadcast or port 0. Inbound connections are not filtered. |
+| `allow_local_network` | `false` | Allow outbound connections to private, loopback and link-local addresses (LAN peers, a tracker on your network), and on Unix enable BEP 14 local service discovery for torrents with `dht = true`. LSD uses multicast UDP port 6771; peer destinations still cannot be multicast, unspecified, broadcast or port 0. Inbound connections are not filtered. |
 | `utp` | `true` | Accept uTP peers and try uTP before TCP when dialing. Set `false` for TCP-only peers; UDP trackers and the DHT remain available. |
 | `peer_encryption` | `"preferred"` | MSE/PE for TCP and uTP: `"allowed"` tries plaintext first, `"preferred"` tries MSE first, `"required"` permits only RC4 application streams. The first two accept plaintext and allow one alternate-mode retry after a negotiation close/reset. See [Peer encryption](networking.md#peer-encryption). |
 | `port_mapping` | `true` | Ask the IPv4 gateway to forward the listen port for TCP and UDP, using NAT-PMP then UPnP IGD. Failures never stop torrents. The system-service example disables it. |

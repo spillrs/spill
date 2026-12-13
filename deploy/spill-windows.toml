@@ -1,0 +1,24 @@
+# Run in the foreground: spill serve --config PATH
+# The daemon creates a private state directory for the current Windows user.
+# state_dir defaults to %LOCALAPPDATA%\spill\state.
+# download_dir defaults to %USERPROFILE%\Downloads.
+# Choose a different state_dir and control_socket to run another instance.
+# Match control_socket on client commands with --socket NAME or SPILL_SOCKET.
+control_socket = "default"
+
+# Default: "[::]:6881" (dual-stack IPv6 + IPv4, falling back to 0.0.0.0:6881 if IPv6 is unavailable).
+# listen = "[::]:6881"
+web_listen = "127.0.0.1:8080" # use "" to disable
+allow_local_network = false
+port_mapping = false          # router mapping is unavailable on Windows
+utp = true
+peer_encryption = "allowed"
+
+active_downloads = 8
+active_seeds = 256
+
+[logging]
+console_filter = "info"
+file_filter = "warn,spill=debug"
+file_enabled = true
+peer_endpoints = false

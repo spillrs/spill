@@ -745,9 +745,11 @@ fn validate_settings(row: &Row, settings: &Settings) -> Result<(), Error> {
     Ok(())
 }
 const MAX_REQUEST: usize = spill::engine::profile::MAX_META.div_ceil(3) * 4 + 4096;
-pub async fn unix_client(stream: tokio::net::UnixStream, control: Control) -> io::Result<()> {
-    let (read, mut write) = stream.into_split();
-    let mut read = BufReader::new(read);
+pub async fn serve_client(
+    mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    control: Control,
+) -> io::Result<()> {
+    let mut read = BufReader::new(&mut stream);
     let mut bytes = Vec::new();
     // read_until is bounded by take, including clients that never send a newline.
     use tokio::io::AsyncReadExt;
@@ -769,5 +771,5 @@ pub async fn unix_client(stream: tokio::net::UnixStream, control: Control) -> io
     };
     let mut bytes = serde_json::to_vec(&response)?;
     bytes.push(b'\n');
-    write.write_all(&bytes).await
+    stream.write_all(&bytes).await
 }

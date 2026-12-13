@@ -61,6 +61,8 @@ async fn adopted_seed_reopens_hardlinks_but_rejects_replacements_after_eviction(
         ) {}
         let first = payload.join(&names[0]);
         let reader = std::fs::File::open(&first).unwrap();
+        #[cfg(windows)]
+        let mut reader_lease = None;
         for pass in 0..2 {
             for index in 0..names.len() as u32 {
                 peer.write_all(&request(index)).await.unwrap();
@@ -85,15 +87,28 @@ async fn adopted_seed_reopens_hardlinks_but_rejects_replacements_after_eviction(
             }
             if pass == 0 {
                 std::fs::hard_link(&first, root.0.join("downloads/alias")).unwrap();
+                #[cfg(unix)]
                 rustix::fs::flock(&reader, rustix::fs::FlockOperation::NonBlockingLockShared)
                     .unwrap();
+                #[cfg(windows)]
+                {
+                    reader_lease = Some(
+                        file_guard::try_lock(&reader, file_guard::Lock::Shared, 1 << 50, 1)
+                            .unwrap(),
+                    );
+                }
             }
         }
+        #[cfg(windows)]
+        drop(reader_lease);
         drop(reader);
         // Prove the original handle was evicted, then keep the old inode alive
         // so it cannot be recycled for the equal-sized replacement.
         let lease = std::fs::File::open(&first).unwrap();
+        #[cfg(unix)]
         rustix::fs::flock(&lease, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+        #[cfg(windows)]
+        let _lease = file_guard::try_lock(&lease, file_guard::Lock::Exclusive, 1 << 50, 1).unwrap();
         std::fs::rename(&first, payload.join("old")).unwrap();
         std::fs::write(&first, b"evil").unwrap();
         peer.write_all(&request(0)).await.unwrap();

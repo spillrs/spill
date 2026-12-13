@@ -1,16 +1,21 @@
 //! Self-contained config and user-service setup for single-binary installs.
-use crate::config::{self, Config};
+use crate::config;
+#[cfg(unix)]
+use crate::config::Config;
 use clap::Subcommand;
+#[cfg(unix)]
+use std::process::{Command, Output};
 use std::{
     io,
     path::{Path, PathBuf},
-    process::{Command, Output},
 };
 
 #[cfg(target_os = "macos")]
 const DEFAULT_CONFIG: &str = include_str!("../../deploy/spill-macos.toml");
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 const DEFAULT_CONFIG: &str = include_str!("../../deploy/spill-user.toml");
+#[cfg(windows)]
+const DEFAULT_CONFIG: &str = include_str!("../../deploy/spill-windows.toml");
 
 #[derive(clap::Args)]
 pub struct ConfigArgs {
@@ -100,6 +105,15 @@ pub fn run_config(args: &ConfigArgs, json: bool) -> io::Result<()> {
     }
 }
 
+#[cfg(windows)]
+pub fn run_service(_args: &ServiceArgs, _json: bool) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "spill service is not supported on Windows; use spill serve in the foreground",
+    ))
+}
+
+#[cfg(unix)]
 pub fn run_service(args: &ServiceArgs, json: bool) -> io::Result<()> {
     match &args.command {
         ServiceCommand::Print { config } => {
@@ -228,11 +242,13 @@ pub fn run_service(args: &ServiceArgs, json: bool) -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn current_exe() -> io::Result<PathBuf> {
     std::env::current_exe()
         .map_err(|e| io::Error::other(format!("cannot locate spill binary: {e}")))
 }
 
+#[cfg(unix)]
 fn resolve_config_path(config: Option<&Path>) -> io::Result<PathBuf> {
     match config {
         Some(path) => crate::resolve_path(&config::expand_tilde(path)?),
@@ -255,11 +271,14 @@ fn shell_quote(path: &Path) -> String {
     {
         text
     } else {
-        format!("'{}'", text.replace('\'', "'\\''"))
+        #[cfg(unix)]
+        return format!("'{}'", text.replace('\'', "'\\''"));
+        #[cfg(windows)]
+        format!("'{}'", text.replace('\'', "''"))
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn service_path() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
@@ -268,7 +287,7 @@ fn service_path() -> PathBuf {
         .join("systemd/user/spill.service")
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn systemd_quote(path: &Path) -> String {
     let text = path.display().to_string();
     let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
@@ -279,7 +298,7 @@ fn systemd_quote(path: &Path) -> String {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn render_service(exe: &Path, config_path: &Path, _state_dir: &Path) -> String {
     format!(
         "[Unit]\n\
@@ -305,14 +324,14 @@ fn render_service(exe: &Path, config_path: &Path, _state_dir: &Path) -> String {
     )
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn enable_service(_unit_path: &Path, _state_dir: &Path) -> io::Result<()> {
     run_checked("systemctl", &["--user", "daemon-reload"])?;
     run_checked("systemctl", &["--user", "enable", "--now", "spill"])?;
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn disable_service(exists: bool) -> io::Result<bool> {
     if !exists {
         let args = ["--user", "is-active", "--quiet", "spill"];
@@ -442,6 +461,7 @@ fn launchd_service_loaded(target: &str) -> io::Result<bool> {
     }
 }
 
+#[cfg(unix)]
 fn run_command(program: &str, args: &[&str]) -> io::Result<Output> {
     Command::new(program).args(args).output().map_err(|e| {
         io::Error::other(format!(
@@ -451,6 +471,7 @@ fn run_command(program: &str, args: &[&str]) -> io::Result<Output> {
     })
 }
 
+#[cfg(unix)]
 fn command_failure(program: &str, args: &[&str], output: &Output) -> io::Error {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let detail = stderr.trim();
@@ -461,6 +482,7 @@ fn command_failure(program: &str, args: &[&str], output: &Output) -> io::Error {
     })
 }
 
+#[cfg(unix)]
 fn run_checked(program: &str, args: &[&str]) -> io::Result<()> {
     let output = run_command(program, args)?;
     if !output.status.success() {

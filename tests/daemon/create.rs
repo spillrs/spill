@@ -2,7 +2,7 @@ use crate::{common::BIN, payload::Temp};
 use serde_json::Value;
 use sha1::{Digest, Sha1};
 use spill::protocol::bencode::{self, Limits, Value as Bencode};
-use std::{os::unix::fs::symlink, process::Command};
+use std::process::Command;
 
 #[test]
 fn offline_creation_supports_mktorrent_options_and_preserves_info_identity() {
@@ -298,9 +298,12 @@ fn offline_creation_defaults_trackerless_web_seeds_and_output_errors() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    symlink("missing-target", root.0.join("dangling.torrent")).unwrap();
-    assert!(!run(&["bundle", "-o", "dangling.torrent"]).status.success());
-    assert!(!root.0.join("missing-target").exists());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("missing-target", root.0.join("dangling.torrent")).unwrap();
+        assert!(!run(&["bundle", "-o", "dangling.torrent"]).status.success());
+        assert!(!root.0.join("missing-target").exists());
+    }
     assert!(
         !run(&["bundle", "-o", "missing-parent/out.torrent"])
             .status

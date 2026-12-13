@@ -11,12 +11,47 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, UnixStream},
+    net::TcpListener,
     process::{Child, Command},
     task::JoinHandle,
 };
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_spill");
+
+pub(crate) fn control_endpoint(root: &Path) -> PathBuf {
+    #[cfg(unix)]
+    return root.join("control.sock");
+    #[cfg(windows)]
+    root.file_name().unwrap().into()
+}
+
+#[cfg(unix)]
+async fn connect(endpoint: &Path) -> std::io::Result<tokio::net::UnixStream> {
+    tokio::net::UnixStream::connect(endpoint).await
+}
+
+#[cfg(windows)]
+async fn connect(
+    endpoint: &Path,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    let sid = windows_token::Token::open_current_process_with_access(8)
+        .unwrap()
+        .user_sid()
+        .unwrap()
+        .to_display_string();
+    let name = format!(r"\\.\pipe\spill.{sid}.{}", endpoint.display());
+    loop {
+        match tokio::net::windows::named_pipe::ClientOptions::new()
+            .security_qos_flags(0x0001_0000)
+            .open(&name)
+        {
+            Err(error) if error.raw_os_error() == Some(231) => {
+                tokio::time::sleep(Duration::from_millis(10)).await
+            }
+            result => return result,
+        }
+    }
+}
 pub struct Daemon {
     pub child: Child,
     pub socket: PathBuf,
@@ -74,7 +109,7 @@ impl DaemonConfig {
                 json!({
                     "state_dir": root.join("state"),
                     "download_dir": root.join("downloads"),
-                    "control_socket": root.join("control.sock"),
+                    "control_socket": control_endpoint(root),
                     "listen": self.listen,
                     "web_listen": self.web_listen.map(|a| a.to_string()).unwrap_or_default(),
                     "allow_local_network": self.allow_local_network,
@@ -120,7 +155,7 @@ impl Daemon {
         Self::start_config(root).await
     }
     pub async fn start_config(root: &Path) -> Self {
-        let socket = root.join("control.sock");
+        let socket = control_endpoint(root);
         let config = root.join("config.toml");
         let child = Command::new(BIN)
             .arg("serve")
@@ -139,7 +174,7 @@ impl Daemon {
                 if let Some(status) = self.child.try_wait().unwrap() {
                     panic!("daemon exited: {status}");
                 }
-                if UnixStream::connect(&self.socket).await.is_ok() {
+                if connect(&self.socket).await.is_ok() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -152,7 +187,7 @@ impl Daemon {
     }
     pub async fn raw(&self, request: Value) -> Value {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let mut stream = UnixStream::connect(&self.socket).await.unwrap();
+            let mut stream = connect(&self.socket).await.unwrap();
             let mut bytes = serde_json::to_vec(&request).unwrap();
             bytes.push(b'\n');
             stream.write_all(&bytes).await.unwrap();

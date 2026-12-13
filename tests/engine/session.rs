@@ -30,6 +30,18 @@ async fn retained_torrent_handles_release_session_ports_after_shutdown() {
                 .await
                 .unwrap();
                 let address = session.local_addr();
+                assert!(
+                    Session::bind(
+                        NetworkOptions {
+                            listen: address,
+                            utp,
+                            ..Default::default()
+                        },
+                        Limits::default()
+                    )
+                    .await
+                    .is_err()
+                );
                 let mut options = TorrentOptions::new(
                     TorrentSource::Metainfo(meta),
                     Destination::Adopt(root.0.clone()),

@@ -1,9 +1,5 @@
 use rusqlite::{Connection, OpenFlags};
-use std::{
-    fs, io,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::Path,
-};
+use std::{fs, io, path::Path};
 
 fn absolute(path: &Path) -> io::Result<()> {
     if !path.is_absolute() {
@@ -33,7 +29,7 @@ fn snapshot(db: &Connection, path: &Path) -> io::Result<()> {
         ".spill-snapshot-{:016x}",
         u64::from_ne_bytes(random)
     ));
-    fs::DirBuilder::new().mode(0o700).create(&stage)?;
+    crate::state::new_directory(&stage)?;
     let temporary = stage.join("catalog.sqlite");
     let result = (|| {
         let name = temporary.to_str().ok_or_else(|| {
@@ -42,11 +38,9 @@ fn snapshot(db: &Connection, path: &Path) -> io::Result<()> {
                 "catalog directory must be UTF-8",
             )
         })?;
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
+        #[cfg(windows)]
+        let _guard = clack_private_fs::require_private_directory(&stage)?;
+        crate::state::new_file(&temporary)?;
         db.execute("VACUUM INTO ?1", [name])
             .map_err(io::Error::other)?;
         // Publish only a finished snapshot and never replace an existing file.
@@ -89,19 +83,12 @@ pub(crate) fn restore(input: &Path, directory: &Path) -> io::Result<()> {
         db.prepare("SELECT temporary_root FROM remote_piece LIMIT 0")
             .map_err(io::Error::other)?;
     }
-    match fs::DirBuilder::new().mode(0o700).create(directory) {
-        Ok(()) => (),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+    match crate::state::new_directory(directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(directory.join("daemon.lock"))?;
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
+    let _lock = crate::state::lock(directory)?;
     for entry in fs::read_dir(directory)? {
         if entry?.file_name() != "daemon.lock" {
             return Err(io::Error::new(

@@ -466,13 +466,16 @@ async fn failed_adopt_partial_on_locked_file_grants_no_delete_authority() {
         "http://127.0.0.1:1/",
         &[("a", b"aaaa", false), ("b", b"bbbb", false)],
     );
-    // Hold an exclusive flock simulating another torrent/process owning the file.
+    // Simulate another torrent or process owning the file.
     let held = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(&existing)
         .unwrap();
+    #[cfg(unix)]
     rustix::fs::flock(&held, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+    #[cfg(windows)]
+    let lease = file_guard::try_lock(&held, file_guard::Lock::Exclusive, 1 << 50, 1).unwrap();
 
     let mut daemon = Daemon::start(
         &root.0,
@@ -495,6 +498,8 @@ async fn failed_adopt_partial_on_locked_file_grants_no_delete_authority() {
         .to_owned();
     daemon.failed(&id).await;
     // Release the external lock before removing with delete_payload=true.
+    #[cfg(windows)]
+    drop(lease);
     drop(held);
     let removed = daemon
         .call(json!({"op": "remove", "id": id, "delete_payload": true}))

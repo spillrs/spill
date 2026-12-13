@@ -50,7 +50,6 @@ daemon = [
     "dep:axum",
     "dep:tracing-subscriber",
     "tokio/signal",
-    "rustix/process",
 ]
 
 [[bin]]
@@ -70,6 +69,10 @@ required-features = ["daemon"]
 [dependencies]
 base64 = "0.23.1"
 clap = { version = "4.6.7", features = ["derive"], optional = true }
+rusqlite = { version = "0.41.1", features = ["bundled", "fallible_uint"], optional = true }
+serde_json = { version = "1", optional = true }
+toml = { version = "1.1.8", default-features = false, features = ["parse", "serde"], optional = true }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"], optional = true }
 sha1 = { version = "0.11", default-features = false }
 sha2 = { version = "0.11", default-features = false }
 serde = { version = "1", features = ["derive"] }
@@ -100,16 +103,26 @@ rc4 = "0.2"
 tokio = { version = "1", features = ["process"] }
 
 [target.'cfg(unix)'.dependencies]
-rusqlite = { version = "0.41.1", features = ["bundled", "fallible_uint"], optional = true }
 # Platform errno constants only; no unsafe syscall wrappers.
 libc = "0.2"
 # std/socket2 lack safe interface enumeration and per-datagram IPv6 source selection.
 nix = { version = "0.31", default-features = false, features = ["net", "uio"] }
-# Safe descriptor-relative filesystem operations and advisory locks.
-rustix = { version = "1.1", features = ["fs"] }
-serde_json = { version = "1", optional = true }
-toml = { version = "1.1.8", default-features = false, features = ["parse", "serde"], optional = true }
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"], optional = true }
+# Safe descriptor-relative filesystem operations, advisory locks and daemon limits.
+rustix = { version = "1.1", features = ["fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+# std cannot open and pin a child directory relative to a held root.
+cap-primitives = "4.0.3"
+# Relative creation, no-replace hard linking and unlink without path reconstruction.
+oscall = "0.1.8"
+# Native case-insensitive ordinal comparison of UTF-16 names.
+win-text-sys = "0.0.2"
+# Query the actual path budget of the opened destination root.
+winx = "0.36.5"
+# std locks the entire payload on Windows, preventing unrelated reads.
+file-guard = "0.2.0"
+# Stable Rust does not expose NTFS volume/file IDs from open handles.
+winapi-util = "0.1.11"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["process", "rt-multi-thread", "test-util"] }

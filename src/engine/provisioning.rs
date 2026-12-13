@@ -2,14 +2,23 @@
 //! Named destinations never overwrite existing payloads during creation.
 
 use crate::protocol::metainfo::{FileKind, OwnedMetainfo};
-use rustix::fs::{
-    AtFlags, FileType, FlockOperation, Mode, OFlags, flock, openat, statat, unlinkat,
-};
-use std::{ffi::OsStr, fs::File, io};
+use std::{fs::File, io, path::Path};
 
+#[cfg(unix)]
+#[path = "provisioning/unix.rs"]
+mod filesystem;
+#[cfg(windows)]
+#[path = "provisioning/windows.rs"]
+mod filesystem;
 mod verify;
+#[cfg(windows)]
+mod windows_names;
 use verify::{check_canceled, verify_content_cancellable};
 mod file;
+pub(in crate::engine) mod file_id;
+pub(in crate::engine) mod io_at;
+mod lease;
+use lease::Lease;
 mod named;
 pub(in crate::engine) use named::{
     adopt_complete_cancellable, adopt_partial_cancellable, create, open_cancellable,
@@ -82,59 +91,33 @@ impl DestinationBinding {
     }
 }
 
-fn open_directory(root: &File, name: impl AsRef<OsStr>) -> io::Result<File> {
-    Ok(openat(
-        root,
-        name.as_ref(),
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?
-    .into())
-}
-fn open_file_mode(
-    directory: &File,
-    name: impl AsRef<OsStr>,
-    create: bool,
-    mode: Mode,
-) -> io::Result<File> {
-    let name = name.as_ref();
-    if !create {
-        let stat = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-            return Err(invalid("destination requires regular files"));
-        }
-    }
-    let flags =
-        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
-    let flags = if create {
-        flags | OFlags::CREATE | OFlags::EXCL
-    } else {
-        flags
+pub(in crate::engine) fn open_root(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    let root = File::open(path)?;
+    #[cfg(windows)]
+    let root = {
+        use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+
+        const FILE_SHARE_READ_WRITE: u32 = 0x0000_0003;
+        // Deny deletion sharing so the opened directory can't be swapped out.
+        OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .custom_flags(file_id::FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?
     };
-    let file: File = openat(directory, name, flags, mode)?.into();
-    if !file.metadata()?.is_file() {
-        return Err(invalid("destination requires regular files"));
+    if !root.metadata()?.is_dir() {
+        return Err(invalid("output is not a directory"));
     }
-    Ok(file)
+    Ok(root)
 }
-fn remove_file(directory: &File, name: impl AsRef<OsStr>) -> io::Result<()> {
-    match unlinkat(directory, name.as_ref(), AtFlags::empty()) {
-        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
+
 fn check_file(file: &File, length: u64) -> io::Result<()> {
     let stat = file.metadata()?;
     if !stat.is_file() || stat.len() != length {
         return Err(invalid("destination type or length changed"));
     }
     Ok(())
-}
-fn lock(file: &File) -> io::Result<()> {
-    flock(file, FlockOperation::NonBlockingLockExclusive).map_err(Into::into)
-}
-fn lock_shared(file: &File) -> io::Result<()> {
-    flock(file, FlockOperation::NonBlockingLockShared).map_err(Into::into)
 }
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)

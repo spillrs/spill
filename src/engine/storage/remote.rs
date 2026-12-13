@@ -116,7 +116,7 @@ impl RemoteDestination {
             return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
         std::fs::create_dir_all(output_dir)?;
-        let root = std::fs::File::open(output_dir)?;
+        let root = crate::engine::provisioning::open_root(output_dir)?;
         let create_meta = meta.clone();
         let storage = tokio::task::spawn_blocking(move || {
             crate::engine::provisioning::create(root, &create_meta, |_| Ok(()), || false)

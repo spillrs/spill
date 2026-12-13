@@ -50,3 +50,6 @@ mod session;
 mod v2;
 #[path = "engine/web_seeds.rs"]
 mod web_seeds;
+#[cfg(windows)]
+#[path = "engine/windows_storage.rs"]
+mod windows_storage;

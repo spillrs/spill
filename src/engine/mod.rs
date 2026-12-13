@@ -12,7 +12,6 @@
 pub(in crate::engine) mod bandwidth;
 mod bitfield;
 pub(in crate::engine) mod core;
-#[cfg(unix)]
 pub mod create;
 pub(in crate::engine) mod dht;
 pub(in crate::engine) mod discovery;
@@ -20,7 +19,6 @@ mod identity;
 mod network;
 pub(in crate::engine) mod peer_io;
 pub mod profile;
-#[cfg(unix)]
 pub mod provisioning;
 pub mod selection;
 pub mod session;

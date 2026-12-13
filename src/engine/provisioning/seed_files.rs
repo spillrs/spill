@@ -1,10 +1,14 @@
 //! Session-wide file handles for verified, immutable seed payloads.
-use super::paths::PayloadPaths;
+use super::{
+    Lease,
+    file_id::{self, Identity},
+    io_at,
+    paths::PayloadPaths,
+};
 use std::{
     collections::{HashMap, VecDeque},
-    fs::{File, Metadata},
+    fs::File,
     io,
-    os::unix::fs::{FileExt, MetadataExt},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
@@ -22,8 +26,7 @@ pub(in crate::engine) struct Pool {
 }
 impl Pool {
     fn share_root(&self, root: File) -> io::Result<Arc<File>> {
-        let meta = root.metadata()?;
-        let key = (meta.dev(), meta.ino());
+        let key = file_id::file_id(&root)?;
         let mut roots = self.roots.lock().unwrap();
         if let Some(shared) = roots.get(&key).and_then(Weak::upgrade) {
             return Ok(shared);
@@ -35,27 +38,7 @@ impl Pool {
 }
 struct Entry {
     key: (u64, usize),
-    file: Arc<File>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Identity {
-    pub(super) fingerprint: [u8; 40],
-}
-impl Identity {
-    pub(super) fn from_metadata(m: &Metadata) -> Self {
-        let mut fingerprint = [0; 40];
-        for (slot, value) in fingerprint.as_chunks_mut::<8>().0.iter_mut().zip([
-            m.len().to_le_bytes(),
-            m.mtime().to_le_bytes(),
-            m.mtime_nsec().to_le_bytes(),
-            m.dev().to_le_bytes(),
-            m.ino().to_le_bytes(),
-        ]) {
-            *slot = value;
-        }
-        Self { fingerprint }
-    }
+    file: Arc<Lease>,
 }
 
 pub(super) struct SeedFiles {
@@ -97,9 +80,8 @@ impl SeedFiles {
             if shard.len() == FILES_PER_SHARD {
                 shard.pop_front();
             }
-            let file = self.paths.open_seed_file(&self.root, index)?;
-            super::lock_shared(&file)?;
-            if Identity::from_metadata(&file.metadata()?) != identity {
+            let file = Lease::shared(self.paths.open_seed_file(&self.root, index)?)?;
+            if Identity::from_file(&file)? != identity {
                 return Err(io::Error::other("seed payload changed; recheck required"));
             }
             Entry {
@@ -110,7 +92,7 @@ impl SeedFiles {
         let file = entry.file.clone();
         shard.push_back(entry);
         drop(shard);
-        file.read_exact_at(bytes, offset)
+        io_at::read_exact(&file, bytes, offset)
     }
 }
 impl Drop for SeedFiles {

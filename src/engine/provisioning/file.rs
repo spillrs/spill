@@ -2,20 +2,20 @@
 //! supplied by provisioning. Operations are synchronous; Writer dispatches them to
 //! the blocking pool. Only the completion barrier syncs payload data.
 use super::{
-    FileStorage,
-    seed_files::{Identity, Pool, SeedFiles},
+    FileStorage, Lease,
+    file_id::{FINGERPRINT_BYTES, Identity},
+    io_at,
+    seed_files::{Pool, SeedFiles},
 };
 use crate::engine::core::SharedBlock;
 use crate::engine::provisioning::paths::PayloadPaths;
 use crate::protocol::metainfo::{FileKind, OwnedMetainfo};
-use std::{fs::File, io, os::unix::fs::FileExt};
-
-const FINGERPRINT_BYTES: usize = 40;
+use std::{fs::File, io};
 
 struct Extent {
     offset: u64,
     length: u64,
-    file: Option<File>,
+    file: Option<Lease>,
 }
 
 pub(super) struct Files {
@@ -58,7 +58,7 @@ impl FileStorage {
     /// startup/resume; callers must not modify payloads during active use.
     pub(super) fn read_only(
         meta: OwnedMetainfo,
-        files: Vec<Option<File>>,
+        files: Vec<Option<Lease>>,
         root: File,
         paths: PayloadPaths,
         identities: Vec<Option<Identity>>,
@@ -84,13 +84,7 @@ impl FileStorage {
         let files = &mut self.files;
         let identities = if let Some(identities) = files.seed_identities.take() {
             for (entry, identity) in files.entries.iter().zip(&identities) {
-                if entry
-                    .file
-                    .as_ref()
-                    .map(|file| file.metadata().map(|m| Identity::from_metadata(&m)))
-                    .transpose()?
-                    != *identity
-                {
+                if entry.file.as_deref().map(Identity::from_file).transpose()? != *identity {
                     return Err(io::Error::other(
                         "seed payload changed during recovery; recheck required",
                     ));
@@ -101,13 +95,7 @@ impl FileStorage {
             files
                 .entries
                 .iter()
-                .map(|entry| {
-                    entry
-                        .file
-                        .as_ref()
-                        .map(|file| file.metadata().map(|m| Identity::from_metadata(&m)))
-                        .transpose()
-                })
+                .map(|entry| entry.file.as_deref().map(Identity::from_file).transpose())
                 .collect::<io::Result<Vec<_>>>()?
         };
         files.pooled = Some(SeedFiles::new(
@@ -122,14 +110,10 @@ impl FileStorage {
         self.read_only = true;
         Ok(())
     }
-    pub(super) fn seed_identities(files: &[Option<File>]) -> io::Result<Vec<Option<Identity>>> {
+    pub(super) fn seed_identities(files: &[Option<Lease>]) -> io::Result<Vec<Option<Identity>>> {
         files
             .iter()
-            .map(|file| {
-                file.as_ref()
-                    .map(|file| file.metadata().map(|m| Identity::from_metadata(&m)))
-                    .transpose()
-            })
+            .map(|file| file.as_deref().map(Identity::from_file).transpose())
             .collect()
     }
     pub(super) fn seed_fingerprint(identities: &[Option<Identity>]) -> Vec<u8> {
@@ -139,9 +123,9 @@ impl FileStorage {
             .flat_map(|i| i.fingerprint)
             .collect()
     }
-    pub(in crate::engine) fn named(
+    pub(super) fn named(
         meta: OwnedMetainfo,
-        files: Vec<Option<File>>,
+        files: Vec<Option<Lease>>,
         root: File,
     ) -> io::Result<Self> {
         let paths = PayloadPaths::new(&meta)?;
@@ -150,11 +134,7 @@ impl FileStorage {
         storage.files.paths = Some(paths);
         Ok(storage)
     }
-    pub(in crate::engine) fn new(
-        meta: OwnedMetainfo,
-        files: Vec<Option<File>>,
-        read_only: bool,
-    ) -> io::Result<Self> {
+    fn new(meta: OwnedMetainfo, files: Vec<Option<Lease>>, read_only: bool) -> io::Result<Self> {
         if files.len() != meta.layout().files().len() {
             return Err(invalid("file count mismatch"));
         }
@@ -201,10 +181,10 @@ impl FileStorage {
     ) -> io::Result<Vec<u8>> {
         let mut out = Vec::new();
         for file in files {
-            let m = file.metadata().map_err(|error| {
+            let identity = Identity::from_file(file).map_err(|error| {
                 io::Error::new(error.kind(), format!("fingerprint payload file: {error}"))
             })?;
-            out.extend_from_slice(&Identity::from_metadata(&m).fingerprint);
+            out.extend_from_slice(&identity.fingerprint);
         }
         Ok(out)
     }
@@ -262,7 +242,8 @@ impl FileStorage {
                 if a < b
                     && let Some(file) = &e.file
                 {
-                    file.write_all_at(
+                    io_at::write_all(
+                        file,
                         &data[(a - start) as usize..(b - start) as usize],
                         a - e.offset,
                     )
@@ -292,7 +273,7 @@ impl FileStorage {
                 if let Some(seed) = &self.files.pooled {
                     seed.read(index, bytes, a - e.offset)
                 } else if let Some(file) = &e.file {
-                    file.read_exact_at(bytes, a - e.offset)
+                    io_at::read_exact(file, bytes, a - e.offset)
                 } else {
                     Ok(())
                 }
@@ -311,8 +292,12 @@ impl FileStorage {
         if let Some(paths) = &self.files.paths
             && let Some(root) = &self.files.payload_root
         {
+            let leased = self.files.entries[file as usize]
+                .file
+                .as_deref()
+                .expect("writable payload file");
             paths
-                .finish_at(root, file)
+                .finish_at(root, file, leased)
                 .map_err(|error| file_error(error, "finish", file as usize))?;
         }
         Ok(())
@@ -335,7 +320,7 @@ impl FileStorage {
             // Checkpoint the verified identity, never bless a replacement on disk.
             return Ok(Self::seed_fingerprint(&seed.identities));
         }
-        Self::fingerprint_files(self.files.entries.iter().filter_map(|e| e.file.as_ref()))
+        Self::fingerprint_files(self.files.entries.iter().filter_map(|e| e.file.as_deref()))
     }
     /// Piece indices whose stored bytes may have changed, sorted without duplicates.
     pub(in crate::engine) fn changed_since(&self, old: &[u8]) -> io::Result<Vec<u32>> {

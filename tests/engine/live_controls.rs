@@ -411,6 +411,7 @@ async fn adopt_partial_rejects_symlinks_hardlinks_and_locked_files_without_recor
     .unwrap();
 
     // 1) Symlink at payload path is rejected before binding.
+    #[cfg(unix)]
     {
         let root = Temp::new();
         let downloads = root.0.join("downloads");
@@ -466,7 +467,10 @@ async fn adopt_partial_rejects_symlinks_hardlinks_and_locked_files_without_recor
             .write(true)
             .open(&existing)
             .unwrap();
+        #[cfg(unix)]
         rustix::fs::flock(&held, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+        #[cfg(windows)]
+        let lease = file_guard::try_lock(&held, file_guard::Lock::Exclusive, 1 << 50, 1).unwrap();
 
         let mut options = TorrentOptions::new(
             TorrentSource::Metainfo(meta),
@@ -481,6 +485,8 @@ async fn adopt_partial_rejects_symlinks_hardlinks_and_locked_files_without_recor
         );
         assert_eq!(std::fs::read(&existing).unwrap(), b"xx");
         assert!(!downloads.join("test/b.part").exists());
+        #[cfg(windows)]
+        drop(lease);
         drop(held);
     }
 

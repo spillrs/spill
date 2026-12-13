@@ -3,7 +3,6 @@ use crate::engine::{
     provisioning::{self, FileStorage},
     storage::writer::{Storage, Writer},
 };
-use std::fs::File;
 use tokio::sync::Semaphore;
 
 #[derive(Clone)]
@@ -243,17 +242,20 @@ pub(super) async fn run(
             };
             let result = (|| match destination {
                 Destination::Open(root) => provisioning::open_cancellable(
-                    File::open(root)?,
+                    provisioning::open_root(&root)?,
                     &prepared_meta,
                     record,
                     canceled,
                 ),
-                Destination::Create(root) => {
-                    provisioning::create(File::open(root)?, &prepared_meta, record, canceled)
-                }
+                Destination::Create(root) => provisioning::create(
+                    provisioning::open_root(&root)?,
+                    &prepared_meta,
+                    record,
+                    canceled,
+                ),
                 Destination::Adopt(root) => {
                     let storage = provisioning::adopt_complete_cancellable(
-                        File::open(root)?,
+                        provisioning::open_root(&root)?,
                         &prepared_meta,
                         canceled,
                     )?
@@ -264,7 +266,7 @@ pub(super) async fn run(
                     Ok(storage)
                 }
                 Destination::AdoptPartial(root) => provisioning::adopt_partial_cancellable(
-                    File::open(root)?,
+                    provisioning::open_root(&root)?,
                     &prepared_meta,
                     record,
                     canceled,
@@ -272,7 +274,7 @@ pub(super) async fn run(
                 Destination::Recover { root, state } => {
                     if state.binding.is_adopt_partial() && state.resume.is_none() {
                         provisioning::resume_adopt_partial(
-                            File::open(root)?,
+                            provisioning::open_root(&root)?,
                             &prepared_meta,
                             &state.binding,
                             record,
@@ -280,7 +282,7 @@ pub(super) async fn run(
                         )
                     } else {
                         provisioning::reopen_for_recovery(
-                            File::open(root)?,
+                            provisioning::open_root(&root)?,
                             &prepared_meta,
                             &state.binding,
                             canceled,

@@ -590,6 +590,18 @@ async fn queued_punch_upgrades_keep_priority_and_restore_original_dials_after_ex
             let other = sockets.pop().unwrap();
             let ordinary = sockets.pop().unwrap();
             let punch = sockets.pop().unwrap();
+            // Make fallback rejection independent of the OS's TCP SYN retry delay.
+            let mut reject_fallback = tokio::task::JoinSet::new();
+            for socket in [&guard, &other, &ordinary] {
+                let listener = tokio::net::TcpListener::bind(socket.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                reject_fallback.spawn(async move {
+                    loop {
+                        drop(listener.accept().await.unwrap());
+                    }
+                });
+            }
             let tcp = tokio::net::TcpListener::bind(punch.local_addr().unwrap())
                 .await
                 .unwrap();

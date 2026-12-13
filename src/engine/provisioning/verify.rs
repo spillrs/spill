@@ -1,10 +1,9 @@
 //! Bounded, cancellable verification of existing payloads for read-only adoption.
 use super::*;
-use std::io::{Read, Seek, SeekFrom};
 
-pub(super) fn verify_content_cancellable(
+pub(super) fn verify_content_cancellable<'a>(
     meta: &OwnedMetainfo,
-    files: &mut [Option<File>],
+    file_at: impl Fn(usize) -> Option<&'a File>,
     canceled: &dyn Fn() -> bool,
 ) -> io::Result<()> {
     use crate::protocol::metainfo::hash::PieceHasher;
@@ -27,21 +26,19 @@ pub(super) fn verify_content_cancellable(
             let a = range.start.max(offset);
             let b = range.end.min(offset + entry.length());
             if a < b {
-                if let Some(file) = files[cur].as_mut() {
-                    file.seek(SeekFrom::Start(a - offset))?;
-                }
-                let mut remaining = b - a;
-                while remaining != 0 {
+                let file = file_at(cur);
+                let mut position = a;
+                while position < b {
                     check_canceled(canceled)?;
-                    let count = remaining.min(bytes.len() as u64) as usize;
+                    let count = (b - position).min(bytes.len() as u64) as usize;
                     let chunk = &mut bytes[..count];
-                    if let Some(file) = files[cur].as_mut() {
-                        file.read_exact(chunk)?;
+                    if let Some(file) = file {
+                        io_at::read_exact(file, chunk, position - offset)?;
                     } else {
                         chunk.fill(0);
                     }
                     hash.update(chunk);
-                    remaining -= count as u64;
+                    position += count as u64;
                 }
             }
             offset += entry.length();

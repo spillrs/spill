@@ -8,13 +8,9 @@ use crate::protocol::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{self, File, Metadata, OpenOptions},
     io,
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{FileExt, MetadataExt, OpenOptionsExt},
-    },
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -23,7 +19,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use super::profile::{AdmissionError, AdmissionLimit, MAX_FILES, MAX_META, MAX_PIECES};
+use super::{
+    profile::{AdmissionError, AdmissionLimit, MAX_FILES, MAX_META, MAX_PIECES},
+    provisioning::{file_id, io_at},
+};
 
 /// Metainfo format. V1 preserves mktorrent-compatible file ordering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,7 +97,8 @@ pub struct CreatedTorrent {
 /// are followed, including directory links; ancestor cycles and special files
 /// are rejected. Keep the source unchanged until this function returns: observed
 /// identity, size or modification-time changes fail creation, but this is not a
-/// filesystem snapshot.
+/// filesystem snapshot. Windows source names must be representable as UTF-8;
+/// names containing unpaired UTF-16 surrogates are rejected.
 ///
 /// `progress` runs on the calling thread, initially at zero and then after each
 /// piece. Returning an error cancels and joins the workers before returning it.
@@ -133,11 +133,18 @@ pub fn create(
         })
         .ok_or_else(|| invalid("source has no basename; provide a name"))?;
     let source = resolved;
-    component(name.as_bytes())?;
-    let metadata = fs::metadata(&source)?;
+    let name_bytes = source_name(&name)?;
+    component(name_bytes)?;
+    let (metadata, id) = source_metadata(&source)?;
     let multi_file = metadata.is_dir();
     let mut files = Vec::new();
-    scan(&source, &source, metadata, &mut BTreeSet::new(), &mut files)?;
+    scan(
+        &source,
+        &source,
+        (metadata, id),
+        &mut BTreeSet::new(),
+        &mut files,
+    )?;
     if options.format == Format::Hybrid
         && multi_file
         && files.iter().any(|file| file.path[0] == b".pad")
@@ -178,7 +185,7 @@ pub fn create(
             .map(|p| p.len() as u64)
             .sum()
     } else {
-        name.as_bytes().len() as u64
+        name_bytes.len() as u64
     };
     if count > u64::from(MAX_PIECES)
         || (options.format != Format::V2 && count * 20 > MAX_META as u64)
@@ -189,10 +196,10 @@ pub fn create(
     let piece_count = count as u32;
     let hashes = hash(&files, total_length, piece_count, options, progress)?;
     for file in &files {
-        unchanged(&file.metadata, &fs::metadata(&file.source)?)?;
+        file.check_unchanged(source_metadata(&file.source)?)?;
     }
     let mut info = BTreeMap::new();
-    info.insert(b"name".as_slice(), string(name.as_bytes()));
+    info.insert(b"name".as_slice(), string(name_bytes));
     info.insert(
         b"piece length".as_slice(),
         integer(i64::from(options.piece_length)),
@@ -264,7 +271,7 @@ pub fn create(
             file_tree(&files, &roots, 0)
         } else {
             Node::new(Value::Dictionary(BTreeMap::from([(
-                name.as_bytes(),
+                name_bytes,
                 file_leaf(files[0].metadata.len(), roots[0].as_ref()),
             )])))
         };
@@ -373,6 +380,7 @@ struct Entry {
     source: PathBuf,
     path: Vec<Vec<u8>>,
     metadata: Metadata,
+    id: (u64, u64),
     offset: u64,
     padding: u64,
 }
@@ -380,12 +388,11 @@ struct Entry {
 fn scan(
     root: &Path,
     path: &Path,
-    metadata: Metadata,
+    (metadata, id): (Metadata, (u64, u64)),
     ancestors: &mut BTreeSet<(u64, u64)>,
     files: &mut Vec<Entry>,
 ) -> io::Result<()> {
     if metadata.is_dir() {
-        let id = (metadata.dev(), metadata.ino());
         if !ancestors.insert(id) {
             return Err(invalid(format!(
                 "directory symlink cycle: {}",
@@ -398,7 +405,7 @@ fn scan(
         }
         for entry in fs::read_dir(path)? {
             let path = entry?.path();
-            scan(root, &path, fs::metadata(&path)?, ancestors, files)?;
+            scan(root, &path, source_metadata(&path)?, ancestors, files)?
         }
         ancestors.remove(&id);
     } else if metadata.is_file() {
@@ -408,8 +415,8 @@ fn scan(
         let relative = path.strip_prefix(root).expect("scanned source descendant");
         let components = relative
             .iter()
-            .map(|part| part.as_bytes().to_vec())
-            .collect::<Vec<_>>();
+            .map(|part| source_name(part).map(<[u8]>::to_vec))
+            .collect::<io::Result<Vec<_>>>()?;
         if components.len() >= 32 {
             return Err(invalid(
                 "torrent path exceeds 32 levels including the root name",
@@ -419,6 +426,7 @@ fn scan(
             source: path.to_owned(),
             path: components,
             metadata,
+            id,
             offset: 0,
             padding: 0,
         });
@@ -495,13 +503,7 @@ fn hash(
                         while position < end {
                             let entry = &files[file_index];
                             if opened.as_ref().map(|(i, _)| *i) != Some(file_index) {
-                                // A source replaced by a FIFO must not block an offline command.
-                                let file = OpenOptions::new()
-                                    .read(true)
-                                    .custom_flags(libc::O_NONBLOCK)
-                                    .open(&entry.source)?;
-                                unchanged(&entry.metadata, &file.metadata()?)?;
-                                opened = Some((file_index, file));
+                                opened = Some((file_index, entry.open()?));
                             }
                             let file = &opened.as_ref().expect("opened source").1;
                             let stop = end.min(entry.offset + entry.metadata.len());
@@ -510,7 +512,11 @@ fn hash(
                                     return Ok(());
                                 }
                                 let length = (stop - position).min(buffer.len() as u64) as usize;
-                                file.read_exact_at(&mut buffer[..length], position - entry.offset)?;
+                                io_at::read_exact(
+                                    file,
+                                    &mut buffer[..length],
+                                    position - entry.offset,
+                                )?;
                                 hasher.update(&buffer[..length]);
                                 position += length as u64;
                             }
@@ -571,18 +577,64 @@ fn hash(
     Ok((hashes, v2_hashes))
 }
 
-fn unchanged(before: &Metadata, after: &Metadata) -> io::Result<()> {
-    if !after.is_file()
-        || before.dev() != after.dev()
-        || before.ino() != after.ino()
-        || before.len() != after.len()
-        || before.modified()? != after.modified()?
+fn source_name(name: &OsStr) -> io::Result<&[u8]> {
+    #[cfg(unix)]
     {
-        return Err(invalid(
-            "source changed while creating torrent; keep the payload unchanged",
-        ));
+        use std::os::unix::ffi::OsStrExt;
+        Ok(name.as_bytes())
     }
-    Ok(())
+    #[cfg(windows)]
+    name.to_str()
+        .map(str::as_bytes)
+        .ok_or_else(|| invalid(format!("source name is not valid Unicode: {name:?}")))
+}
+
+fn source_metadata(path: &Path) -> io::Result<(Metadata, (u64, u64))> {
+    #[cfg(unix)]
+    {
+        let metadata = fs::metadata(path)?;
+        let id = file_id::metadata_id(&metadata);
+        Ok((metadata, id))
+    }
+    #[cfg(windows)]
+    {
+        let file = file_id::open_metadata(path)?;
+        Ok((file.metadata()?, file_id::file_id(&file)?))
+    }
+}
+
+impl Entry {
+    fn open(&self) -> io::Result<File> {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // A source replaced by a FIFO must not block an offline command.
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        let file = options.open(&self.source)?;
+        let metadata = file.metadata()?;
+        #[cfg(unix)]
+        let id = file_id::metadata_id(&metadata);
+        #[cfg(windows)]
+        let id = file_id::file_id(&file)?;
+        self.check_unchanged((metadata, id))?;
+        Ok(file)
+    }
+
+    fn check_unchanged(&self, (after, id): (Metadata, (u64, u64))) -> io::Result<()> {
+        if !after.is_file()
+            || self.id != id
+            || self.metadata.len() != after.len()
+            || self.metadata.modified()? != after.modified()?
+        {
+            return Err(invalid(
+                "source changed while creating torrent; keep the payload unchanged",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Options {
@@ -594,7 +646,7 @@ impl Options {
 
 fn validate_options(options: &Options) -> io::Result<()> {
     if let Some(name) = &options.name {
-        component(name.as_bytes())?;
+        component(source_name(name)?)?;
     }
     if !options.piece_length.is_power_of_two()
         || !(1 << 15..=1 << 28).contains(&options.piece_length)

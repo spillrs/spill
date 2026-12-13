@@ -351,7 +351,9 @@ async fn tracker_checkpoint_panic_after_cancelled_stop_retains_cleanup_ownership
         );
         assert!(!handle.is_finished());
         assert!(session.torrent(hash).is_some());
-        // Payload leases outlive a stop that is still joining its callback.
+        // The outstanding lease blocks removal, not ordinary readers.
+        assert!(spill::engine::provisioning::remove(&root.0, &binding).is_err());
+        assert_eq!(std::fs::read(root.0.join("x.part")).unwrap(), [0; 3]);
         let mut probe = TorrentOptions::new(
             TorrentSource::Metainfo(meta.clone()),
             Destination::Recover {

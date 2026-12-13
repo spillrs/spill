@@ -202,6 +202,10 @@ async fn isolated_piece_withdrawal_while_write_pending_restarts_for_another_peer
         let mut corrupt = first[1..9].to_vec();
         corrupt.extend_from_slice(&vec![0x11; 16 * 1024]);
         raw::send(&mut a, 7, &corrupt).await;
+        // Closing with unread TCP frames can discard the block on Winsock.
+        while std::fs::read(root.0.join("x.part")).unwrap()[0] != 0x11 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         drop(a);
 
         let (mut b, id) = peer(&session, key, 62, false).await;

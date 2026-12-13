@@ -3,7 +3,6 @@
 use super::*;
 use std::{
     collections::HashMap,
-    os::unix::fs::MetadataExt,
     sync::{Arc, LazyLock, Mutex, Weak},
 };
 
@@ -11,8 +10,7 @@ type CreateLocks = HashMap<(u64, u64), Weak<Mutex<()>>>;
 
 fn create_lock(root: &File) -> io::Result<Arc<Mutex<()>>> {
     static LOCKS: LazyLock<Mutex<CreateLocks>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-    let meta = root.metadata()?;
-    let key = (meta.dev(), meta.ino());
+    let key = file_id::file_id(root)?;
     let mut locks = LOCKS.lock().unwrap();
     locks.retain(|_, entry| entry.strong_count() > 0);
     if let Some(existing) = locks.get(&key).and_then(Weak::upgrade) {
@@ -28,8 +26,9 @@ fn create_lock(root: &File) -> io::Result<Arc<Mutex<()>>> {
 /// `root` is the parent download directory. Paths use spill's normalized
 /// disk names, including the torrent root for multi-file layouts. Missing,
 /// incorrectly sized, partial (`.part`) or corrupt files fail verification;
-/// directory symlinks beneath `root` and non-regular files are rejected, while
-/// leaf file symlinks to regular files are followed read-only. Padding files
+/// directory symlinks beneath `root` and non-regular files are rejected. Unix
+/// follows leaf file symlinks read-only; Windows rejects all payload reparse points.
+/// Padding files
 /// are not read. Hybrids with missing v2 layers are checked using SHA-1.
 ///
 /// This blocks and stops at the first failure. It does not use networking,
@@ -51,14 +50,11 @@ fn create_lock(root: &File) -> io::Result<Arc<Mutex<()>>> {
 /// # Ok::<(), std::io::Error>(())
 /// ```
 pub fn verify(root: &std::path::Path, meta: &OwnedMetainfo) -> io::Result<()> {
-    let root = File::open(root)?;
-    if !root.metadata()?.is_dir() {
-        return Err(invalid("output is not a directory"));
-    }
-    let mut files = PayloadPaths::new(meta)?
+    let root = open_root(root)?;
+    let files = PayloadPaths::new(meta)?
         .complete_files(&root, meta.layout())?
         .ok_or_else(|| invalid("payload is missing, partial or incorrectly sized"))?;
-    verify_content_cancellable(meta, &mut files, &|| false)
+    verify_content_cancellable(meta, |index| files[index].as_ref(), &|| false)
 }
 
 /// Remove writable payload files recorded in `binding` beneath `root`.
@@ -67,7 +63,7 @@ pub fn remove(root: &std::path::Path, binding: &DestinationBinding) -> io::Resul
     if binding.is_read_only() {
         return Ok(());
     }
-    let root = File::open(root)?;
+    let root = open_root(root)?;
     binding.payload_paths()?.remove_at(&root)
 }
 
@@ -83,13 +79,7 @@ pub(in crate::engine) fn open_cancellable(
         record(sink.binding())?;
         return Ok(sink);
     }
-    let lock = create_lock(&root)?;
-    let _guard = lock.lock().unwrap();
-    check_canceled(&canceled)?;
-    PayloadPaths::new(meta)?.reject_existing(&root, meta.layout())?;
-    let binding = DestinationBinding::new(meta, false)?;
-    record(&binding)?;
-    open_bound(root, meta, None, true, &canceled)
+    create(root, meta, record, canceled)
 }
 
 pub(in crate::engine) fn create(
@@ -101,6 +91,7 @@ pub(in crate::engine) fn create(
     let lock = create_lock(&root)?;
     let _guard = lock.lock().unwrap();
     check_canceled(&canceled)?;
+    check_writable_size(meta)?;
     PayloadPaths::new(meta)?.reject_existing(&root, meta.layout())?;
     record(&DestinationBinding::new(meta, false)?)?;
     open_bound(root, meta, None, true, &canceled)
@@ -123,6 +114,7 @@ pub(in crate::engine) fn adopt_partial_cancellable(
     if !root.metadata()?.is_dir() {
         return Err(invalid("output is not a directory"));
     }
+    check_writable_size(meta)?;
     let paths = PayloadPaths::new(meta)?;
     let leases = paths.lease_existing_for_adopt_partial(&root, meta.layout())?;
     check_canceled(&canceled)?;
@@ -153,6 +145,7 @@ pub(in crate::engine) fn resume_adopt_partial(
         return Err(invalid("binding is not a partial adoption"));
     }
     check_binding(meta, Some(binding), false)?;
+    check_writable_size(meta)?;
     let paths = PayloadPaths::new(meta)?;
     let leases = paths.lease_existing_for_adopt_partial(&root, meta.layout())?;
     check_canceled(&canceled)?;
@@ -170,9 +163,6 @@ pub(in crate::engine) fn adopt_complete_cancellable(
     canceled: impl Fn() -> bool,
 ) -> io::Result<Option<FileStorage>> {
     check_canceled(&canceled)?;
-    if !root.metadata()?.is_dir() {
-        return Err(invalid("output is not a directory"));
-    }
     let paths = PayloadPaths::new(meta)?;
     let Some(files) = paths.complete_files(&root, meta.layout())? else {
         paths.reject_existing(&root, meta.layout())?;
@@ -201,15 +191,15 @@ fn open_bound(
     canceled: &dyn Fn() -> bool,
 ) -> io::Result<FileStorage> {
     check_canceled(canceled)?;
-    if !root.metadata()?.is_dir() {
-        return Err(invalid("output is not a directory"));
-    }
     let paths = PayloadPaths::new(meta)?;
     if binding.is_some_and(DestinationBinding::is_read_only) {
         let files = paths
             .complete_files(&root, meta.layout())?
             .ok_or_else(|| invalid("seed payload is incomplete"))?;
         return finish_read_only(root, paths, meta, files, binding, verify, canceled);
+    }
+    if binding.is_some() {
+        check_writable_size(meta)?;
     }
     let record = check_binding(meta, binding, false)?;
     let files = paths.files_at(&root, meta.layout(), binding.is_none())?;
@@ -220,19 +210,22 @@ fn finish_read_only(
     root: File,
     paths: PayloadPaths,
     meta: &OwnedMetainfo,
-    mut files: Vec<Option<File>>,
+    files: Vec<Option<File>>,
     binding: Option<&DestinationBinding>,
     verify: bool,
     canceled: &dyn Fn() -> bool,
 ) -> io::Result<FileStorage> {
-    for file in files.iter().flatten() {
-        check_canceled(canceled)?;
-        lock_shared(file)?;
-    }
+    let files = files
+        .into_iter()
+        .map(|file| {
+            check_canceled(canceled)?;
+            file.map(Lease::shared).transpose()
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let record = check_binding(meta, binding, true)?;
     let identities = FileStorage::seed_identities(&files)?;
     let verified_resume = if verify {
-        verify_content_cancellable(meta, &mut files, canceled)?;
+        verify_content_cancellable(meta, |index| files[index].as_deref(), canceled)?;
         check_canceled(canceled)?;
         if identities != FileStorage::seed_identities(&files)? {
             return Err(invalid("seed payload changed during verification"));
@@ -254,6 +247,24 @@ fn finish_read_only(
         FileStorage::read_only(meta.clone(), files, root, paths, identities)?
             .with_binding(record, verified_resume),
     )
+}
+
+fn check_writable_size(_meta: &OwnedMetainfo) -> io::Result<()> {
+    #[cfg(windows)]
+    if _meta
+        .layout()
+        .files()
+        .iter()
+        .filter(|file| file.kind() == FileKind::Data)
+        .map(|file| file.length())
+        .sum::<u64>()
+        > 1 << 30
+    {
+        return Err(invalid(
+            "Windows writable payloads are limited to 1 GiB per destination",
+        ));
+    }
+    Ok(())
 }
 
 fn check_binding(

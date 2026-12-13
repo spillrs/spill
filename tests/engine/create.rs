@@ -9,12 +9,12 @@ use spill::{
     },
     protocol::{bencode::Value, identity::TorrentIdentity},
 };
+#[cfg(unix)]
 use std::{
     ffi::OsString,
-    io,
     os::unix::{ffi::OsStringExt, fs::symlink},
-    time::Duration,
 };
+use std::{io, time::Duration};
 
 #[test]
 fn created_v2_and_hybrid_match_reference_vectors() {
@@ -248,6 +248,7 @@ async fn created_directory_is_reproducible_and_transfers_across_file_boundaries(
     .expect("created torrent transfer");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn empty_sources_use_normalized_names_and_links_keep_their_names() {
     let root = Temp::new();
@@ -333,6 +334,28 @@ fn creation_cancels_joins_and_rejects_changed_payloads_without_modifying_them() 
     .unwrap_err();
     assert!(error.to_string().contains("source changed"));
     assert_eq!(std::fs::read(&source).unwrap(), b"changed");
+    let modified = std::fs::metadata(&source).unwrap().modified().unwrap();
+    let replacement = root.0.join("replacement");
+    std::fs::write(&replacement, b"changed").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&replacement)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(&replacement).unwrap().modified().unwrap(),
+        modified
+    );
+    let error = create::create(&source, &options, &mut |done, _| {
+        if done == 0 {
+            std::fs::rename(&source, root.0.join("original"))?;
+            std::fs::rename(&replacement, &source)?;
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("source changed"));
     let recovered = create::create(&source, &options, &mut |_, _| Ok(())).unwrap();
     let meta = spill::engine::parse(&recovered.metainfo).unwrap();
     assert_eq!(
@@ -345,6 +368,23 @@ fn creation_cancels_joins_and_rejects_changed_payloads_without_modifying_them() 
     ));
 }
 
+#[cfg(windows)]
+#[test]
+fn creation_rejects_unpaired_utf16_in_metainfo_names() {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+
+    let root = Temp::new();
+    let source = root.0.join("valid");
+    std::fs::write(&source, b"payload").unwrap();
+    let options = Options {
+        name: Some(OsString::from_wide(&[0xD800])),
+        ..Options::default()
+    };
+    let error = create::create(&source, &options, &mut |_, _| Ok(())).unwrap_err();
+    assert!(error.to_string().contains("not valid Unicode"));
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn leaf_symlinks_verify_and_seed_read_only_while_directories_and_writes_stay_confined() {
     tokio::time::timeout(Duration::from_secs(20), async {

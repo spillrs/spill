@@ -137,8 +137,11 @@ against bundled Mozilla roots, not the OS trust store; this also applies to
   tier in link order; duplicate URLs keep only their first occurrence, and the
   retained tracker list has no empty duplicate tiers.
   `.torrent` tiers retain their listed order without shuffling. Per-torrent
-  `tracker_tiers` overrides the metainfo or magnet tracker list (and restarts
-  running torrents cleanly, preserving BEP 27 isolation on private torrents).
+  `tracker_tiers` overrides the metainfo or magnet tracker list and applies live
+  without restarting a running torrent (retiring removed trackers without
+  blocking peer I/O, serializing `stopped` before `started` if the same URL is
+  re-added, and resetting peers/contacts to preserve BEP 27 isolation when
+  switching the active tracker on private torrents).
   For public torrents,
   UDP is preferred over an earlier HTTP(S) tracker on the same hostname, even across tiers.
 - Public torrents use sequential fallback by default: try the next in the tier,

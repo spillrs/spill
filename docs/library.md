@@ -266,7 +266,13 @@ threads. Acknowledgement failures fail the execution. Callbacks must not wait
 synchronously for their own execution or session to stop.
 
 Metadata acknowledgement precedes destination preparation; binding acknowledgement
-precedes file creation. Resume acknowledgement precedes content completion;
+precedes file creation. During `Destination::AdoptPartial`, `Persistence::binding`
+can be called twice—first with a pending adoption binding before sizing or
+creating files, and again with the finalized binding once provisioning finishes.
+Callers should replace any previously stored binding; if interrupted before
+finalization, passing the pending binding to `Destination::Recover` with
+`resume: None` resumes partial adoption cleanly while keeping normal recovery
+strict. Resume acknowledgement precedes content completion;
 tracker-delivery acknowledgement precedes advancing delivery state. Stop and
 shutdown join callbacks already in progress, without a hard deadline.
 

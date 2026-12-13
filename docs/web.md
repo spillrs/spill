@@ -34,8 +34,9 @@ then open <http://127.0.0.1:8081> locally. The local port need not match the rem
   private metainfo always disables DHT and PEX.
 - **Actions:** Pause, resume, recheck (local torrents only; leaves torrent paused),
   reannounce, and remove. The remove confirmation defaults to keeping files;
-  checking delete only removes local files created by spill (adopted seeds and remote
-  S3 bucket objects are never deleted).
+  checking delete only removes local files under a writable binding (created by
+  spill or adopted via `--adopt-partial`); read-only adopted seeds and remote
+  S3 bucket objects are never deleted.
 - **Inspector tabs:**
   - **Overview:** Stable ID, full hashes, storage type (`Local disk` or
     `Remote S3 bucket`), and save path with copy buttons, metadata/layer state,
@@ -43,9 +44,10 @@ then open <http://127.0.0.1:8081> locally. The local port need not match the rem
     for remote torrents, and per-swarm completion delivery.
   - **Files:** Shows the local destination directory (with final file paths) or
     the S3 bucket/prefix/endpoint banner for remote torrents, plus a searchable,
-    paginated file manifest with batch priority editing (`All normal`, `Skip all`,
-    `Save changes`, `Discard`) so multiple edits restart the torrent once instead
-    of per file. Virtual padding entries are marked and locked to `skip`.
+    paginated file manifest with per-file verified progress and batch priority
+    editing (`All normal`, `Skip all`, `Save changes`, `Discard`) that applies
+    live without restarting a running torrent. Virtual padding entries are
+    marked and locked to `skip`.
   - **Peers:** Active peers with direction (`inbound`/`outbound`), transport
     (`tcp`/`utp`/`http`), encryption (`rc4`/`plaintext`), rates, totals, and
     hover diagnostics.
@@ -118,9 +120,10 @@ curl -s http://127.0.0.1:8080/api \
   -d '{"op":"set","id":"3f2a","values":{"upload_limit":1048576}}'
 ```
 
-Operations: `add` (magnets or torrent URLs), `get`, `set`, `list`, `status`,
-`files`, `pause`, `resume`, `recheck`, `reannounce`, `remove`, `health`,
-`logs`, `set_bandwidth`, `shutdown`. `list` and `status` accept optional `"summary": true`
+Operations: `add` (magnets, torrent URLs, or base64 metainfo), `get`, `set`,
+`list`, `status`, `files`, `export`, `pause`, `resume`, `recheck`, `reannounce`,
+`add_peers`, `remove`, `health`, `logs`, `set_bandwidth`, `shutdown`. `list` and
+`status` accept optional `"summary": true`
 to omit per-peer, tracker, DHT, web-seed, and storage arrays (the web UI polls
 `status` with `"summary": true` and fetches `get` for the focused torrent).
 
@@ -133,8 +136,9 @@ operation is available on the Unix control socket.
 
 For a URL add, send `{"op":"add","url":"https://example.org/file.torrent"}`
 with optional `output_dir`, `remote` (`true` to store pieces in configured
-`[remote_storage]`, incompatible with `output_dir`), `paused`, and `settings`
-fields. For example,
+`[remote_storage]`, incompatible with `output_dir` and `adopt_partial`),
+`adopt_partial` (`true` to adopt an existing partial directory in place),
+`paused`, and `settings` fields. For example,
 `{"op":"add","url":"https://example.org/file.torrent","paused":true,"settings":{"web_seeds":false}}`
 fetches metainfo but does not start discovery or payload transfer. Settings merge
 with daemon defaults and are validated before saving. See the
@@ -170,8 +174,9 @@ users; logs may contain sensitive operational details.
 
 Upload a `.torrent` file as the raw request body (at most 16 MiB). Optional
 query parameters are `output_dir` (URL-encoded path), `remote=true` (store
-pieces in configured `[remote_storage]`, incompatible with `output_dir`),
-`paused=true`, and `settings` (a URL-encoded JSON object of initial overrides):
+pieces in configured `[remote_storage]`, incompatible with `output_dir` and
+`adopt_partial`), `adopt_partial=true`, `paused=true`, and `settings` (a
+URL-encoded JSON object of initial overrides):
 
 ```sh
 curl -s "http://127.0.0.1:8080/api/upload?output_dir=%2Fsrv%2Ftorrents" \

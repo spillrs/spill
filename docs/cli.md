@@ -17,7 +17,7 @@ spill --version
 stderr (respecting `NO_COLOR`) and appending detailed logs to
 `<state_dir>/debug.log`. Pass `--check` to validate configuration without
 starting the daemon. Quick flags (`--listen ADDR`, `--web ADDR`, `--no-web`,
-`--download-dir DIR`, `--state-dir DIR`, `--socket PATH`,
+`--download-dir DIR`, `--watch-dir DIR`, `--state-dir DIR`, `--socket PATH`,
 `--active-downloads N`, `--active-seeds N`) override values from `--config` or
 built-in defaults; relative directory and socket flags resolve from the current
 directory. When started under systemd with `Type=notify`, `spill serve` signals
@@ -483,12 +483,12 @@ echo '{"op":"get","id":"3f2a"}' | socat - "UNIX-CONNECT:$socket"
 ```
 
 Supported `op` values: `add`, `get`, `set`, `list`, `status`, `files`, `export`,
-`pause`, `resume`, `recheck`, `reannounce`, `remove`, `health`, `set_bandwidth`,
-and `shutdown`.
+`pause`, `resume`, `recheck`, `reannounce`, `add_peers`, `remove`, `health`,
+`set_bandwidth`, `export_catalog`, `logs`, and `shutdown`.
 
 Requests use `op` plus the same fields as the commands (`id`, `values`,
-`delete_payload`, `magnet`, `url`, `output_dir`, `paused`, `settings`,
-`summary` on `list`/`status`, or
+`delete_payload`, `magnet`, `url`, `output_dir`, `remote`, `adopt_partial`,
+`paused`, `settings`, `peers` for `add_peers`, `summary` on `list`/`status`, or
 `download_limit`/`upload_limit` for `set_bandwidth`). Setting `"summary": true`
 on `list` or `status` omits `settings.file_priorities` and per-peer, tracker,
 DHT, web-seed, and storage telemetry arrays while keeping progress, rates,

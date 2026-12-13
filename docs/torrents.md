@@ -78,8 +78,15 @@ short hash to distinguish them. Remaining path collisions are rejected.
 - If only **some** of them exist, or a directory sits where a file should go,
   the torrent enters the catalog and pauses during startup with `last_error`
   set to `file already exists; choose another output directory`. spill never
-  overwrites files it didn't create. Move the conflicting files away and `resume`,
-  or run `spill remove ID` before re-adding with another `--output`.
+  overwrites files it didn't create unless you opt in. Move the conflicting
+  files away and `resume`, run `spill remove ID` before re-adding with another
+  `--output`, or pass `--adopt-partial` to `spill add` / `spill download` to
+  adopt an existing partial directory in place.
+- With **`--adopt-partial`**, spill leases existing single-link regular files
+  (refusing symlinks and hard-linked files), records a writable binding (which
+  grants `remove --delete-payload` authority and resumes cleanly if interrupted
+  before sizing finishes), verifies matching pieces, resizes or repairs
+  mismatched/truncated files, and downloads missing ones.
 
 ### `.part` files
 
@@ -106,10 +113,12 @@ indices extend the pending selection. An existing all-files selection stays all
 files. Without `so`, adding an existing torrent remains an error. All supplied
 hash topics must already identify the same entry.
 
-`spill files ID` lists every file with its priority (and marks virtual BEP 47
-padding entries). Set priorities with a full array
+`spill files ID` lists every file with its verified progress and priority (and
+marks virtual BEP 47 padding entries). Set priorities with a full array
 `set ID 'file_priorities=[...]'` or a sparse index map
-`set ID 'file_priorities={"1":"skip","2":"high"}'`, using `skip`, `normal`, or `high`:
+`set ID 'file_priorities={"1":"skip","2":"high"}'`, using `skip`, `normal`, or `high`.
+Once metadata is available, priority updates apply live without restarting a
+running torrent (canceling in-flight requests for newly skipped pieces):
 
 - `high` files are fetched before `normal` ones.
 - `skip` files are not requested. Pieces that span a selected and a skipped
@@ -199,7 +208,7 @@ conflict (or remove and re-add with another `--output`).
 ## Removing torrents
 
 - `remove ID` deletes the torrent from spill and keeps all files.
-- `remove ID --delete-payload` also deletes the files spill created for it,
-  then any directories that became empty. Files spill did not create (adopted
-  seeds, anything else in those directories) are left alone, and non-empty
-  directories are kept.
+- `remove ID --delete-payload` also deletes local files under a writable binding
+  (files spill created or adopted with `--adopt-partial`), then any directories
+  that became empty. Read-only adopted seeds and unrelated files in those
+  directories are left alone, and non-empty directories are kept.

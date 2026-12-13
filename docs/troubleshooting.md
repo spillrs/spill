@@ -132,7 +132,8 @@ with `last_error` in `spill list` / `spill get ID`):
   torrent's files (or a directory with a file's name) already exist and spill
   won't overwrite them. If all files are present and complete, spill adopts
   them instead; otherwise move the conflicting files away and `spill resume ID`,
-  or run `spill remove ID` first before re-adding with another `--output`.
+  run `spill remove ID` before re-adding with another `--output`, or re-add with
+  `--adopt-partial` to verify and reuse an existing partial directory in place.
 - `private torrents require a .torrent file`: the magnet points at a private
   torrent; run `spill remove ID`, then add the `.torrent` file from the tracker.
 

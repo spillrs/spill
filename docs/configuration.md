@@ -30,7 +30,7 @@ Downloads default to `~/Downloads` on both platforms. If you override
 |---|---|---|
 | `state_dir` | `~/.local/state/spill` | Catalog (`catalog.sqlite`), lock file and debug log (`debug.log`). Created with mode `0700`. Two daemons cannot share one state directory. Overriding `state_dir` does not move the default `control_socket`. |
 | `download_dir` | `~/Downloads` | Where new torrents are saved unless `add` gives an output directory. `spill serve` enforces umask `0077` (`0600` files / `0700` dirs) as part of its single-user design. |
-| `watch_dir` | unset | Optional directory scanned every second for regular non-hidden `.torrent` files (symlinks are ignored). Ingested files are added with daemon defaults and renamed to `.added`; invalid files that remain unchanged across two scans are renamed to `.failed`. |
+| `watch_dir` | unset | Optional directory scanned every second for regular non-hidden `.torrent` files (symlinks are ignored). Entries are atomically claimed before reading (and leftover claims recover on restart without clobbering replacements), ingested with daemon defaults, and moved to bounded `<= 255`-byte `.added` markers; invalid files unchanged across two scans move to `.failed`. |
 | `control_socket` | `$XDG_RUNTIME_DIR/spill.sock`, else `~/.local/state/spill/spill.sock` | Unix socket for `spill`. Created with mode `0600`. Independent of `state_dir`; set explicitly if running a second instance. |
 | `listen` | `"0.0.0.0:6881"` | Address and port for TCP peers and for uTP peers, the DHT and UDP trackers (UDP, same port). Both must be free. `"[::]:6881"` listens on IPv6 and IPv4 (dual-stack). |
 | `web_listen` | `"127.0.0.1:8080"` | Address for the web interface. Must be a loopback address. Set `""` (or pass `--no-web`) to disable HTTP. |
@@ -201,8 +201,9 @@ See [Troubleshooting](troubleshooting.md#where-are-the-logs) for systemd and mac
 
 These are the per-torrent settings. They are copied into each new torrent and
 can be changed per torrent later with `spill set ID key=value` or the web
-interface. Rate-only changes take effect without restarting the torrent and are
-saved across daemon restarts.
+interface. Changes limited to `download_limit`, `upload_limit`,
+`file_priorities`, or `tracker_tiers` (once metadata is resolved) take effect
+live without restarting the torrent and are saved across daemon restarts.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -265,5 +266,5 @@ and nonempty unversioned catalogs are rejected. See
 
 Keep the state directory: it contains the authority to reopen partial downloads.
 If you choose a fresh `state_dir`, re-add torrents. Complete payload can be
-adopted from the original download directory; partial files are not adopted into
-a fresh catalog.
+adopted automatically from the original download directory; partial files are
+not adopted into a fresh catalog unless you opt in with `--adopt-partial`.

@@ -25,6 +25,23 @@ jobs:
       - name: Build
         run: cargo build --workspace --locked
 
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Update stable Rust
+        run: rustup update stable --no-self-update
+      - name: Install lint component
+        run: rustup component add clippy
+      - name: Check engine without the daemon
+        run: cargo check --locked --no-default-features --test protocol --test engine
+      - name: Lints
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --workspace --locked
+
   macos:
     runs-on: macos-latest
     steps:

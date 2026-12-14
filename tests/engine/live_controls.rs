@@ -5,12 +5,12 @@ use crate::{
 use sha1::{Digest, Sha1};
 use spill::{
     engine::{
-        Destination, FilePriority, Limits, NetworkOptions, PeerEncryption, Persistence,
+        Destination, FilePriority, Limits, NetworkOptions, PeerEncryption, Persistence, Profile,
         RecoveryState, RunPolicy, Session, TorrentOptions, TorrentSettings, TorrentSource,
         provisioning::DestinationBinding,
         selection::{file_verified_bytes, file_verified_bytes_from_map},
     },
-    protocol::{bencode::Limits as BencodeLimits, metainfo::Metainfo},
+    protocol::{bencode::Limits as BencodeLimits, magnet::Magnet, metainfo::Metainfo},
 };
 use std::{
     sync::{
@@ -1224,4 +1224,237 @@ async fn removing_and_readding_tracker_serializes_stopped_before_started() {
     })
     .await
     .expect("removing and re-adding tracker serializes stopped before started");
+}
+
+#[tokio::test]
+async fn metadata_resolves_past_three_held_dials_and_releases_permits() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let seed_root = Temp::new();
+        let payload = vec![0x5Au8; 32 * 1024];
+        std::fs::write(seed_root.0.join("blob"), &payload).unwrap();
+        let bytes = seed_metainfo("blob", &payload, None);
+        let meta = spill::engine::parse_owned(&bytes).unwrap();
+
+        let seeder = Session::bind(
+            NetworkOptions {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                allow_local_network: true,
+                utp: true,
+                ..Default::default()
+            },
+            Limits::default(),
+        )
+        .await
+        .unwrap();
+        let mut seed_opts = TorrentOptions::new(
+            TorrentSource::Metainfo(meta.clone()),
+            Destination::Adopt(seed_root.0.clone()),
+        );
+        seed_opts.settings = TorrentSettings {
+            trackers: false,
+            dht: false,
+            pex: false,
+            web_seeds: false,
+            ..Default::default()
+        };
+        let seed_handle = seeder.admit(seed_opts).unwrap();
+        seed_handle.wait_complete().await.unwrap();
+
+        // Three silent UDP sockets hold uTP dials in flight for the full 3s uTP timeout.
+        let mut held_sockets = Vec::new();
+        let mut contacts = Vec::new();
+        for _ in 0..3 {
+            let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            contacts.push(udp.local_addr().unwrap());
+            held_sockets.push(udp);
+        }
+        contacts.push(seeder.local_addr());
+        let (tracker_url, tracker_task) = crate::metadata_peer::tracker(&contacts).await;
+
+        let inspector = Session::bind(
+            NetworkOptions {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                allow_local_network: true,
+                utp: true,
+                ..Default::default()
+            },
+            Limits::default(),
+        )
+        .await
+        .unwrap();
+        let magnet = Magnet::parse(
+            &format!(
+                "magnet:?xt=urn:btih:{}&tr={tracker_url}",
+                meta.info_hash().v1().unwrap()
+            ),
+            Default::default(),
+        )
+        .unwrap();
+        let handle = inspector
+            .inspect(
+                magnet,
+                Profile::default(),
+                TorrentSettings {
+                    dht: false,
+                    pex: false,
+                    web_seeds: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Must resolve well before the 3s uTP timeout on the three held dials expires.
+        let resolved = tokio::time::timeout(Duration::from_millis(2000), handle.wait_metadata())
+            .await
+            .expect("metadata must dial past three held dials without waiting for 3s uTP timeouts")
+            .unwrap();
+        assert_eq!(resolved.info_hash(), meta.info_hash());
+        assert!(handle.outcome().await.cleanup_complete);
+        assert_eq!(
+            inspector.network_status().await.pending_dials,
+            0,
+            "all pending dial permits must be returned after cleanup"
+        );
+
+        drop(held_sockets);
+        tracker_task.abort();
+        inspector.shutdown().await.unwrap();
+        seeder.shutdown().await.unwrap();
+    })
+    .await
+    .expect("metadata resolves past three held dials and releases permits");
+}
+
+#[tokio::test]
+async fn metadata_disconnects_silent_post_handshake_peers_after_advertisement_deadline() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let seed_root = Temp::new();
+        let payload = vec![0x33u8; 16 * 1024];
+        std::fs::write(seed_root.0.join("sample"), &payload).unwrap();
+        let bytes = seed_metainfo("sample", &payload, None);
+        let meta = spill::engine::parse_owned(&bytes).unwrap();
+        let key = meta.info_hash().wire_key();
+
+        let seeder = Session::bind(
+            NetworkOptions {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                allow_local_network: true,
+                utp: false,
+                peer_encryption: PeerEncryption::Allowed,
+                ..Default::default()
+            },
+            Limits::default(),
+        )
+        .await
+        .unwrap();
+        let mut seed_opts = TorrentOptions::new(
+            TorrentSource::Metainfo(meta.clone()),
+            Destination::Adopt(seed_root.0.clone()),
+        );
+        seed_opts.settings = TorrentSettings {
+            trackers: false,
+            dht: false,
+            pex: false,
+            web_seeds: false,
+            ..Default::default()
+        };
+        let seed_handle = seeder.admit(seed_opts).unwrap();
+        seed_handle.wait_complete().await.unwrap();
+
+        // Three silent peers complete the BitTorrent handshake with extensions enabled,
+        // send unrelated Choke frames periodically, and never advertise ut_metadata.
+        let (accepted_tx, mut accepted_rx) = mpsc::unbounded_channel();
+        let mut silent_addrs = Vec::new();
+        let mut silent_tasks = Vec::new();
+        for idx in 0u8..3 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            silent_addrs.push(listener.local_addr().unwrap());
+            let tx = accepted_tx.clone();
+            silent_tasks.push(tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                raw::accept(&mut socket, key, 80 + idx).await;
+                let _ = tx.send(idx);
+                // Keep sending unrelated Choke frames every 2s to prove they do not
+                // reset the 10s advertisement deadline.
+                let mut ticker = tokio::time::interval(Duration::from_secs(2));
+                loop {
+                    ticker.tick().await;
+                    let frame = [0, 0, 0, 1, 0];
+                    if socket.write_all(&frame).await.is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+
+        let dl_root = Temp::new();
+        let leecher = Session::bind(
+            NetworkOptions {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                allow_local_network: true,
+                utp: false,
+                peer_encryption: PeerEncryption::Allowed,
+                ..Default::default()
+            },
+            Limits::default(),
+        )
+        .await
+        .unwrap();
+        let magnet = Magnet::parse(
+            &format!("magnet:?xt=urn:btih:{}", meta.info_hash().v1().unwrap()),
+            Default::default(),
+        )
+        .unwrap();
+        let mut options = TorrentOptions::new(
+            TorrentSource::Magnet(magnet),
+            Destination::Open(dl_root.0.clone()),
+        );
+        options.run = RunPolicy::UntilComplete;
+        options.diagnostics = true;
+        options.initial_peers = silent_addrs;
+        options.settings = TorrentSettings {
+            trackers: false,
+            dht: false,
+            pex: false,
+            web_seeds: false,
+            ..Default::default()
+        };
+        let handle = leecher.admit(options).unwrap();
+
+        // Wait for all 3 silent peers to occupy the 3 metadata peer slots.
+        for _ in 0..3 {
+            accepted_rx.recv().await.unwrap();
+        }
+        // Now supply the real seeder; it can only attach once a silent peer times out at 10s.
+        handle.add_peers(&[seeder.local_addr()]).unwrap();
+
+        let started = tokio::time::Instant::now();
+        let resolved = tokio::time::timeout(Duration::from_secs(16), handle.wait_metadata())
+            .await
+            .expect("silent post-handshake peers must time out at 10s, well before 30s")
+            .unwrap();
+        assert_eq!(resolved.info_hash(), meta.info_hash());
+        assert!(
+            started.elapsed() >= Duration::from_secs(9),
+            "should have waited for the 10s advertisement deadline, elapsed={:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            handle
+                .snapshot()
+                .diagnostics
+                .and_then(|d| d.metadata_error.clone())
+                .as_deref(),
+            Some("metadata peer advertisement timeout")
+        );
+        handle.outcome().await.require_complete().unwrap();
+
+        for task in silent_tasks {
+            task.abort();
+        }
+        leecher.shutdown().await.unwrap();
+        seeder.shutdown().await.unwrap();
+    })
+    .await
+    .expect("silent post-handshake peers disconnect after 10s advertisement deadline");
 }

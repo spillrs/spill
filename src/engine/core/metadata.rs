@@ -147,8 +147,12 @@ impl Fetch {
     pub(super) fn has_peer(&self, id: ConnectionId) -> bool {
         self.attached.contains_key(&id) || self.peers.contains_key(&id)
     }
+    pub(super) fn has_peer_capacity(&self, max: usize) -> bool {
+        self.peers.len() + self.attached.len() < max.min(crate::engine::profile::METADATA_PEERS)
+    }
     pub(super) fn can_connect(&self, max: usize) -> bool {
-        self.peers.len() + self.attached.len() + self.dialing.len() < max.min(3)
+        self.has_peer_capacity(max)
+            && self.dialing.len() < max.min(crate::engine::profile::METADATA_DIALS)
     }
     pub(super) fn rejects_contact(&self, addr: SocketAddr) -> bool {
         self.dialing.contains(&addr)
@@ -171,7 +175,7 @@ impl Fetch {
                 if let Some(addr) = attachment.endpoint {
                     self.dialing.retain(|old| *old != addr);
                 }
-                if self.attached.len() + self.peers.len() >= profile.peers.min(3) {
+                if !self.has_peer_capacity(profile.peers) {
                     actions.push(Action::Disconnect { id });
                 } else {
                     self.attached.insert(id, attachment);
@@ -191,9 +195,11 @@ impl Fetch {
                     Some("metadata peer was not admitted")
                 } else if !identity.wire_keys().any(|key| key == handshake.info_hash) {
                     Some("metadata handshake info hash mismatch")
-                } else if handshake.reserved[5] & 0x10 == 0 {
+                } else if !(v2 && self.info.is_some()) && handshake.reserved[5] & 0x10 == 0 {
                     Some("metadata peer does not support extensions")
-                } else if self.peers.len() >= profile.peers.min(3) {
+                } else if self.peers.len()
+                    >= profile.peers.min(crate::engine::profile::METADATA_PEERS)
+                {
                     Some("metadata peer limit reached")
                 } else {
                     None
@@ -216,17 +222,25 @@ impl Fetch {
                         next_piece: 0,
                         pending: VecDeque::new(),
                         capacity: 0,
-                        deadline: now + crate::engine::profile::REQUEST_TIMEOUT,
+                        deadline: now + crate::engine::profile::METADATA_ADVERTISE_TIMEOUT,
                     };
                     if peer.handshake.reserved[7] & 4 != 0 {
                         peer.queue(Message::HaveNone)?;
                     }
-                    let hello =
-                        extensions::handshake(None, Some(listen_port), false, false, false, false)?;
-                    peer.queue(Message::Extended {
-                        id: 0,
-                        payload: &hello,
-                    })?;
+                    if peer.handshake.reserved[5] & 0x10 != 0 {
+                        let hello = extensions::handshake(
+                            None,
+                            Some(listen_port),
+                            false,
+                            false,
+                            false,
+                            false,
+                        )?;
+                        peer.queue(Message::Extended {
+                            id: 0,
+                            payload: &hello,
+                        })?;
+                    }
                     self.peers.insert(id, peer);
                 }
             }
@@ -306,7 +320,14 @@ impl Fetch {
         let cap = (crate::engine::profile::MAX_META - 8) as u32;
         self.peers.retain(|&id, peer| {
             if now >= peer.deadline && (self.info.is_none() || peer.hashes.is_some()) {
-                self.error = Some("metadata peer request timeout".into());
+                self.error = Some(
+                    if peer.requested.is_none() && peer.hashes.is_none() {
+                        "metadata peer advertisement timeout"
+                    } else {
+                        "metadata peer request timeout"
+                    }
+                    .into(),
+                );
                 actions.push(Action::Disconnect { id });
                 false
             } else {

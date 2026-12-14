@@ -768,6 +768,11 @@ impl Torrent {
     pub(in crate::engine) fn set_identity(&mut self, peer_id: [u8; 20]) {
         self.own_peer_id = Some(peer_id);
     }
+    pub(in crate::engine) fn has_metadata_peer_capacity(&self) -> bool {
+        self.metadata
+            .as_ref()
+            .is_none_or(|fetch| fetch.has_peer_capacity(self.limits.peers))
+    }
     pub(in crate::engine) fn can_connect(&self) -> bool {
         self.metadata.as_ref().map_or_else(
             || {

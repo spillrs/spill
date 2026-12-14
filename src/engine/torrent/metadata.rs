@@ -288,7 +288,11 @@ impl crate::engine::torrent::Network {
                             contacts.dial_completed(event.address,event.transport(),event.utp_failed);
                             match event.result {
                                 Ok(socket)=>{
-                                    if let Some(outcome) = super::admission::attach_peer(progress, socket, crate::engine::peer_io::Role::Outbound(key, event.methods, event.address), shell, source, options.log_peer_endpoints, None)? {
+                                    if !shell.has_metadata_peer_capacity() {
+                                        drop(socket);
+                                        contacts.negotiated(event.address, crate::engine::session::dial::NegotiationOutcome::Deferred);
+                                        shell.connect_failed(event.address, false)?;
+                                    } else if let Some(outcome) = super::admission::attach_peer(progress, socket, crate::engine::peer_io::Role::Outbound(key, event.methods, event.address), shell, source, options.log_peer_endpoints, None)? {
                                         contacts.negotiated(event.address, outcome);
                                         shell.connect_failed(event.address, false)?;
                                     }
@@ -301,6 +305,9 @@ impl crate::engine::torrent::Network {
                         }
                     }
                     Some(socket)=self.sockets.recv()=>{
+                        if !shell.has_metadata_peer_capacity() {
+                            continue;
+                        }
                         let (socket, prepared) = match socket.into_stream() {
                             Ok(inbound) => inbound,
                             Err(error) => { tracing::trace!(%error, "metadata_peer_register_failed"); continue; }

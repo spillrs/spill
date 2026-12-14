@@ -199,12 +199,7 @@ impl PayloadPaths {
                 } else if both {
                     check_file(&file, entry.length())?;
                     let partial = partial_name(path);
-                    let other = filesystem::read_only_file(&parent, &partial, false)?;
-                    if file_id(&file)? != file_id(&other)? {
-                        return Err(invalid(
-                            "final and partial payload names refer to different files",
-                        ));
-                    }
+                    require_matching_partial(&parent, &partial, &file)?;
                     filesystem::remove_file(&parent, &partial)?;
                 } else if !create
                     && entry.length() > 0
@@ -400,35 +395,53 @@ impl PayloadPaths {
         #[cfg(windows)]
         super::windows_names::check_root(payload, self.paths.iter().map(|path| text(path)))?;
         let mut leases = Vec::new();
+        let mut directories = BTreeSet::new();
         // Validate all surviving payloads before any deletion. Missing parents
         // are permitted only for interrupted cleanup; symlinks are never followed.
         for path in &self.paths {
-            if let Some(parent) = optional_parent(payload, path)? {
-                let (final_exists, partial_exists) = names(&parent, path)?;
-                let Some(name) = stored_name(path, final_exists, partial_exists)? else {
-                    continue;
-                };
-                match filesystem::read_only_file(&parent, &name, false) {
-                    Ok(file) => leases.push(Lease::exclusive(file)?),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
-            }
-        }
-        let mut directories = BTreeSet::new();
-        for path in &self.paths {
-            if let Some(parent) = optional_parent(payload, path)? {
-                let (final_exists, partial_exists) = names(&parent, path)?;
-                if let Some(name) = stored_name(path, final_exists, partial_exists)? {
-                    filesystem::remove_file(&parent, &name)?;
-                }
-            }
             for (index, &byte) in path.iter().enumerate() {
                 if byte == b'/' {
                     directories.insert(&path[..index]);
                 }
             }
+            if let Some(parent) = optional_parent(payload, path)? {
+                let (final_exists, partial_exists) = names(&parent, path)?;
+                let both = cfg!(windows) && final_exists && partial_exists;
+                let name = if both {
+                    filename(path).to_owned()
+                } else if let Some(name) = stored_name(path, final_exists, partial_exists)? {
+                    name
+                } else {
+                    continue;
+                };
+                match filesystem::read_only_file(&parent, &name, false) {
+                    Ok(file) => {
+                        let lease = Lease::exclusive(file)?;
+                        let partial = if both {
+                            let partial = partial_name(path);
+                            require_matching_partial(&parent, &partial, &lease)?;
+                            Some(partial)
+                        } else {
+                            None
+                        };
+                        leases.push((path, name, partial, lease));
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
         }
+        for (path, name, partial, lease) in &leases {
+            if let Some(parent) = optional_parent(payload, path)? {
+                if let Some(partial) = partial {
+                    require_matching_partial(&parent, partial, lease)?;
+                    filesystem::remove_file(&parent, partial)?;
+                }
+                filesystem::remove_file(&parent, name)?;
+            }
+        }
+        // NTFS can defer deletion until the last handle closes.
+        drop(leases);
         // Lexicographic reverse order visits descendants before their parents.
         for path in directories.into_iter().rev() {
             if let Some(parent) = optional_parent(payload, path)? {
@@ -437,6 +450,15 @@ impl PayloadPaths {
         }
         Ok(())
     }
+}
+fn require_matching_partial(parent: &File, partial: &str, final_file: &File) -> io::Result<()> {
+    let other = filesystem::read_only_file(parent, partial, false)?;
+    if file_id(final_file)? != file_id(&other)? {
+        return Err(invalid(
+            "final and partial payload names refer to different files",
+        ));
+    }
+    Ok(())
 }
 fn partial_name(path: &[u8]) -> String {
     format!("{}.part", filename(path))

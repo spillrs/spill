@@ -50,6 +50,7 @@ daemon = [
     "dep:axum",
     "dep:tracing-subscriber",
     "tokio/signal",
+    "rustix/process",
     "dep:clack-private-fs",
     "dep:interprocess",
     "dep:widestring",
@@ -113,7 +114,7 @@ libc = "0.2"
 # std/socket2 lack safe interface enumeration and per-datagram IPv6 source selection.
 nix = { version = "0.31", default-features = false, features = ["net", "uio"] }
 # Safe descriptor-relative filesystem operations, advisory locks and daemon limits.
-rustix = { version = "1.1", features = ["fs", "process"] }
+rustix = { version = "1.1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 # std cannot open and pin a child directory relative to a held root.
@@ -132,6 +133,7 @@ winapi-util = "0.1.11"
 clack-private-fs = { version = "1.0.0", optional = true }
 # Tokio's safe API cannot attach a DACL when creating the first pipe instance.
 interprocess = { version = "2.4.11", features = ["tokio"], optional = true }
+# interprocess takes a NUL-terminated UTF-16 security descriptor string.
 widestring = { version = "1.0.2", optional = true }
 # Read the connected pipe's owner and the server process token before sending requests.
 win-authorization-sys = { version = "0.1.0", optional = true }

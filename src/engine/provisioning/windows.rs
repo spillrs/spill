@@ -86,10 +86,10 @@ pub(super) fn publish(
     final_name: &str,
     payload: &File,
 ) -> io::Result<()> {
-    // Pin the leased object until its final name has been published.
+    // Metadata-only access does not enforce delete sharing on NTFS.
     let pin = winx::file::reopen_file(
         payload.as_handle(),
-        AccessMode::FILE_READ_ATTRIBUTES,
+        AccessMode::FILE_READ_DATA,
         ShareMode::FILE_SHARE_READ | ShareMode::FILE_SHARE_WRITE,
         Flags::empty(),
     )?;
@@ -101,6 +101,7 @@ pub(super) fn publish(
     }
     let parent_handle = handle(parent);
     at::hard_link_at(parent_handle, partial, parent_handle, final_name)?;
+    drop(candidate);
     drop(pin);
     remove_file(parent, partial)
 }

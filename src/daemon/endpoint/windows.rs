@@ -17,7 +17,9 @@ use std::{
     time::Duration,
 };
 use widestring::U16CString;
-use win_authorization_sys::{ObjectType, SecurityInformation, get_security_info};
+use win_authorization_sys::{
+    ObjectType, SecurityDescriptor as OwnerDescriptor, SecurityInformation, get_security_info,
+};
 use windows_token::{Sid, Token};
 
 const TOKEN_QUERY: u32 = 0x0008;
@@ -132,7 +134,11 @@ pub(crate) async fn connect(instance: &Path) -> io::Result<PipeStream<Bytes, Byt
             "control pipe server is not owned by the current Windows user",
         )
     };
-    if owner.to_string_lossy() != format!("O:{}", user.to_display_string()) {
+    // Windows renders some well-known SIDs as aliases, including the built-in Administrator.
+    let expected = OwnerDescriptor::from_sddl(&format!("O:{}", user.to_display_string()).into())
+        .and_then(|descriptor| descriptor.to_sddl(SecurityInformation::OWNER))
+        .map_err(io::Error::other)?;
+    if owner != expected {
         return Err(foreign());
     }
     let stream = PipeStream::try_from(OwnedHandle::from(file)).map_err(io::Error::from)?;

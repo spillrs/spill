@@ -42,6 +42,7 @@ async fn writable_recovery_reconciles_only_matching_hard_links_and_cleans_up() {
             .to_string()
             .contains("different files")
     );
+    assert!(provisioning::remove(&root.0, &saved.binding).is_err());
     assert_eq!(fs::read(&partial).unwrap(), b"content");
     assert_eq!(fs::read(&final_path).unwrap(), b"content");
     fs::remove_file(&final_path).unwrap();
@@ -57,6 +58,7 @@ async fn writable_recovery_reconciles_only_matching_hard_links_and_cleans_up() {
     assert!(admit(recover()).outcome().await.full_complete);
     assert!(!partial.exists());
     provisioning::verify(&root.0, &meta).unwrap();
+    fs::hard_link(&final_path, &partial).unwrap();
     provisioning::remove(&root.0, &saved.binding).unwrap();
     assert!(!root.0.join("tree").exists());
     assert_eq!(fs::read(root.0.join("unrelated")).unwrap(), b"keep");

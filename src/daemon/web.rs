@@ -1,4 +1,4 @@
-//! Loopback-only web frontend using the same dispatcher as the Unix socket.
+//! Loopback-only web frontend using the daemon control dispatcher.
 use crate::control::{Control, Request, Response};
 use axum::{
     Json, Router,

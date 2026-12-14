@@ -243,11 +243,13 @@ All destinations require an existing root directory:
 | `Recover` | Reopen a previous execution using its recorded destination binding and checkpoints. |
 | `Remote` | Store verified pieces as S3 objects with external checkpoint persistence. |
 
-The Windows engine port targets local NTFS. Each writable destination is
+The Windows engine targets local NTFS. Filesystems such as FAT32 and exFAT
+lack hard links and can fail when publishing a completed download. Each writable destination is
 limited to 1 GiB of data files, including files that recovery may recreate.
 Read-only adoption and verification are not subject to that size limit. Payload
-reparse points (including junctions and file symlinks), reserved names, case and
-short-name aliases, and paths beyond the ordinary Win32 length limit are rejected.
+reparse points (including junctions, file symlinks, and cloud placeholders),
+reserved names, case and short-name aliases, and paths beyond the ordinary Win32
+length limit are rejected.
 The length check includes the destination root and the `.part` suffix.
 
 spill never overwrites files it has no recorded authority to write.

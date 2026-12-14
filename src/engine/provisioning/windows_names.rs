@@ -76,7 +76,11 @@ pub(super) fn compare(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
     compare_string_ordinal(a, b, Case::Insensitive).expect("bounded UTF-16 paths")
 }
 
-pub(super) fn check_root<'a>(root: &File, paths: impl Iterator<Item = &'a str>) -> io::Result<()> {
+pub(super) fn check_root<'a>(
+    root: &File,
+    paths: impl Iterator<Item = &'a str>,
+    writable: bool,
+) -> io::Result<()> {
     let resolved = winx::file::get_file_path(root)?;
     let Some(Component::Prefix(prefix)) = resolved.components().next() else {
         return Err(super::invalid("expected a local Windows destination drive"));
@@ -91,8 +95,9 @@ pub(super) fn check_root<'a>(root: &File, paths: impl Iterator<Item = &'a str>) 
         .encode_wide()
         .fold((0, 0), |(_, n), unit| (unit, n + 1));
     let root_len = length - prefix_len + usize::from(last != b'\\' as u16);
+    let suffix_len = if writable { ".part".len() } else { 0 };
     for path in paths {
-        if root_len + path.encode_utf16().count() + ".part".len() > MAX_PATH {
+        if root_len + path.encode_utf16().count() + suffix_len > MAX_PATH {
             return Err(path_error(
                 path,
                 "destination and payload exceed the Win32 path limit",

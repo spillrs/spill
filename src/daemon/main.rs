@@ -187,10 +187,12 @@ fn main() -> ExitCode {
 
 pub(crate) fn resolve_path(path: &std::path::Path) -> io::Result<std::path::PathBuf> {
     if path.is_absolute() {
-        Ok(path.to_path_buf())
-    } else {
-        Ok(std::env::current_dir()?.join(path))
+        return Ok(path.to_path_buf());
     }
+    #[cfg(windows)]
+    return std::path::absolute(path);
+    #[cfg(unix)]
+    Ok(std::env::current_dir()?.join(path))
 }
 
 fn load_config(

@@ -24,6 +24,16 @@ listen = "127.0.0.1:0"
             r#"watch_dir = 'C:\watch'"#,
             "watch_dir is not supported on Windows",
         ),
+        #[cfg(windows)]
+        (
+            "port_mapping = true",
+            "port mapping is not supported on Windows",
+        ),
+        #[cfg(windows)]
+        (
+            r#"port_mapping_gateway = "127.0.0.1""#,
+            "port mapping is not supported on Windows",
+        ),
         (
             "active_downloads = 0\nactive_seeds = 0",
             "nonzero active cap",

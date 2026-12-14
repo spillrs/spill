@@ -94,7 +94,6 @@ impl Listener {
 }
 
 pub(crate) async fn connect(instance: &Path) -> io::Result<PipeStream<Bytes, Bytes>> {
-    validate(instance)?;
     let user = current_user()?;
     let name = pipe_name(instance, &user);
     const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;

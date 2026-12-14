@@ -1140,6 +1140,8 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
                 .map(PathBuf::from)
         })
         .unwrap_or_else(config::socket);
+    #[cfg(windows)]
+    crate::endpoint::validate(&socket).map_err(|error| Error::Usage(error.to_string()))?;
     match command {
         Operation::Add {
             sources,

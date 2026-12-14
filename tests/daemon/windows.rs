@@ -5,6 +5,57 @@ use std::{fs, time::Duration};
 use tokio::process::Command;
 
 #[tokio::test]
+async fn windows_cli_validates_socket_service_and_drive_relative_flags() {
+    for (args, code, message) in [
+        (
+            ["--socket", r"C:\spill.sock", "health"].as_slice(),
+            2,
+            "instance name",
+        ),
+        (
+            ["service", "print"].as_slice(),
+            1,
+            "not supported on Windows",
+        ),
+    ] {
+        let output = Command::new(BIN).args(args).output().await.unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{output:?}"
+        );
+    }
+
+    let root = Temp::new();
+    fs::create_dir_all(&root.0).unwrap();
+    let resolved = fs::canonicalize(&root.0).unwrap();
+    let Some(std::path::Component::Prefix(prefix)) = resolved.components().next() else {
+        panic!("expected a local drive: {resolved:?}");
+    };
+    let std::path::Prefix::VerbatimDisk(drive) = prefix.kind() else {
+        panic!("expected a local drive: {resolved:?}");
+    };
+    let output = Command::new(BIN)
+        .current_dir(&root.0)
+        .args([
+            "--json",
+            "serve",
+            "--check",
+            "--state-dir",
+            &format!("{}:state", char::from(drive)),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let config: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        std::path::Path::new(config["state_dir"].as_str().unwrap()),
+        root.0.join("state")
+    );
+}
+
+#[tokio::test]
 async fn windows_daemon_rejects_duplicate_state_and_control_instances() {
     let root = Temp::new();
     let other = Temp::new();

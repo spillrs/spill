@@ -104,6 +104,12 @@ async fn file_selection_fetches_boundary_bytes_but_not_skipped_pieces() {
             "no wholly skipped pieces should be fetched"
         );
     }
+    daemon.stop().await;
+    let log = root.0.join("state/debug.log");
+    let log_offset = std::fs::metadata(&log).unwrap().len() as usize;
+    let mut daemon = Daemon::start_config(&root.0).await;
+    let row = daemon.state(&id, "seeding").await;
+    assert_eq!(row["verified_bytes"], 4);
     // Expanding the selection must leave seeding and fetch the missing pieces.
     daemon
         .call(json!({"op":"set","id":id,"values":{
@@ -121,6 +127,10 @@ async fn file_selection_fetches_boundary_bytes_but_not_skipped_pieces() {
         b"ijkl"
     );
     daemon.stop().await;
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(log[log_offset..].lines().any(|line| {
+        line.contains("storage_recovered") && line.contains("rechecked_pieces=0 trusted_pieces=1")
+    }));
 }
 
 #[tokio::test]

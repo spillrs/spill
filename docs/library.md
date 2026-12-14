@@ -250,7 +250,8 @@ Read-only adoption and verification are not subject to that size limit. Payload
 reparse points (including junctions, file symlinks, and cloud placeholders),
 reserved names, case and short-name aliases, and paths beyond the ordinary Win32
 length limit are rejected.
-The length check includes the destination root and the `.part` suffix.
+The length check includes the destination root and, for writable payloads,
+reserves room for the `.part` suffix.
 
 spill never overwrites files it has no recorded authority to write.
 Resume records bind the format, full torrent identity and pending/full layer

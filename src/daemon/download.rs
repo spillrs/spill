@@ -19,7 +19,7 @@ pub struct Arguments {
     /// Adopt an existing partial directory in place, verifying matching pieces and downloading missing ones.
     #[arg(long)]
     adopt_partial: bool,
-    /// Allow connecting to peers or trackers on private/loopback networks and enable LSD.
+    /// Allow private/loopback peers and trackers, and enable local discovery on Unix.
     #[arg(long)]
     allow_local_network: bool,
     /// Disable automatic NAT-PMP / UPnP port mapping.

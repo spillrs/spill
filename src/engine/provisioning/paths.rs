@@ -135,7 +135,7 @@ impl PayloadPaths {
         Ok(Self { paths })
     }
     #[cfg(windows)]
-    fn check_root(&self, root: &File, layout: &Layout<'_>) -> io::Result<()> {
+    fn check_root(&self, root: &File, layout: &Layout<'_>, writable: bool) -> io::Result<()> {
         super::windows_names::check_root(
             root,
             self.paths
@@ -143,6 +143,7 @@ impl PayloadPaths {
                 .zip(layout.files())
                 .filter(|(_, file)| file.kind() == FileKind::Data)
                 .map(|(path, _)| text(path)),
+            writable,
         )
     }
     pub(super) fn files_at(
@@ -153,7 +154,7 @@ impl PayloadPaths {
     ) -> io::Result<Vec<Option<Lease>>> {
         #[cfg(windows)]
         if !create {
-            self.check_root(payload, layout)?;
+            self.check_root(payload, layout, true)?;
         }
         let mut files = Vec::with_capacity(self.paths.len());
         let mut seen = BTreeSet::new();
@@ -229,7 +230,7 @@ impl PayloadPaths {
         layout: &Layout<'_>,
     ) -> io::Result<PartialLeases> {
         #[cfg(windows)]
-        self.check_root(root, layout)?;
+        self.check_root(root, layout, true)?;
         let mut leased = Vec::with_capacity(self.paths.len());
         let mut seen = BTreeSet::new();
         for (path, entry) in self.paths.iter().zip(layout.files()) {
@@ -319,7 +320,7 @@ impl PayloadPaths {
         layout: &Layout<'_>,
     ) -> io::Result<()> {
         #[cfg(windows)]
-        self.check_root(root, layout)?;
+        self.check_root(root, layout, true)?;
         for (path, file) in self.paths.iter().zip(layout.files()) {
             if file.kind() == FileKind::Padding {
                 continue;
@@ -344,7 +345,7 @@ impl PayloadPaths {
         layout: &Layout<'_>,
     ) -> io::Result<Option<Vec<Option<File>>>> {
         #[cfg(windows)]
-        self.check_root(root, layout)?;
+        self.check_root(root, layout, false)?;
         let mut files = Vec::with_capacity(self.paths.len());
         for (path, entry) in self.paths.iter().zip(layout.files()) {
             if entry.kind() != FileKind::Data {
@@ -393,7 +394,7 @@ impl PayloadPaths {
     }
     pub(in crate::engine) fn remove_at(&self, payload: &File) -> io::Result<()> {
         #[cfg(windows)]
-        super::windows_names::check_root(payload, self.paths.iter().map(|path| text(path)))?;
+        super::windows_names::check_root(payload, self.paths.iter().map(|path| text(path)), true)?;
         let mut leases = Vec::new();
         let mut directories = BTreeSet::new();
         // Validate all surviving payloads before any deletion. Missing parents

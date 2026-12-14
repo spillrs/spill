@@ -155,5 +155,24 @@ async fn invalid_windows_destinations_fail_before_reserving_paths() {
         assert!(handle.recovery().is_none());
         assert!(fs::read_dir(&destination).unwrap().next().is_none());
     }
+    let resolved = fs::canonicalize(&destination).unwrap();
+    let resolved = resolved.to_str().unwrap().strip_prefix(r"\\?\").unwrap();
+    let name = "x".repeat(258 - resolved.encode_utf16().count());
+    fs::write(destination.join(&name), b"x").unwrap();
+    let meta = parse_owned(&seed_metainfo(&name, b"x", None)).unwrap();
+    provisioning::verify(&destination, &meta).unwrap();
+    let mut options = TorrentOptions::new(
+        TorrentSource::Metainfo(meta),
+        Destination::Adopt(destination),
+    );
+    options.run = RunPolicy::Recheck;
+    assert!(
+        session
+            .admit(options)
+            .unwrap()
+            .outcome()
+            .await
+            .full_complete
+    );
     session.shutdown().await.unwrap();
 }

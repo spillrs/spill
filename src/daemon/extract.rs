@@ -7,7 +7,7 @@ use spill::engine::{
 };
 use std::{
     io::{self, IsTerminal, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -47,11 +47,11 @@ pub async fn run(args: &Arguments, json: bool) -> io::Result<()> {
         None => None,
     };
     let catalog_path = match (&args.catalog, &loaded_config) {
-        (Some(path), _) => resolve_path(path)?,
+        (Some(path), _) => crate::resolve_path(path)?,
         (None, Some(config)) => config.state_dir.join("catalog.sqlite"),
         (None, None) => Config::default().state_dir.join("catalog.sqlite"),
     };
-    let output_dir = resolve_path(&args.output)?;
+    let output_dir = crate::resolve_path(&args.output)?;
     let connection = Connection::open_with_flags(&catalog_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| {
         io::Error::other(format!(
@@ -112,7 +112,11 @@ pub async fn run(args: &Arguments, json: bool) -> io::Result<()> {
             let endpoint = header.binding.endpoint.parse().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid saved S3 endpoint")
             })?;
-            let ca = args.ca_bundle.as_deref().map(resolve_path).transpose()?;
+            let ca = args
+                .ca_bundle
+                .as_deref()
+                .map(crate::resolve_path)
+                .transpose()?;
             let storage = crate::remote_storage::open_client(
                 endpoint,
                 region,
@@ -226,14 +230,6 @@ fn load_header(c: &Connection, id: &str) -> io::Result<Option<RemoteHeader>> {
         })
     })
     .transpose()
-}
-
-fn resolve_path(path: &Path) -> io::Result<PathBuf> {
-    if path.is_absolute() {
-        Ok(path.to_path_buf())
-    } else {
-        Ok(std::env::current_dir()?.join(path))
-    }
 }
 
 fn find_torrent(c: &Connection, query: &str) -> io::Result<(String, Option<Vec<u8>>, bool)> {

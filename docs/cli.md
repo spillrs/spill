@@ -28,7 +28,9 @@ for filters.
 `spill inspect`, and `spill verify` work without a running daemon. Windows
 runs the daemon in the foreground only: `spill service` is unsupported there.
 Stop with `spill shutdown`, Ctrl-C or Ctrl-Break. Closing the console is
-best effort; use `spill shutdown` to wait for a clean stop.
+best effort; use `spill shutdown` to wait for a clean stop. `spill download`
+accepts `--no-port-mapping` on Windows for portable scripts; router mapping is
+already disabled.
 
 Client commands use a Unix socket or a local Windows named pipe. Without `--socket`
 (or the `SPILL_SOCKET` environment variable), client commands use:
@@ -37,8 +39,9 @@ Client commands use a Unix socket or a local Windows named pipe. Without `--sock
   `~/.local/state/spill/spill.sock`.
 - macOS: `~/Library/Application Support/spill/spill.sock`.
 - Windows: the `default` instance. `--socket NAME` and `SPILL_SOCKET` take the
-  configured instance name, not a pipe path. The pipe is restricted to the
-  current Windows user, and the CLI verifies its owner before sending requests.
+  configured instance name, not a pipe path. Invalid names exit with usage
+  code 2. The pipe is restricted to the current Windows user, and the CLI
+  verifies its owner before sending requests.
 
 Pass `--socket` (or export `SPILL_SOCKET`) if your config sets a different
 `control_socket`. `--socket` is accepted for `spill serve` (overriding

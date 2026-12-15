@@ -33,11 +33,10 @@ pub(in crate::engine) struct Handle {
     pub(in crate::engine) lookup_queries: usize,
     pub(in crate::engine) max_peers: usize,
 }
-const DEFAULT_ROUTERS: [&str; 4] = [
+const DEFAULT_ROUTERS: [&str; 3] = [
+    "dht.spill.rs:59177",
     "dht.libtorrent.org:25401",
     "dht.transmissionbt.com:6881",
-    "router.bittorrent.com:6881",
-    "router.utorrent.com:6881",
 ];
 const MAX_ROUTERS: usize = 16;
 

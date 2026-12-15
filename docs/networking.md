@@ -227,8 +227,8 @@ Initialization failures fail affected executions and are retained until the
 session is recreated (restart the daemon to retry).
 
 The library's one-shot `download()` permits DHT with `default_routers()`:
-`dht.libtorrent.org:25401`, `dht.transmissionbt.com:6881`,
-`router.bittorrent.com:6881` and `router.utorrent.com:6881`. Eligible executions
+`dht.spill.rs:59177`, `dht.libtorrent.org:25401` and
+`dht.transmissionbt.com:6881`. Eligible executions
 therefore perform router DNS lookups and UDP discovery. Reusable library sessions
 permit DHT only when their `NetworkOptions::dht` explicitly supplies capability.
 

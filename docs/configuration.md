@@ -46,7 +46,7 @@ Downloads default to `~/Downloads` on both platforms. If you override
 | `write_queue_bytes` | `16777216` (16 MiB) | Received data waiting to be written, per torrent, 16 KiB–1 GiB. Completed seeds cap their queue at 512 KiB. |
 | `active_downloads` | `8` | How many torrents may download at once, `0`–`64`. |
 | `active_seeds` | `256` | How many complete torrents may seed at once, `0`–`100000`. |
-| `dht_bootstrap` | four public routers | `host:port` or `[IPv6]:port` routers used to join the DHT, at most 16. Names resolve separately for each enabled address family. `[]` disables bootstrapping from routers (saved DHT nodes are still used); it does not disable the DHT. |
+| `dht_bootstrap` | three public routers | `host:port` or `[IPv6]:port` routers used to join the DHT, at most 16. Names resolve separately for each enabled address family. `[]` disables bootstrapping from routers (saved DHT nodes are still used); it does not disable the DHT. |
 
 Session caps are shared across torrents and apply in addition to nonzero
 per-torrent limits. See `spill --json health` for the effective caps. To
@@ -103,9 +103,8 @@ backups with [`spill export-catalog`](cli.md#catalog-backup-and-restore). See
 [Remote S3 storage](remote-storage.md) for provider examples, caching, and
 operational details.
 
-The default DHT routers are `dht.libtorrent.org:25401`,
-`dht.transmissionbt.com:6881`, `router.bittorrent.com:6881` and
-`router.utorrent.com:6881`.
+The default DHT routers are `dht.spill.rs:59177`, `dht.libtorrent.org:25401`
+and `dht.transmissionbt.com:6881`.
 
 ### Memory
 

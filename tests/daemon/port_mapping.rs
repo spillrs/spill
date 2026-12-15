@@ -1008,9 +1008,11 @@ async fn dual_stack_nat_pmp_hostname_http_trackers_match_connection_family() {
         }
     });
 
-    // Two HTTP trackers reached via the `localhost` hostname: one IPv6-only, one IPv4-only.
+    // Three HTTP trackers: IPv6-only via `localhost`, IPv4-only via `localhost`,
+    // and IPv4-only via an IPv4-mapped IPv6 literal (`[::ffff:127.0.0.1]`).
     let v6_listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
     let v4_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mapped_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let v6_url = format!(
         "http://localhost:{}/announce",
         v6_listener.local_addr().unwrap().port()
@@ -1019,8 +1021,13 @@ async fn dual_stack_nat_pmp_hostname_http_trackers_match_connection_family() {
         "http://localhost:{}/announce",
         v4_listener.local_addr().unwrap().port()
     );
+    let mapped_url = format!(
+        "http://[::ffff:127.0.0.1]:{}/announce",
+        mapped_listener.local_addr().unwrap().port()
+    );
     let (v6_tx, mut v6_rx) = tokio::sync::mpsc::unbounded_channel();
     let (v4_tx, mut v4_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (mapped_tx, mut mapped_rx) = tokio::sync::mpsc::unbounded_channel();
     let spawn_http_tracker =
         |listener: tokio::net::TcpListener, tx: tokio::sync::mpsc::UnboundedSender<u16>| {
             let app = Router::new().route(
@@ -1041,6 +1048,7 @@ async fn dual_stack_nat_pmp_hostname_http_trackers_match_connection_family() {
         };
     let v6_task = spawn_http_tracker(v6_listener, v6_tx);
     let v4_task = spawn_http_tracker(v4_listener, v4_tx);
+    let mapped_task = spawn_http_tracker(mapped_listener, mapped_tx);
 
     let mut daemon = Daemon::start(
         &root.0,
@@ -1072,10 +1080,11 @@ async fn dual_stack_nat_pmp_hostname_http_trackers_match_connection_family() {
 
     let base = seed_metainfo("x", b"abc", Some(&v6_url));
     let mut torrent_bytes = format!(
-        "d8:announce{}:{v6_url}13:announce-listll{}:{v6_url}el{}:{v4_url}ee4:info",
+        "d8:announce{}:{v6_url}13:announce-listll{}:{v6_url}el{}:{v4_url}el{}:{mapped_url}ee4:info",
         v6_url.len(),
         v6_url.len(),
         v4_url.len(),
+        mapped_url.len(),
     )
     .into_bytes();
     let info_pos = base
@@ -1105,9 +1114,18 @@ async fn dual_stack_nat_pmp_hostname_http_trackers_match_connection_family() {
             .unwrap(),
         external_port
     );
+    // IPv4-mapped IPv6 literal (`[::ffff:127.0.0.1]`) connects over IPv4 and gets external_port.
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), mapped_rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        external_port
+    );
 
     daemon.stop().await;
     responder.abort();
     v6_task.abort();
     v4_task.abort();
+    mapped_task.abort();
 }

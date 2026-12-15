@@ -44,7 +44,7 @@ fn http_client_with_family(
                 || !http_destination_allowed(url, allow_local_network)
                 || family.is_some_and(|ipv6| match url.host() {
                     Some(url::Host::Ipv4(_)) => ipv6,
-                    Some(url::Host::Ipv6(_)) => !ipv6,
+                    Some(url::Host::Ipv6(ip)) => ip.to_ipv4_mapped().is_none() != ipv6,
                     _ => false,
                 })
             {

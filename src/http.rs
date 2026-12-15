@@ -66,12 +66,12 @@ impl reqwest::dns::Resolve for Resolver {
                     .await??;
             let allowed: Vec<_> = addresses
                 .filter(|a| {
-                    source(*a, allow_local_network) && family.is_none_or(|ipv6| a.is_ipv6() == ipv6)
+                    source(*a, allow_local_network)
+                        && family.is_none_or(|ipv6| a.ip().to_canonical().is_ipv6() == ipv6)
                 })
-                .map(|mut address| {
+                .map(|address| {
                     // A nonzero DNS port overrides the URL's default HTTPS port.
-                    address.set_port(0);
-                    address
+                    SocketAddr::new(address.ip().to_canonical(), 0)
                 })
                 .collect();
             if allowed.is_empty() {

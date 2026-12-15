@@ -1016,7 +1016,7 @@ async fn http_announce(
 async fn http_candidate_families(url: &Url, allow_local_network: bool) -> io::Result<Vec<bool>> {
     match url.host() {
         Some(url::Host::Ipv4(_)) => Ok(vec![false]),
-        Some(url::Host::Ipv6(_)) => Ok(vec![true]),
+        Some(url::Host::Ipv6(ip)) => Ok(vec![ip.to_ipv4_mapped().is_none()]),
         Some(url::Host::Domain(host)) => {
             let port = url.port_or_known_default().ok_or_else(invalid)?;
             let addresses = timeout(
@@ -1054,6 +1054,12 @@ async fn http_send(
     client: &reqwest::Client,
 ) -> io::Result<reqwest::Response> {
     let mut url = base_url.clone();
+    if let Some(url::Host::Ipv6(ip)) = url.host()
+        && let Some(v4) = ip.to_ipv4_mapped()
+    {
+        url.set_ip_host(std::net::IpAddr::V4(v4))
+            .map_err(|_| invalid())?;
+    }
     let request = http::AnnounceRequest {
         info_hash: a.info_hash,
         peer_id: a.peer_id,

@@ -248,6 +248,25 @@ example with a reachable router). Link-local and scoped DHT endpoints are not
 supported. Outgoing DHT datagrams are limited to 1024 bytes, with at most 40
 peers per reply. Query rate limits group IPv6 sources by /64.
 
+#### Bootstrap routers and privacy
+
+Bootstrap routers are **lookup seeds only**, not BitTorrent trackers. They are
+never inserted into spill's routing table and never receive torrent info-hashes
+(`get_peers` or `announce_peer`). They only receive initial BEP 5 `find_node`
+queries (node ID and source IP/port for BEP 42 external-IP reflection) on a cold
+start or when fewer than 128 good routing-table contacts are known; warm
+restarts try saved contacts from the local catalog first.
+
+`dht.spill.rs:59177` is operated by the spill project strictly as a stateless
+dual-stack (IPv4 and IPv6) DHT bootstrap router: it **never logs, retains, or
+tracks PII** (no client IP addresses, node IDs, or queries are logged). It runs
+alongside two independently operated public routers
+(`dht.libtorrent.org:25401` and `dht.transmissionbt.com:6881`) so bootstrapping
+does not depend on any single operator. You can replace `dht_bootstrap` with
+your own routers or set `dht_bootstrap = []` in `spill.toml` to disable public
+bootstrap queries while keeping saved DHT nodes and peer-discovered DHT hints
+active.
+
 #### DHT security and public addresses
 
 spill includes the requester's observed IP and port in the top-level `ip` field

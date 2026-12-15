@@ -104,7 +104,9 @@ backups with [`spill export-catalog`](cli.md#catalog-backup-and-restore). See
 operational details.
 
 The default DHT routers are `dht.spill.rs:59177`, `dht.libtorrent.org:25401`
-and `dht.transmissionbt.com:6881`.
+and `dht.transmissionbt.com:6881`. Bootstrap routers are lookup seeds only
+(they never receive torrent info-hashes), and `dht.spill.rs:59177` never logs
+or retains PII; see [Bootstrap routers and privacy](networking.md#bootstrap-routers-and-privacy).
 
 ### Memory
 

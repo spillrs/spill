@@ -40,14 +40,14 @@ impl Torrent {
         limits: Profile,
         discovery_bytes: usize,
         bandwidth: bandwidth::Throttle,
-        listen_port: u16,
+        listen_ports: [u16; 2],
     ) -> io::Result<Self> {
         let mut torrent = Self::empty(
             now,
             limits,
             Picker::new(1, 1, 1, 1)?,
             bandwidth,
-            listen_port,
+            listen_ports,
         );
         torrent.metadata = Some(Fetch {
             hash,
@@ -83,7 +83,7 @@ impl Torrent {
             verified,
             seed,
             self.bandwidth.clone(),
-            self.listen_port,
+            self.listen_ports,
         )?;
         payload.own_peer_id = self.own_peer_id;
         payload.utp_enabled = self.utp_enabled;
@@ -124,7 +124,7 @@ impl Torrent {
             self.now,
             input,
             self.limits,
-            self.listen_port,
+            self.listen_ports,
             &mut self.actions,
         ) {
             Ok(resolved) => resolved,
@@ -167,7 +167,7 @@ impl Fetch {
         now: Instant,
         input: Input<'_>,
         profile: Profile,
-        listen_port: u16,
+        listen_ports: [u16; 2],
         actions: &mut Vec<Action>,
     ) -> io::Result<Option<OwnedMetainfo>> {
         match input {
@@ -228,6 +228,8 @@ impl Fetch {
                         peer.queue(Message::HaveNone)?;
                     }
                     if peer.handshake.reserved[5] & 0x10 != 0 {
+                        let listen_port = listen_ports
+                            [usize::from(peer.attachment.remote.is_some_and(|a| a.is_ipv6()))];
                         let hello = extensions::handshake(
                             None,
                             Some(listen_port),

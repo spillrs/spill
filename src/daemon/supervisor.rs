@@ -147,6 +147,61 @@ fn spawn_watcher(
 fn io_error(e: impl std::error::Error + Send + Sync + 'static) -> io::Error {
     io::Error::other(e)
 }
+fn ipv6_dual_stack_unavailable(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    match error.raw_os_error() {
+        #[cfg(unix)]
+        Some(
+            libc::EAFNOSUPPORT
+            | libc::EPROTONOSUPPORT
+            | libc::ENOPROTOOPT
+            | libc::EOPNOTSUPP
+            | libc::EPFNOSUPPORT,
+        ) => true,
+        #[cfg(windows)]
+        Some(10042 | 10043 | 10045 | 10046 | 10047 | 10049) => true,
+        _ => false,
+    }
+}
+pub(crate) async fn bind_session(
+    mut network: spill::engine::session::NetworkOptions,
+    limits: spill::engine::session::Limits,
+    allow_ipv4_fallback: bool,
+) -> io::Result<Session> {
+    match Session::bind(network.clone(), limits).await {
+        Ok(session) => Ok(session),
+        Err(error)
+            if allow_ipv4_fallback
+                && network.listen.is_ipv6()
+                && network.listen.ip().is_unspecified()
+                && (ipv6_dual_stack_unavailable(&error)
+                    || error.kind() == io::ErrorKind::AddrInUse) =>
+        {
+            let fallback = std::net::SocketAddr::from(([0, 0, 0, 0], network.listen.port()));
+            tracing::warn!(
+                requested = %network.listen,
+                fallback = %fallback,
+                %error,
+                "dual_stack_listen_unavailable_falling_back_to_ipv4"
+            );
+            network.listen = fallback;
+            Session::bind(network, limits)
+                .await
+                .map_err(|fallback_error| {
+                    io::Error::new(
+                        fallback_error.kind(),
+                        format!("{fallback}: {fallback_error}"),
+                    )
+                })
+        }
+        Err(error) => Err(error),
+    }
+}
 impl Supervisor {
     pub async fn new(
         config: Config,
@@ -173,7 +228,7 @@ impl Supervisor {
                 .unwrap_or(spill::engine::session::port_map::Gateway::Discover)
         });
         let network = spill::engine::session::NetworkOptions {
-            listen: config.listen,
+            listen: config.listen.address,
             utp: config.utp,
             peer_encryption: config.peer_encryption,
             allow_local_network: config.allow_local_network,
@@ -184,7 +239,7 @@ impl Supervisor {
                 routers: config.dht_bootstrap.clone(),
             }),
         };
-        let session = Session::bind(network, limits).await?;
+        let session = bind_session(network, limits, !config.listen.explicit).await?;
         session.set_bandwidth_limits(config.session_download_limit, config.session_upload_limit);
         Ok(Self {
             config,
@@ -203,6 +258,9 @@ impl Supervisor {
     }
     pub fn events(&self) -> Arc<Events> {
         self.events.clone()
+    }
+    pub fn listen_addr(&self) -> std::net::SocketAddr {
+        self.session.local_addr()
     }
     fn next_deadline(&self) -> Option<Instant> {
         let checkpoint = self.checkpoint_deadlines.first().map(|&(at, _)| at);

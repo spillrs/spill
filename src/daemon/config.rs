@@ -4,9 +4,36 @@ use serde::Deserialize;
 use spill::engine::profile::Profile;
 use std::{
     io,
-    net::SocketAddr,
+    net::{Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Listen {
+    pub address: SocketAddr,
+    pub explicit: bool,
+}
+impl Listen {
+    pub const fn explicit(address: SocketAddr) -> Self {
+        Self {
+            address,
+            explicit: true,
+        }
+    }
+}
+impl Default for Listen {
+    fn default() -> Self {
+        Self {
+            address: SocketAddr::from((Ipv6Addr::UNSPECIFIED, 6881)),
+            explicit: false,
+        }
+    }
+}
+impl<'de> Deserialize<'de> for Listen {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        SocketAddr::deserialize(deserializer).map(Self::explicit)
+    }
+}
 
 pub(crate) const MAX_DOWNLOADS: usize = 64;
 pub(crate) const MAX_ONLINE_SEEDS: usize = 100_000;
@@ -21,7 +48,7 @@ pub struct Config {
     #[serde(deserialize_with = "optional_path")]
     pub watch_dir: Option<PathBuf>,
     pub control_socket: PathBuf,
-    pub listen: SocketAddr,
+    pub listen: Listen,
     #[serde(deserialize_with = "web_listen")]
     pub web_listen: Option<SocketAddr>,
     pub allow_local_network: bool,
@@ -129,7 +156,7 @@ impl Default for Config {
             download_dir: home().join("Downloads"),
             watch_dir: None,
             control_socket: socket(),
-            listen: "0.0.0.0:6881".parse().unwrap(),
+            listen: Listen::default(),
             web_listen: Some("127.0.0.1:8080".parse().unwrap()),
             allow_local_network: false,
             utp: true,

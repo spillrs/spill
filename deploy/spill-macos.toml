@@ -3,7 +3,8 @@
 # state_dir = "/Users/YOU/Library/Application Support/spill"
 # control_socket = "/Users/YOU/Library/Application Support/spill/spill.sock"
 # download_dir = "/Users/YOU/Downloads"
-listen = "0.0.0.0:6881"
+# Default: "[::]:6881" (dual-stack IPv6 + IPv4, falling back to 0.0.0.0:6881 if IPv6 is unavailable).
+# listen = "[::]:6881"
 # Set web_listen = "" to disable HTTP. Loopback addresses only.
 web_listen = "127.0.0.1:8080"
 allow_local_network = false

@@ -32,7 +32,7 @@ Downloads default to `~/Downloads` on both platforms. If you override
 | `download_dir` | `~/Downloads` | Where new torrents are saved unless `add` gives an output directory. `spill serve` enforces umask `0077` (`0600` files / `0700` dirs) as part of its single-user design. |
 | `watch_dir` | unset | Optional directory scanned every second for regular non-hidden `.torrent` files (symlinks are ignored). Entries are atomically claimed before reading (and leftover claims recover on restart without clobbering replacements), ingested with daemon defaults, and moved to bounded `<= 255`-byte `.added` markers; invalid files unchanged across two scans move to `.failed`. |
 | `control_socket` | `$XDG_RUNTIME_DIR/spill.sock`, else `~/.local/state/spill/spill.sock` | Unix socket for `spill`. Created with mode `0600`. Independent of `state_dir`; set explicitly if running a second instance. |
-| `listen` | `"0.0.0.0:6881"` | Address and port for TCP peers and for uTP peers, the DHT and UDP trackers (UDP, same port). Both must be free. `"[::]:6881"` listens on IPv6 and IPv4 (dual-stack). |
+| `listen` | `"[::]:6881"` | Address and port for TCP peers and for uTP peers, the DHT and UDP trackers (UDP, same port). Both must be free. Defaults to dual-stack IPv6 + IPv4, falling back to `"0.0.0.0:6881"` if IPv6/dual-stack binding is unavailable or conflicts with an IPv6-only listener. Explicit `listen` values never silently fall back. |
 | `web_listen` | `"127.0.0.1:8080"` | Address for the web interface. Must be a loopback address. Set `""` (or pass `--no-web`) to disable HTTP. |
 | `allow_local_network` | `false` | Allow outbound connections to private, loopback and link-local addresses (LAN peers, a tracker on your network), and enable BEP 14 local service discovery for torrents with `dht = true`. LSD uses multicast UDP port 6771; peer destinations still cannot be multicast, unspecified, broadcast or port 0. Inbound connections are not filtered. |
 | `utp` | `true` | Accept uTP peers and try uTP before TCP when dialing. Set `false` for TCP-only peers; UDP trackers and the DHT remain available. |
@@ -243,7 +243,7 @@ state_dir = "/var/lib/spill"
 download_dir = "/srv/torrents"
 control_socket = "/run/spill/control.sock"
 listen = "[::]:6881"
-port_mapping = false    # automatic mapping requires an IPv4 listener
+port_mapping = false    # disable automatic mapping on a server with manual forwarding
 allow_local_network = true
 peers = 100
 

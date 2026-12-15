@@ -145,7 +145,7 @@ pub(in crate::engine) struct Network {
     pub(in crate::engine) dial_queue: crate::engine::session::dial::Queue,
     pub(in crate::engine) utp: bool,
     pub(in crate::engine) families: [bool; 2],
-    pub(in crate::engine) tracker_http: reqwest::Client,
+    pub(in crate::engine) tracker_http: crate::engine::network::HttpClients,
     pub(in crate::engine) tracker_udp: crate::engine::session::udp::Transport,
     pub(in crate::engine) allow_local_network: bool,
     pub(in crate::engine) dht: Option<Arc<crate::engine::session::dht::Dht>>,

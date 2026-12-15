@@ -226,7 +226,8 @@ lease automatically. Otherwise set `port_mapping = false` and forward the
 listen port manually for TCP and UDP. Downloads and seeding over
 outbound connections still work when mapping fails. Double NAT and carrier-grade
 NAT may require changes upstream; a mapping at the local router alone cannot
-make those reachable. Automatic mapping currently requires an IPv4 listener.
+make those reachable. Automatic mapping works on IPv4 and dual-stack (`[::]`)
+listeners; specific IPv6-only listeners skip it.
 
 On macOS, allow spill's incoming-connections prompt. In System Settings →
 Network → Firewall → Options, allow the installed `spill` binary. Replacing

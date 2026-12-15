@@ -6,9 +6,10 @@ impl Torrent {
             .remotes
             .iter()
             .filter_map(|p| {
+                let ip = p.extensions.pex.local_ip?;
                 Some(SocketAddr::new(
-                    p.extensions.pex.local_ip?,
-                    self.listen_port,
+                    ip,
+                    self.listen_ports[usize::from(ip.is_ipv6())],
                 ))
             })
             .collect();
@@ -20,7 +21,7 @@ impl Torrent {
                     self.actions.push(Action::PeerHints { contacts });
                 }
             }
-            if self.dht_port.is_some()
+            if self.dht_ports.is_some()
                 && let Some(port) = peer.received_dht_port.take()
                 && let Some(mut addr) = peer.extensions.pex.endpoint
             {
@@ -85,7 +86,7 @@ impl Torrent {
         {
             let payload = crate::engine::core::extensions::handshake(
                 Some(self.meta.info_bytes().len()),
-                Some(self.listen_port),
+                Some(self.listen_port_for(self.remotes[peer].endpoint)),
                 self.pex_enabled,
                 self.holepunch_enabled(),
                 upload_only,
@@ -128,7 +129,7 @@ impl Torrent {
             self.remotes[peer].extensions.holepunch.outbound.pop_front();
         }
         if self.remotes[peer].send_dht_port {
-            if let Some(port) = self.dht_port
+            if let Some(port) = self.dht_port_for(self.remotes[peer].endpoint)
                 && !self.send(peer, Message::Port(port))?
             {
                 return Ok(());

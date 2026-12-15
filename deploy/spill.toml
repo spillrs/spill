@@ -2,7 +2,8 @@
 state_dir = "/var/lib/spill"
 download_dir = "/var/lib/spill/downloads"
 control_socket = "/run/spill/control.sock"
-listen = "0.0.0.0:6881"
+# Default: "[::]:6881" (dual-stack IPv6 + IPv4, falling back to 0.0.0.0:6881 if IPv6 is unavailable).
+# listen = "[::]:6881"
 allow_local_network = false
 port_mapping = false
 peers = 50

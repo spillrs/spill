@@ -36,7 +36,7 @@ pub async fn fetch(source: &str, allow_local_network: bool) -> io::Result<Vec<u8
     let client = crate::http::client()
         .referer(false)
         .redirect(reqwest::redirect::Policy::none())
-        .dns_resolver(crate::http::resolver(allow_local_network))
+        .dns_resolver(crate::http::resolver(allow_local_network, None))
         .connect_timeout(Duration::from_secs(10))
         .build()
         .map_err(transport)?;

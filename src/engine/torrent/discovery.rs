@@ -6,7 +6,7 @@ use std::{io, sync::Arc};
 struct TrackerContext {
     port: tokio::sync::watch::Receiver<u16>,
     allow_local_network: bool,
-    client: reqwest::Client,
+    client: crate::engine::network::HttpClients,
     udp: crate::engine::session::udp::Transport,
 }
 

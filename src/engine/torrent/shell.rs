@@ -31,10 +31,11 @@ pub(in crate::engine) struct Shell {
     log_peer_endpoints: bool,
     announces: Vec<core::AnnounceEvent>,
     advertised_port: tokio::sync::watch::Receiver<u16>,
+    local_port: u16,
     local_address: std::net::IpAddr,
     mapping: tokio::sync::watch::Receiver<crate::engine::session::port_map::Status>,
     address_source: Option<crate::engine::session::dht::Handle>,
-    dht: Option<u16>,
+    dht: bool,
     stopped: bool,
     negotiating: std::collections::HashMap<ConnectionId, std::net::SocketAddr>,
     negotiated: Vec<(
@@ -61,7 +62,10 @@ impl Shell {
             verified,
             u64::from_ne_bytes(entropy),
             bandwidth.clone(),
-            *network.advertised_port.borrow(),
+            [
+                *network.advertised_port.borrow(),
+                network.tracker_udp.address.port(),
+            ],
         )?;
         let upgrade =
             matches!(meta.info_hash(), TorrentIdentity::Hybrid(..)) && !meta.layers_pending();
@@ -119,10 +123,11 @@ impl Shell {
             log_peer_endpoints: false,
             announces: Vec::new(),
             advertised_port: network.advertised_port.clone(),
+            local_port: network.tracker_udp.address.port(),
             local_address: network.tracker_udp.socket.local_addr()?.ip().to_canonical(),
             mapping: network.mapping.clone(),
             address_source: None,
-            dht: None,
+            dht: false,
             stopped: false,
             negotiating: std::collections::HashMap::new(),
             negotiated: Vec::new(),
@@ -143,7 +148,10 @@ impl Shell {
             profile,
             discovery_bytes,
             bandwidth.clone(),
-            *network.advertised_port.borrow(),
+            [
+                *network.advertised_port.borrow(),
+                network.tracker_udp.address.port(),
+            ],
         )?;
         let mut shell = Self::with_core(
             core,
@@ -221,9 +229,8 @@ impl Shell {
     }
     fn feed(&mut self, input: Input<'_>) -> io::Result<()> {
         self.refresh_addresses();
-        let port = *self.advertised_port.borrow();
-        self.dht = self.dht.map(|_| port);
-        self.core.set_ports(port, self.dht);
+        let ports = [*self.advertised_port.borrow(), self.local_port];
+        self.core.set_ports(ports, self.dht.then_some(ports));
         let mut actions = self.core.handle(Instant::now().into_std(), input);
         self.wake_at = None;
         let result = actions.drain(..).try_for_each(|action| self.apply(action));
@@ -628,8 +635,8 @@ impl Shell {
             .set_no_progress_timeout(options.no_progress_timeout);
         self.address_source = options.dht.clone();
         self.refresh_addresses();
-        self.dht = options.dht.as_ref().map(|h| h.local_addr().port());
-        self.peers.set_dht_enabled(self.dht.is_some());
+        self.dht = options.dht.is_some();
+        self.peers.set_dht_enabled(self.dht);
         self.feed(Input::Settings(options.settings.clone()))
     }
     pub(in crate::engine) fn drain_pex(

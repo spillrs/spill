@@ -2,7 +2,7 @@ use super::*;
 
 fn priority(
     external: [Option<IpAddr>; 2],
-    port: u16,
+    ports: [u16; 2],
     remote: Option<SocketAddr>,
     local: Option<IpAddr>,
 ) -> Option<u32> {
@@ -13,7 +13,7 @@ fn priority(
         local.filter(|ip| !ip.is_unspecified() && ip.is_ipv6() == remote.is_ipv6())
     }?;
     Some(crate::protocol::peer::priority::priority(
-        SocketAddr::new(local, port),
+        SocketAddr::new(local, ports[usize::from(remote.is_ipv6())]),
         remote,
     ))
 }
@@ -36,7 +36,7 @@ impl Torrent {
     pub(in crate::engine) fn contact_priority(&self, address: SocketAddr) -> Option<u32> {
         priority(
             self.external_addresses,
-            self.listen_port,
+            self.listen_ports,
             Some(address),
             self.local_address,
         )
@@ -67,7 +67,7 @@ impl Torrent {
             return Ok(());
         }
         if self.remotes.len() == self.limits.peers && !self.remotes.iter().any(|p| p.retiring) {
-            let rank = priority(self.external_addresses, self.listen_port, remote, local_ip);
+            let rank = priority(self.external_addresses, self.listen_ports, remote, local_ip);
             let lowest = self
                 .remotes
                 .iter()
@@ -76,7 +76,7 @@ impl Torrent {
                 .filter_map(|(slot, p)| {
                     priority(
                         self.external_addresses,
-                        self.listen_port,
+                        self.listen_ports,
                         p.endpoint,
                         p.extensions.pex.local_ip,
                     )
@@ -400,7 +400,7 @@ impl Torrent {
         self.remotes[position].fast = reserved[7] & 0x04 != 0;
         self.remotes[position].remote_dht = reserved[7] & 0x01 != 0;
         self.remotes[position].send_dht_port =
-            self.dht_port.is_some() && self.remotes[position].remote_dht;
+            self.dht_ports.is_some() && self.remotes[position].remote_dht;
         let enabled = reserved[5] & 0x10 != 0;
         self.remotes[position].extensions.enabled = enabled;
         self.remotes[position].extensions.handshake_pending = enabled;

@@ -371,3 +371,453 @@ async fn udp_tracker_failure_text_reaches_status_in_both_exchanges() {
         tracker.abort();
     }
 }
+
+#[tokio::test]
+async fn dual_stack_udp_tracker_falls_back_across_families_when_primary_is_blackholed() {
+    use spill::protocol::{
+        compact::{PeersV4, PeersV6},
+        tracker::udp,
+    };
+    use std::net::{IpAddr, SocketAddr};
+
+    // Discover the OS-preferred dual-stack order for localhost (e.g. ::1 then 127.0.0.1).
+    let mut families = Vec::new();
+    for address in tokio::net::lookup_host(("localhost", 0)).await.unwrap() {
+        let ip = address.ip().to_canonical();
+        if !families
+            .iter()
+            .any(|other: &IpAddr| other.is_ipv6() == ip.is_ipv6())
+        {
+            families.push(ip);
+        }
+    }
+    assert_eq!(
+        families.len(),
+        2,
+        "test host localhost must resolve to both IPv4 and IPv6: {families:?}"
+    );
+    let (primary_ip, fallback_ip) = (families[0], families[1]);
+
+    // Bind the same UDP port on both families: primary drops packets, fallback answers.
+    let (blackhole, working, port) = {
+        let mut pair = None;
+        for _ in 0..32 {
+            let primary = tokio::net::UdpSocket::bind(SocketAddr::new(primary_ip, 0))
+                .await
+                .unwrap();
+            let port = primary.local_addr().unwrap().port();
+            if let Ok(secondary) =
+                tokio::net::UdpSocket::bind(SocketAddr::new(fallback_ip, port)).await
+            {
+                pair = Some((primary, secondary, port));
+                break;
+            }
+        }
+        pair.expect("bind matching UDP port on both loopback families")
+    };
+
+    let (primary_hit_tx, primary_hit_rx) = tokio::sync::oneshot::channel();
+    let blackhole_task = tokio::spawn(async move {
+        let mut bytes = [0; 4096];
+        let mut hit = Some(primary_hit_tx);
+        loop {
+            let _ = blackhole.recv_from(&mut bytes).await.unwrap();
+            if let Some(tx) = hit.take() {
+                let _ = tx.send(());
+            }
+        }
+    });
+
+    let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
+    let working_task = tokio::spawn(async move {
+        let codec = udp::Limits {
+            max_packet_len: 65507,
+            max_peers: 200,
+        };
+        let mut bytes = [0; 4096];
+        let mut stopped = Some(stopped_tx);
+        loop {
+            let (len, source) = working.recv_from(&mut bytes).await.unwrap();
+            let request = udp::Request::decode(&bytes[..len], codec).unwrap();
+            let kind = match request.kind {
+                udp::RequestKind::Connect { .. } => udp::ResponseKind::Connect {
+                    connection_id: 99,
+                    extensions: &[],
+                },
+                udp::RequestKind::Announce { announce, .. } => {
+                    if announce.event == udp::EVENT_STOPPED
+                        && let Some(tx) = stopped.take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    let peers = if fallback_ip.is_ipv4() {
+                        udp::Peers::V4(PeersV4::parse(&[], 0).unwrap())
+                    } else {
+                        udp::Peers::V6(PeersV6::parse(&[], 0).unwrap())
+                    };
+                    udp::ResponseKind::Announce {
+                        interval: 30,
+                        seeders: 1,
+                        leechers: 0,
+                        peers,
+                    }
+                }
+                _ => panic!("unexpected tracker request"),
+            };
+            let reply = udp::Response {
+                transaction_id: request.transaction_id,
+                kind,
+            }
+            .encode(codec)
+            .unwrap();
+            working.send_to(&reply, source).await.unwrap();
+        }
+    });
+
+    let root = Temp::new();
+    std::fs::create_dir_all(root.0.join("downloads")).unwrap();
+    std::fs::write(root.0.join("downloads/x"), b"abc").unwrap();
+    let mut daemon = Daemon::start(
+        &root.0,
+        DaemonConfig {
+            listen: "[::]:0".parse().unwrap(),
+            trackers: true,
+            web_seeds: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    let url = format!("udp://localhost:{port}/announce");
+    let id = daemon
+        .add(&seed_metainfo("x", b"abc", Some(&url)), None)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let row = daemon.call(json!({"op":"get","id":id})).await;
+            assert!(row["last_error"].is_null(), "{row}");
+            if row["transfer"]["trackers"][0]["state"] == "Success" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("fallback family should complete announce well before 10s connect timeout");
+    tokio::time::timeout(Duration::from_secs(1), primary_hit_rx)
+        .await
+        .expect("primary family should have been attempted first")
+        .unwrap();
+
+    daemon.stop().await;
+    tokio::time::timeout(Duration::from_secs(2), stopped_rx)
+        .await
+        .expect("stopped announce should also fall back within shutdown timeout")
+        .unwrap();
+    blackhole_task.abort();
+    working_task.abort();
+}
+
+#[tokio::test]
+async fn dual_stack_udp_tracker_falls_back_when_primary_drops_announce() {
+    use spill::protocol::{
+        compact::{PeersV4, PeersV6},
+        tracker::udp,
+    };
+    use std::net::{IpAddr, SocketAddr};
+
+    let mut families = Vec::new();
+    for address in tokio::net::lookup_host(("localhost", 0)).await.unwrap() {
+        let ip = address.ip().to_canonical();
+        if !families
+            .iter()
+            .any(|other: &IpAddr| other.is_ipv6() == ip.is_ipv6())
+        {
+            families.push(ip);
+        }
+    }
+    assert_eq!(families.len(), 2, "localhost must resolve to both families");
+    let (primary_ip, fallback_ip) = (families[0], families[1]);
+
+    let (half_broken, working, port) = {
+        let mut pair = None;
+        for _ in 0..32 {
+            let primary = tokio::net::UdpSocket::bind(SocketAddr::new(primary_ip, 0))
+                .await
+                .unwrap();
+            let port = primary.local_addr().unwrap().port();
+            if let Ok(secondary) =
+                tokio::net::UdpSocket::bind(SocketAddr::new(fallback_ip, port)).await
+            {
+                pair = Some((primary, secondary, port));
+                break;
+            }
+        }
+        pair.expect("bind matching UDP port on both loopback families")
+    };
+
+    // Primary answers Connect immediately, then silently drops Announce.
+    let (announce_dropped_tx, announce_dropped_rx) = tokio::sync::oneshot::channel();
+    let half_broken_task = tokio::spawn(async move {
+        let codec = udp::Limits {
+            max_packet_len: 65507,
+            max_peers: 200,
+        };
+        let mut bytes = [0; 4096];
+        let mut tx = Some(announce_dropped_tx);
+        loop {
+            let (len, source) = half_broken.recv_from(&mut bytes).await.unwrap();
+            let request = udp::Request::decode(&bytes[..len], codec).unwrap();
+            match request.kind {
+                udp::RequestKind::Connect { .. } => {
+                    let reply = udp::Response {
+                        transaction_id: request.transaction_id,
+                        kind: udp::ResponseKind::Connect {
+                            connection_id: 55,
+                            extensions: &[],
+                        },
+                    }
+                    .encode(codec)
+                    .unwrap();
+                    half_broken.send_to(&reply, source).await.unwrap();
+                }
+                udp::RequestKind::Announce { .. } => {
+                    if let Some(tx) = tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let working_task = tokio::spawn(async move {
+        let codec = udp::Limits {
+            max_packet_len: 65507,
+            max_peers: 200,
+        };
+        let mut bytes = [0; 4096];
+        loop {
+            let (len, source) = working.recv_from(&mut bytes).await.unwrap();
+            let request = udp::Request::decode(&bytes[..len], codec).unwrap();
+            let kind = match request.kind {
+                udp::RequestKind::Connect { .. } => udp::ResponseKind::Connect {
+                    connection_id: 88,
+                    extensions: &[],
+                },
+                udp::RequestKind::Announce { .. } => {
+                    let peers = if fallback_ip.is_ipv4() {
+                        udp::Peers::V4(PeersV4::parse(&[], 0).unwrap())
+                    } else {
+                        udp::Peers::V6(PeersV6::parse(&[], 0).unwrap())
+                    };
+                    udp::ResponseKind::Announce {
+                        interval: 30,
+                        seeders: 1,
+                        leechers: 0,
+                        peers,
+                    }
+                }
+                _ => panic!("unexpected tracker request"),
+            };
+            let reply = udp::Response {
+                transaction_id: request.transaction_id,
+                kind,
+            }
+            .encode(codec)
+            .unwrap();
+            working.send_to(&reply, source).await.unwrap();
+        }
+    });
+
+    let root = Temp::new();
+    std::fs::create_dir_all(root.0.join("downloads")).unwrap();
+    std::fs::write(root.0.join("downloads/x"), b"abc").unwrap();
+    let mut daemon = Daemon::start(
+        &root.0,
+        DaemonConfig {
+            listen: "[::]:0".parse().unwrap(),
+            trackers: true,
+            web_seeds: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    let url = format!("udp://localhost:{port}/announce");
+    let id = daemon
+        .add(&seed_metainfo("x", b"abc", Some(&url)), None)
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), announce_dropped_rx)
+        .await
+        .expect("primary should have answered Connect and received Announce")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let row = daemon.call(json!({"op":"get","id":id})).await;
+            assert!(row["last_error"].is_null(), "{row}");
+            if row["transfer"]["trackers"][0]["state"] == "Success" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("fallback family should complete announce after primary drops Announce");
+
+    daemon.stop().await;
+    half_broken_task.abort();
+    working_task.abort();
+}
+
+#[tokio::test]
+async fn dual_stack_udp_tracker_preserves_full_timeout_for_slow_primary() {
+    use spill::protocol::{
+        compact::{PeersV4, PeersV6},
+        tracker::udp,
+    };
+    use std::net::{IpAddr, SocketAddr};
+
+    let mut families = Vec::new();
+    for address in tokio::net::lookup_host(("localhost", 0)).await.unwrap() {
+        let ip = address.ip().to_canonical();
+        if !families
+            .iter()
+            .any(|other: &IpAddr| other.is_ipv6() == ip.is_ipv6())
+        {
+            families.push(ip);
+        }
+    }
+    assert_eq!(families.len(), 2, "localhost must resolve to both families");
+    let (primary_ip, fallback_ip) = (families[0], families[1]);
+
+    let (slow_primary, blackhole_alt, port) = {
+        let mut pair = None;
+        for _ in 0..32 {
+            let primary = tokio::net::UdpSocket::bind(SocketAddr::new(primary_ip, 0))
+                .await
+                .unwrap();
+            let port = primary.local_addr().unwrap().port();
+            if let Ok(secondary) =
+                tokio::net::UdpSocket::bind(SocketAddr::new(fallback_ip, port)).await
+            {
+                pair = Some((primary, secondary, port));
+                break;
+            }
+        }
+        pair.expect("bind matching UDP port on both loopback families")
+    };
+
+    // Primary answers Connect immediately, delays the initial Announce by 6s (past the 2s stagger
+    // and past a 5s cutoff, well within the 10s exchange timeout), and answers stopped promptly.
+    let primary_socket = std::sync::Arc::new(slow_primary);
+    let slow_task = tokio::spawn({
+        let socket = primary_socket.clone();
+        async move {
+            let codec = udp::Limits {
+                max_packet_len: 65507,
+                max_peers: 200,
+            };
+            let mut bytes = [0; 4096];
+            loop {
+                let (len, source) = socket.recv_from(&mut bytes).await.unwrap();
+                let request = udp::Request::decode(&bytes[..len], codec).unwrap();
+                match request.kind {
+                    udp::RequestKind::Connect { .. } => {
+                        let reply = udp::Response {
+                            transaction_id: request.transaction_id,
+                            kind: udp::ResponseKind::Connect {
+                                connection_id: 66,
+                                extensions: &[],
+                            },
+                        }
+                        .encode(codec)
+                        .unwrap();
+                        socket.send_to(&reply, source).await.unwrap();
+                    }
+                    udp::RequestKind::Announce { announce, .. } => {
+                        let delay = if announce.event == udp::EVENT_STOPPED {
+                            Duration::ZERO
+                        } else {
+                            Duration::from_secs(6)
+                        };
+                        let socket = socket.clone();
+                        let transaction_id = request.transaction_id;
+                        tokio::spawn(async move {
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            let peers = if primary_ip.is_ipv4() {
+                                udp::Peers::V4(PeersV4::parse(&[], 0).unwrap())
+                            } else {
+                                udp::Peers::V6(PeersV6::parse(&[], 0).unwrap())
+                            };
+                            let reply = udp::Response {
+                                transaction_id,
+                                kind: udp::ResponseKind::Announce {
+                                    interval: 30,
+                                    seeders: 1,
+                                    leechers: 0,
+                                    peers,
+                                },
+                            }
+                            .encode(codec)
+                            .unwrap();
+                            let _ = socket.send_to(&reply, source).await;
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    // Alternate family silently drops everything; record that stagger still attempted it.
+    let (alt_hit_tx, alt_hit_rx) = tokio::sync::oneshot::channel();
+    let alt_task = tokio::spawn(async move {
+        let mut bytes = [0; 4096];
+        let mut tx = Some(alt_hit_tx);
+        loop {
+            let _ = blackhole_alt.recv_from(&mut bytes).await.unwrap();
+            if let Some(tx) = tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    });
+
+    let root = Temp::new();
+    std::fs::create_dir_all(root.0.join("downloads")).unwrap();
+    std::fs::write(root.0.join("downloads/x"), b"abc").unwrap();
+    let mut daemon = Daemon::start(
+        &root.0,
+        DaemonConfig {
+            listen: "[::]:0".parse().unwrap(),
+            trackers: true,
+            web_seeds: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    let url = format!("udp://localhost:{port}/announce");
+    let id = daemon
+        .add(&seed_metainfo("x", b"abc", Some(&url)), None)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), alt_hit_rx)
+        .await
+        .expect("alternate family should be probed after stagger delay")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let row = daemon.call(json!({"op":"get","id":id})).await;
+            assert!(row["last_error"].is_null(), "{row}");
+            if row["transfer"]["trackers"][0]["state"] == "Success" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("slow 6s primary should still succeed within its full 10s announce timeout");
+
+    daemon.stop().await;
+    slow_task.abort();
+    alt_task.abort();
+}

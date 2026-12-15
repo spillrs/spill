@@ -38,7 +38,7 @@ pub struct ServeArgs {
     /// Validate configuration and exit without starting the daemon.
     #[arg(long)]
     pub check: bool,
-    /// Listen address for TCP/uTP peers, DHT, and UDP trackers (e.g. 0.0.0.0:6881).
+    /// Listen address for TCP/uTP peers, DHT, and UDP trackers (e.g. [::]:6881).
     #[arg(long, value_name = "ADDR")]
     pub listen: Option<SocketAddr>,
     /// Loopback address for the web interface (default: 127.0.0.1:8080).

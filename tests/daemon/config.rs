@@ -154,9 +154,34 @@ async fn platform_default_paths_work_for_daemon_and_cli() {
         .unwrap();
     assert!(defaults.status.success(), "{defaults:?}");
     let defaults: serde_json::Value = serde_json::from_slice(&defaults.stdout).unwrap();
+    assert_eq!(defaults["listen"], "[::]:6881");
     assert_eq!(defaults["web_listen"], "127.0.0.1:8080");
     assert_eq!(defaults["active_downloads"], 8);
     assert_eq!(defaults["active_seeds"], 256);
+
+    let init = tokio::process::Command::new(BIN)
+        .args(["config", "init", "--output", "-"])
+        .output()
+        .await
+        .unwrap();
+    assert!(init.status.success(), "{init:?}");
+    let init_config = root.0.join("init.toml");
+    std::fs::write(&init_config, &init.stdout).unwrap();
+    let checked = tokio::process::Command::new(BIN)
+        .args([
+            "--json",
+            "serve",
+            "--config",
+            init_config.to_str().unwrap(),
+            "--check",
+        ])
+        .env("HOME", &home.0)
+        .output()
+        .await
+        .unwrap();
+    assert!(checked.status.success(), "{checked:?}");
+    let checked: serde_json::Value = serde_json::from_slice(&checked.stdout).unwrap();
+    assert_eq!(checked["listen"], "[::]:6881");
 
     let overridden = tokio::process::Command::new(BIN)
         .args([
@@ -197,6 +222,75 @@ async fn platform_default_paths_work_for_daemon_and_cli() {
     );
     assert_eq!(overridden["active_downloads"], 2);
     assert_eq!(overridden["active_seeds"], 500);
+}
+
+#[tokio::test]
+async fn omitted_listen_falls_back_to_ipv4_on_ipv6_port_conflict_while_explicit_fails() {
+    use serde_json::json;
+
+    // Only run the conflict scenario if port 6881 is free on this host.
+    let Ok(v4_probe) = tokio::net::UdpSocket::bind("0.0.0.0:6881").await else {
+        return;
+    };
+    let Ok(v4_tcp_probe) = tokio::net::TcpListener::bind("0.0.0.0:6881").await else {
+        return;
+    };
+    drop((v4_probe, v4_tcp_probe));
+    let Ok(_v6_blocker) = tokio::net::UdpSocket::bind("[::1]:6881").await else {
+        return;
+    };
+
+    // 1. Omitted `listen` falls back from [::]:6881 to 0.0.0.0:6881.
+    let root = Temp::new();
+    let config = root.0.join("omitted.toml");
+    let socket = root.0.join("omitted.sock");
+    let state = root.0.join("state");
+    let downloads = root.0.join("downloads");
+    std::fs::write(
+        &config,
+        format!(
+            "state_dir = {:?}\ndownload_dir = {:?}\ncontrol_socket = {:?}\nweb_listen = \"\"\nport_mapping = false\ndht_bootstrap = []\n",
+            state.to_str().unwrap(),
+            downloads.to_str().unwrap(),
+            socket.to_str().unwrap(),
+        ),
+    )
+    .unwrap();
+    let child = tokio::process::Command::new(BIN)
+        .args(["serve", "--config"])
+        .arg(&config)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut daemon = Daemon { child, socket };
+    daemon.wait_ready().await;
+    let health = daemon.call(json!({"op":"health"})).await;
+    assert_eq!(health["listen"], "0.0.0.0:6881", "{health}");
+    daemon.stop().await;
+
+    // 2. Explicit `listen = "[::]:6881"` stays strict and fails to start.
+    let strict_root = Temp::new();
+    let strict_config = strict_root.0.join("explicit.toml");
+    let strict_socket = strict_root.0.join("explicit.sock");
+    std::fs::write(
+        &strict_config,
+        format!(
+            "state_dir = {:?}\ndownload_dir = {:?}\ncontrol_socket = {:?}\nlisten = \"[::]:6881\"\nweb_listen = \"\"\nport_mapping = false\ndht_bootstrap = []\n",
+            strict_root.0.join("state").to_str().unwrap(),
+            strict_root.0.join("downloads").to_str().unwrap(),
+            strict_socket.to_str().unwrap(),
+        ),
+    )
+    .unwrap();
+    let output = tokio::process::Command::new(BIN)
+        .args(["serve", "--config", strict_config.to_str().unwrap()])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "explicit [::]:6881 should fail when [::1]:6881 is occupied"
+    );
 }
 
 #[tokio::test]

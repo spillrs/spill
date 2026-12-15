@@ -20,6 +20,40 @@ use crate::engine::{
     },
 };
 use std::sync::atomic::{AtomicBool, Ordering};
+pub(super) fn configure_v6(socket: &socket2::Socket, address: SocketAddr) -> io::Result<()> {
+    let SocketAddr::V6(v6) = address else {
+        return Ok(());
+    };
+    let dual_stack = v6.ip().is_unspecified();
+    socket.set_only_v6(!dual_stack).map_err(|error| {
+        if dual_stack && error.kind() == io::ErrorKind::InvalidInput {
+            io::Error::new(io::ErrorKind::Unsupported, error)
+        } else {
+            error
+        }
+    })
+}
+pub(in crate::engine) fn ipv6_dual_stack_unavailable(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    match error.raw_os_error() {
+        #[cfg(unix)]
+        Some(
+            libc::EAFNOSUPPORT
+            | libc::EPROTONOSUPPORT
+            | libc::ENOPROTOOPT
+            | libc::EOPNOTSUPP
+            | libc::EPFNOSUPPORT,
+        ) => true,
+        #[cfg(windows)]
+        Some(10042 | 10043 | 10045 | 10046 | 10047 | 10049) => true,
+        _ => false,
+    }
+}
 fn bind_tcp(address: SocketAddr) -> io::Result<TcpListener> {
     let domain = if address.is_ipv6() {
         socket2::Domain::IPV6
@@ -27,9 +61,7 @@ fn bind_tcp(address: SocketAddr) -> io::Result<TcpListener> {
         socket2::Domain::IPV4
     };
     let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
-    if let SocketAddr::V6(v6) = address {
-        socket.set_only_v6(!v6.ip().is_unspecified())?;
-    }
+    configure_v6(&socket, address)?;
     socket.set_reuse_address(true)?;
     socket.set_nonblocking(true)?;
     socket.bind(&address.into())?;
@@ -428,7 +460,7 @@ impl Tasks {
     }
 }
 struct Online {
-    tracker_http: reqwest::Client,
+    tracker_http: crate::engine::network::HttpClients,
     tracker_udp: udp::Transport,
     utp: Arc<Mutex<utp::Mux>>,
 }
@@ -476,9 +508,7 @@ impl Session {
                 Err(error) => return Err(error),
             }
         };
-        let client = crate::engine::network::http_client(network.allow_local_network)
-            .build()
-            .map_err(io::Error::other)?;
+        let client = crate::engine::network::HttpClients::new(network.allow_local_network)?;
         let mut session = Shared::new(
             address,
             limits,
@@ -545,6 +575,14 @@ impl Session {
         udp.utp = Some(mux.clone());
         session.tasks.get_mut().udp =
             Some(tokio::spawn(udp.clone().run(session.udp_stop.subscribe())));
+        let mapping_address = if udp.families[0] {
+            Some(match address {
+                SocketAddr::V4(_) => address,
+                SocketAddr::V6(v6) => SocketAddr::from(([0, 0, 0, 0], v6.port())),
+            })
+        } else {
+            None
+        };
         session.online = Mutex::new(Some(Online {
             tracker_http: client,
             tracker_udp: udp,
@@ -556,16 +594,16 @@ impl Session {
                 ..port_map::Status::default()
             });
             session.mapping_status = receiver;
-            if address.is_ipv4() {
+            if let Some(mapping_address) = mapping_address {
                 session.tasks.get_mut().mapping = Some(tokio::spawn(port_map::run(
-                    address,
+                    mapping_address,
                     gateway,
                     session.advertised_port.clone(),
                     status,
                     session.stop.subscribe(),
                 )));
             } else {
-                let error = "port mapping requires an IPv4 listener";
+                let error = "port mapping requires an IPv4 or dual-stack listener";
                 tracing::warn!(error, "port_mapping_disabled");
                 status.send_modify(|s| s.last_error = Some(error.to_owned()));
             }

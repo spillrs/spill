@@ -52,9 +52,7 @@ impl Transport {
             Some(socket2::Protocol::UDP),
         )?;
         let dual_stack = address.is_ipv6() && address.ip().is_unspecified();
-        if address.is_ipv6() {
-            socket.set_only_v6(!dual_stack)?;
-        }
+        super::configure_v6(&socket, address)?;
         let families = [address.is_ipv4() || dual_stack, address.is_ipv6()];
         // The default kernel buffer can be smaller than one uTP receive window
         // once per-datagram kernel overhead is included.

@@ -38,7 +38,8 @@ async fn main() -> std::io::Result<()> {
 For magnets, construct the source with `TorrentSource::from_magnet(uri)?`.
 
 `download()` stops after the selected content completes and joins cleanup before
-returning. It uses an ephemeral IPv4 listener, uTP, public DHT routers, no port
+returning. It uses an ephemeral dual-stack listener (falling back to IPv4 if
+IPv6 is unavailable), uTP, public DHT routers, no port
 mapping, preferred MSE peer encryption, and no permission to contact LAN addresses.
 It keeps no recovery record.
 If interrupted, rerunning refuses to overwrite partial files; use persisted

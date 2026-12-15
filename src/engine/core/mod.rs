@@ -228,10 +228,10 @@ pub(in crate::engine) struct Torrent {
     limits: Profile,
     bandwidth: bandwidth::Throttle,
     rate_deadline: Option<Instant>,
-    listen_port: u16,
+    listen_ports: [u16; 2],
     external_addresses: [Option<IpAddr>; 2],
     local_address: Option<IpAddr>,
-    dht_port: Option<u16>,
+    dht_ports: Option<[u16; 2]>,
     pex_enabled: bool,
     utp_enabled: bool,
     families: [bool; 2],
@@ -304,7 +304,7 @@ impl Torrent {
         verified: Vec<u8>,
         seed: u64,
         bandwidth: bandwidth::Throttle,
-        listen_port: u16,
+        listen_ports: [u16; 2],
     ) -> io::Result<Self> {
         let source_limit = (u64::from(meta.layout().piece_length())
             .div_ceil(u64::from(crate::engine::profile::BLOCK_LEN))
@@ -315,7 +315,7 @@ impl Torrent {
         let verified_count = verified.iter().map(|b| b.count_ones()).sum();
         let verified_bytes = crate::engine::bitfield::verified_bytes(meta.layout(), &verified);
         let wanted_remaining = meta.layout().piece_count() - verified_count;
-        let mut torrent = Self::empty(now, limits, picker, bandwidth, listen_port);
+        let mut torrent = Self::empty(now, limits, picker, bandwidth, listen_ports);
         if !meta.layers_pending() {
             for (index, file) in meta.layout().files().iter().enumerate() {
                 if let Some(root) = file.pieces_root() {
@@ -338,7 +338,7 @@ impl Torrent {
         limits: Profile,
         picker: Picker,
         bandwidth: bandwidth::Throttle,
-        listen_port: u16,
+        listen_ports: [u16; 2],
     ) -> Self {
         Self {
             now,
@@ -349,10 +349,10 @@ impl Torrent {
             limits,
             bandwidth,
             rate_deadline: None,
-            listen_port,
+            listen_ports,
             external_addresses: [None; 2],
             local_address: None,
-            dht_port: None,
+            dht_ports: None,
             pex_enabled: false,
             utp_enabled: false,
             families: [false; 2],
@@ -599,7 +599,7 @@ impl Torrent {
             Input::Settings(settings) => {
                 self.set_pex(settings.pex);
                 if !settings.dht {
-                    self.dht_port = None;
+                    self.dht_ports = None;
                 }
                 let selected = selection::FileSelection::from_priorities(
                     self.meta.layout(),
@@ -845,9 +845,16 @@ impl Torrent {
             .get(piece as usize / 8)
             .is_some_and(|byte| byte & (0x80 >> (piece % 8)) != 0)
     }
-    pub(in crate::engine) fn set_ports(&mut self, listen: u16, dht: Option<u16>) {
-        self.listen_port = listen;
-        self.dht_port = dht;
+    pub(in crate::engine) fn set_ports(&mut self, listen: [u16; 2], dht: Option<[u16; 2]>) {
+        self.listen_ports = listen;
+        self.dht_ports = dht;
+    }
+    pub(super) fn listen_port_for(&self, address: Option<SocketAddr>) -> u16 {
+        self.listen_ports[usize::from(address.is_some_and(|a| a.is_ipv6()))]
+    }
+    pub(super) fn dht_port_for(&self, address: Option<SocketAddr>) -> Option<u16> {
+        let ports = self.dht_ports?;
+        Some(ports[usize::from(address.is_some_and(|a| a.is_ipv6()))])
     }
     fn set_pex(&mut self, pex: bool) {
         let pex = pex && !self.meta.is_private();

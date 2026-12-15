@@ -101,8 +101,9 @@ pub(in crate::engine) async fn join_blocking<T>(
 }
 
 /// Download wanted content and join cleanup in a caller-owned Tokio runtime.
-/// Uses an ephemeral IPv4 listener, default DHT routers, no port mapping and no
-/// LAN permission. Dropping this future requests stop but cannot join cleanup;
+/// Uses an ephemeral dual-stack listener (falling back to IPv4 if IPv6 is
+/// unavailable), default DHT routers, no port mapping and no LAN permission.
+/// Dropping this future requests stop but cannot join cleanup;
 /// use an explicit [`session::Session`] when cleanup proof is needed after a timeout.
 ///
 /// The destination root must exist. This function stores no recovery record;
@@ -113,14 +114,28 @@ pub async fn download(
     source: torrent::TorrentSource,
     destination: torrent::Destination,
 ) -> std::io::Result<()> {
-    let session = session::Session::bind(
-        session::NetworkOptions {
-            dht: Some(session::DhtOptions::default()),
-            ..Default::default()
-        },
-        session::Limits::default(),
-    )
-    .await?;
+    let dual_stack = session::NetworkOptions {
+        listen: std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)),
+        dht: Some(session::DhtOptions::default()),
+        ..Default::default()
+    };
+    let session = match session::Session::bind(dual_stack, session::Limits::default()).await {
+        Ok(session) => session,
+        Err(error)
+            if session::ipv6_dual_stack_unavailable(&error)
+                || error.kind() == std::io::ErrorKind::AddrInUse =>
+        {
+            session::Session::bind(
+                session::NetworkOptions {
+                    dht: Some(session::DhtOptions::default()),
+                    ..Default::default()
+                },
+                session::Limits::default(),
+            )
+            .await?
+        }
+        Err(error) => return Err(error),
+    };
     let result = async {
         let mut options = torrent::TorrentOptions::new(source, destination);
         options.run = torrent::RunPolicy::UntilComplete;

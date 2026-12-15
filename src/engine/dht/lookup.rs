@@ -288,7 +288,13 @@ impl Handle {
             ));
         }
         let mut announced = 0;
-        if let Some(port) = port.as_ref().map(|p| *p.borrow()) {
+        if let Some(port) = port.as_ref().map(|p| {
+            if ipv6 {
+                self.address.port()
+            } else {
+                *p.borrow()
+            }
+        }) {
             let mut announces = tokio::task::JoinSet::new();
             for candidate in closest.into_iter().filter(|c| c.token.is_some()).take(K) {
                 let Some(token) = candidate.token else {

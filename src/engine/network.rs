@@ -1,6 +1,11 @@
 //! Egress policy, applied to numeric endpoints after resolution and before I/O.
 pub(in crate::engine) use std::net::{IpAddr, SocketAddr};
-use std::time::Duration;
+use std::{
+    io,
+    net::{Ipv4Addr, Ipv6Addr},
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use url::Url;
 
 pub(in crate::engine) fn canonical(address: SocketAddr) -> SocketAddr {
@@ -17,8 +22,12 @@ pub(in crate::engine) fn source(address: SocketAddr, allow_local: bool) -> bool 
     crate::http::source(address, allow_local)
 }
 
-pub(in crate::engine) fn http_client(allow_local_network: bool) -> reqwest::ClientBuilder {
-    crate::http::client()
+fn http_client_with_family(
+    allow_local_network: bool,
+    family: Option<bool>,
+) -> reqwest::ClientBuilder {
+    let resolver = crate::http::resolver(allow_local_network, family);
+    let builder = crate::http::client()
         .user_agent(crate::engine::identity::CLIENT_NAME)
         .referer(false)
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
@@ -33,6 +42,11 @@ pub(in crate::engine) fn http_client(allow_local_network: bool) -> reqwest::Clie
                         .last()
                         .is_some_and(|url| url.scheme() == "https"))
                 || !http_destination_allowed(url, allow_local_network)
+                || family.is_some_and(|ipv6| match url.host() {
+                    Some(url::Host::Ipv4(_)) => ipv6,
+                    Some(url::Host::Ipv6(_)) => !ipv6,
+                    _ => false,
+                })
             {
                 return attempt.error("HTTP redirect destination not allowed");
             }
@@ -40,8 +54,52 @@ pub(in crate::engine) fn http_client(allow_local_network: bool) -> reqwest::Clie
         }))
         .retry(reqwest::retry::never())
         .pool_idle_timeout(Duration::from_secs(90))
-        .dns_resolver(crate::http::resolver(allow_local_network))
-        .connect_timeout(crate::engine::profile::CONNECT_TIMEOUT)
+        .dns_resolver(resolver)
+        .connect_timeout(crate::engine::profile::CONNECT_TIMEOUT);
+    match family {
+        Some(true) => builder.local_address(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+        Some(false) => builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        None => builder,
+    }
+}
+
+pub(in crate::engine) fn http_client(allow_local_network: bool) -> reqwest::ClientBuilder {
+    http_client_with_family(allow_local_network, None)
+}
+
+#[derive(Clone)]
+pub(in crate::engine) struct HttpClients(Arc<HttpClientsInner>);
+struct HttpClientsInner {
+    shared: reqwest::Client,
+    allow_local_network: bool,
+    v4: OnceLock<reqwest::Client>,
+    v6: OnceLock<reqwest::Client>,
+}
+impl HttpClients {
+    pub(in crate::engine) fn new(allow_local_network: bool) -> io::Result<Self> {
+        let shared = http_client(allow_local_network)
+            .build()
+            .map_err(io::Error::other)?;
+        Ok(Self(Arc::new(HttpClientsInner {
+            shared,
+            allow_local_network,
+            v4: OnceLock::new(),
+            v6: OnceLock::new(),
+        })))
+    }
+    pub(in crate::engine) fn shared(&self) -> &reqwest::Client {
+        &self.0.shared
+    }
+    pub(in crate::engine) fn for_family(&self, ipv6: bool) -> io::Result<reqwest::Client> {
+        let slot = if ipv6 { &self.0.v6 } else { &self.0.v4 };
+        if let Some(client) = slot.get() {
+            return Ok(client.clone());
+        }
+        let built = http_client_with_family(self.0.allow_local_network, Some(ipv6))
+            .build()
+            .map_err(io::Error::other)?;
+        Ok(slot.get_or_init(|| built).clone())
+    }
 }
 pub(in crate::engine) fn http_destination_allowed(url: &Url, allow_local_network: bool) -> bool {
     crate::http::destination_allowed(url, allow_local_network)

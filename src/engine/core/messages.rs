@@ -410,7 +410,7 @@ impl Torrent {
             }
             Message::Port(port) => {
                 let admitted =
-                    self.dht_port.is_some() && peer.remote_dht && !peer.dht_port_seen && port != 0;
+                    self.dht_ports.is_some() && peer.remote_dht && !peer.dht_port_seen && port != 0;
                 if let Err(error) = peer.unsolicited.charge(wire_bytes) {
                     self.retire_peer(position, error)?;
                 } else if admitted {

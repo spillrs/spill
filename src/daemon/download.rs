@@ -1,10 +1,11 @@
 //! One-shot standalone torrent download without starting or configuring a daemon.
 use spill::engine::{
-    Destination, DhtOptions, Limits, NetworkOptions, RunPolicy, Session, TorrentOptions,
-    TorrentSource, session::port_map::Gateway,
+    Destination, DhtOptions, Limits, NetworkOptions, RunPolicy, TorrentOptions, TorrentSource,
+    session::port_map::Gateway,
 };
 use std::{
     io::{self, IsTerminal, Read, Write},
+    net::{Ipv6Addr, SocketAddr},
     path::PathBuf,
 };
 
@@ -30,8 +31,9 @@ pub async fn run(args: &Arguments, json: bool) -> io::Result<()> {
     let source = load_source(&args.source, args.allow_local_network).await?;
     let output_dir = crate::resolve_path(&crate::config::expand_tilde(&args.output)?)?;
     tokio::fs::create_dir_all(&output_dir).await?;
-    let session = Session::bind(
+    let session = crate::supervisor::bind_session(
         NetworkOptions {
+            listen: SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
             dht: Some(DhtOptions::default()),
             allow_local_network: args.allow_local_network,
             lsd: args.allow_local_network,
@@ -39,6 +41,7 @@ pub async fn run(args: &Arguments, json: bool) -> io::Result<()> {
             ..Default::default()
         },
         Limits::default(),
+        true,
     )
     .await?;
     let destination = if args.adopt_partial {

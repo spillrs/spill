@@ -52,16 +52,22 @@ pub(crate) fn destination_allowed(url: &Url, allow_local_network: bool) -> bool 
 
 // Filter the actual connection destinations, with no secondary unfiltered lookup.
 #[derive(Debug)]
-struct Resolver(bool);
+struct Resolver {
+    allow_local_network: bool,
+    family: Option<bool>,
+}
 impl reqwest::dns::Resolve for Resolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let allow_local_network = self.0;
+        let allow_local_network = self.allow_local_network;
+        let family = self.family;
         Box::pin(async move {
             let addresses =
                 tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((name.as_str(), 80)))
                     .await??;
             let allowed: Vec<_> = addresses
-                .filter(|a| source(*a, allow_local_network))
+                .filter(|a| {
+                    source(*a, allow_local_network) && family.is_none_or(|ipv6| a.is_ipv6() == ipv6)
+                })
                 .map(|mut address| {
                     // A nonzero DNS port overrides the URL's default HTTPS port.
                     address.set_port(0);
@@ -78,8 +84,14 @@ impl reqwest::dns::Resolve for Resolver {
     }
 }
 
-pub(crate) fn resolver(allow_local_network: bool) -> Arc<dyn reqwest::dns::Resolve> {
-    Arc::new(Resolver(allow_local_network))
+pub(crate) fn resolver(
+    allow_local_network: bool,
+    family: Option<bool>,
+) -> Arc<dyn reqwest::dns::Resolve> {
+    Arc::new(Resolver {
+        allow_local_network,
+        family,
+    })
 }
 
 pub(crate) fn client() -> reqwest::ClientBuilder {

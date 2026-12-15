@@ -105,7 +105,7 @@ pub(in crate::engine) struct AnnounceOptions {
     pub(in crate::engine) private: bool,
     pub(in crate::engine) announce_all_tiers: bool,
     pub(in crate::engine) allow_local_network: bool,
-    pub(in crate::engine) client: reqwest::Client,
+    pub(in crate::engine) client: crate::engine::network::HttpClients,
     pub(in crate::engine) udp: crate::engine::session::udp::Transport,
     pub(in crate::engine) completed_announce: Option<bool>,
     pub(in crate::engine) checkpoint: Arc<dyn Fn(bool) -> io::Result<()> + Send + Sync>,
@@ -132,7 +132,7 @@ pub(in crate::engine) struct Announcer {
     key: u32,
     counters: Counters,
     allow_local_network: bool,
-    client: reqwest::Client,
+    client: crate::engine::network::HttpClients,
     udp: crate::engine::session::udp::Transport,
     completed_pending: bool,
     completed_acknowledged: bool,
@@ -491,11 +491,12 @@ impl Announcer {
             timeout_at(deadline, async {
                 let url = url.ok_or_else(invalid)?;
                 if url.scheme() == "udp" {
-                    udp_announce(url, a, allow_local_network, udp).await
+                    udp_announce(url, a, allow_local_network, udp, deadline).await
                 } else {
                     http_announce(
                         url,
                         a,
+                        udp.address.port(),
                         corrupt,
                         allow_local_network,
                         tracker_id.as_deref(),
@@ -856,47 +857,45 @@ fn failed_reply(error: io::Error, interval: Duration, disabled: bool) -> Reply {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn http_announce(
-    mut url: Url,
+    url: Url,
     a: udp::Announce,
+    local_port: u16,
     corrupt: u64,
     allow_local_network: bool,
     tracker_id: Option<&[u8]>,
-    client: reqwest::Client,
+    client: crate::engine::network::HttpClients,
     deadline: Instant,
 ) -> io::Result<Reply> {
     if !crate::engine::network::http_destination_allowed(&url, allow_local_network) {
         return Err(invalid());
     }
-    let request = http::AnnounceRequest {
-        info_hash: a.info_hash,
-        peer_id: a.peer_id,
-        port: a.port,
-        uploaded: a.uploaded,
-        downloaded: a.downloaded,
-        corrupt,
-        support_crypto: true,
-        left: a.left,
-        event: match a.event {
-            udp::EVENT_STARTED => Some(http::AnnounceEvent::Started),
-            udp::EVENT_COMPLETED => Some(http::AnnounceEvent::Completed),
-            udp::EVENT_STOPPED => Some(http::AnnounceEvent::Stopped),
-            udp::EVENT_PAUSED => Some(http::AnnounceEvent::Paused),
-            _ => None,
-        },
-        numwant: Some(a.num_want as u32),
-        key: Some(a.key),
-        tracker_id,
+    let mut response = if a.port == local_port {
+        http_send(&url, a, corrupt, tracker_id, client.shared()).await?
+    } else {
+        let families = http_candidate_families(&url, allow_local_network).await?;
+        let mut last_error = None;
+        let mut received = None;
+        for ipv6 in families {
+            let mut announce = a;
+            if ipv6 {
+                announce.port = local_port;
+            }
+            let family_client = client.for_family(ipv6)?;
+            match http_send(&url, announce, corrupt, tracker_id, &family_client).await {
+                Ok(response) => {
+                    received = Some(response);
+                    break;
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        match received {
+            Some(response) => response,
+            None => return Err(last_error.unwrap_or_else(invalid)),
+        }
     };
-    let query = request
-        .encode_query(url.query(), 16 * 1024)
-        .map_err(|_| invalid())?;
-    url.set_query(Some(&query));
-    let mut response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| io::Error::other(e.without_url()))?;
     let status = response.status();
     // A stalled error body must not hide the status, especially HTTP 410.
     let body = timeout_at(deadline, async {
@@ -1014,11 +1013,83 @@ async fn http_announce(
             .map(|bytes| String::from_utf8_lossy(bytes).into_owned()),
     })
 }
+async fn http_candidate_families(url: &Url, allow_local_network: bool) -> io::Result<Vec<bool>> {
+    match url.host() {
+        Some(url::Host::Ipv4(_)) => Ok(vec![false]),
+        Some(url::Host::Ipv6(_)) => Ok(vec![true]),
+        Some(url::Host::Domain(host)) => {
+            let port = url.port_or_known_default().ok_or_else(invalid)?;
+            let addresses = timeout(
+                crate::engine::profile::DNS_TIMEOUT,
+                tokio::net::lookup_host((host, port)),
+            )
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+            let mut families = Vec::with_capacity(2);
+            for address in addresses {
+                if !crate::engine::network::source(address, allow_local_network) {
+                    continue;
+                }
+                let ipv6 = address.ip().to_canonical().is_ipv6();
+                if !families.contains(&ipv6) {
+                    families.push(ipv6);
+                    if families.len() == 2 {
+                        break;
+                    }
+                }
+            }
+            if families.is_empty() {
+                return Err(invalid());
+            }
+            Ok(families)
+        }
+        None => Err(invalid()),
+    }
+}
+async fn http_send(
+    base_url: &Url,
+    a: udp::Announce,
+    corrupt: u64,
+    tracker_id: Option<&[u8]>,
+    client: &reqwest::Client,
+) -> io::Result<reqwest::Response> {
+    let mut url = base_url.clone();
+    let request = http::AnnounceRequest {
+        info_hash: a.info_hash,
+        peer_id: a.peer_id,
+        port: a.port,
+        uploaded: a.uploaded,
+        downloaded: a.downloaded,
+        corrupt,
+        support_crypto: true,
+        left: a.left,
+        event: match a.event {
+            udp::EVENT_STARTED => Some(http::AnnounceEvent::Started),
+            udp::EVENT_COMPLETED => Some(http::AnnounceEvent::Completed),
+            udp::EVENT_STOPPED => Some(http::AnnounceEvent::Stopped),
+            udp::EVENT_PAUSED => Some(http::AnnounceEvent::Paused),
+            _ => None,
+        },
+        numwant: Some(a.num_want as u32),
+        key: Some(a.key),
+        tracker_id,
+    };
+    let query = request
+        .encode_query(url.query(), 16 * 1024)
+        .map_err(|_| invalid())?;
+    url.set_query(Some(&query));
+    client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| io::Error::other(e.without_url()))
+}
 async fn udp_announce(
     url: Url,
     a: udp::Announce,
     allow_local_network: bool,
     transport: crate::engine::session::udp::Transport,
+    deadline: Instant,
 ) -> io::Result<Reply> {
     let data = &url[url::Position::BeforePath..url::Position::AfterQuery];
     let extensions = udp::url_data(data.as_bytes(), CODEC).map_err(|_| invalid())?;
@@ -1029,59 +1100,116 @@ async fn udp_announce(
     )
     .await
     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-    let mut endpoint = None;
+    let mut endpoints = Vec::with_capacity(2);
+    let mut seen_family = [false; 2];
     let mut rejected_family = false;
     for address in addresses {
         if !crate::engine::network::source(address, allow_local_network) {
             continue;
         }
         let canonical = SocketAddr::new(address.ip().to_canonical(), address.port());
-        if transport.families[usize::from(canonical.is_ipv6())] {
-            endpoint = Some(canonical);
-            break;
+        let family = usize::from(canonical.is_ipv6());
+        if transport.families[family] {
+            if !seen_family[family] {
+                seen_family[family] = true;
+                endpoints.push(canonical);
+                if seen_family == transport.families {
+                    break;
+                }
+            }
+        } else {
+            rejected_family = true;
         }
-        rejected_family = true;
     }
-    let endpoint = match endpoint {
-        Some(endpoint) => endpoint,
-        None if rejected_family => {
-            return Err(io::Error::new(
+    if endpoints.is_empty() {
+        return Err(if rejected_family {
+            io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
                 "tracker address family does not match session UDP socket",
-            ));
-        }
-        None => return Err(invalid()),
+            )
+        } else {
+            invalid()
+        });
+    }
+    let (endpoint, family, connection_id) = udp_connect(&transport, &endpoints).await?;
+    let primary = udp_send_announce(
+        &transport,
+        endpoint,
+        family,
+        connection_id,
+        a,
+        &extensions,
+        allow_local_network,
+    );
+    let Some(other) = endpoints.iter().copied().find(|&e| e != endpoint) else {
+        return primary.await.map_err(|(_, error)| error);
     };
-    let connect = udp::Request {
-        connection_id: udp::PROTOCOL_ID,
-        transaction_id: 0,
-        kind: udp::RequestKind::Connect { extensions: &[] },
+    tokio::pin!(primary);
+    let stagger = (deadline.saturating_duration_since(Instant::now()) / 2)
+        .clamp(Duration::from_secs(1), Duration::from_secs(2));
+    let primary_error = tokio::select! {
+        result = &mut primary => match result {
+            Ok(reply) => return Ok(reply),
+            Err((false, error)) => return Err(error),
+            Err((true, error)) => Some(error),
+        },
+        () = tokio::time::sleep(stagger) => None,
     };
-    let bytes = udp_exchange(&transport, endpoint, connect).await?;
-    let family = if endpoint.is_ipv4() {
-        udp::Family::V4
-    } else {
-        udp::Family::V6
+    let fallback = async {
+        let (other_ep, other_family, other_id) = udp_connect_one(&transport, other).await?;
+        udp_send_announce(
+            &transport,
+            other_ep,
+            other_family,
+            other_id,
+            a,
+            &extensions,
+            allow_local_network,
+        )
+        .await
+        .map_err(|(_, error)| error)
     };
-    let connection_id = match udp::Response::decode(&bytes, family, CODEC)
-        .map_err(|_| invalid())?
-        .kind
-    {
-        udp::ResponseKind::Connect { connection_id, .. } => connection_id,
-        udp::ResponseKind::Error(message) => return Err(tracker_failure(message)),
-        _ => return Err(invalid()),
-    };
+    if let Some(primary_error) = primary_error {
+        return fallback.await.or(Err(primary_error));
+    }
+    tokio::pin!(fallback);
+    tokio::select! {
+        result = &mut primary => match result {
+            Ok(reply) => Ok(reply),
+            Err((false, error)) => Err(error),
+            Err((true, primary_error)) => fallback.await.or(Err(primary_error)),
+        },
+        result = &mut fallback => match result {
+            Ok(reply) => Ok(reply),
+            Err(_) => primary.await.map_err(|(_, error)| error),
+        },
+    }
+}
+async fn udp_send_announce(
+    transport: &crate::engine::session::udp::Transport,
+    endpoint: SocketAddr,
+    family: udp::Family,
+    connection_id: u64,
+    mut announce: udp::Announce,
+    extensions: &[u8],
+    allow_local_network: bool,
+) -> Result<Reply, (bool, io::Error)> {
+    if family == udp::Family::V6 {
+        announce.port = transport.address.port();
+    }
     let request = udp::Request {
         connection_id,
         transaction_id: 0,
         kind: udp::RequestKind::Announce {
-            announce: a,
-            extensions: &extensions,
+            announce,
+            extensions,
         },
     };
-    let bytes = udp_exchange(&transport, endpoint, request).await?;
+    let bytes = udp_exchange(transport, endpoint, request)
+        .await
+        .map_err(|error| (true, error))?;
     match udp::Response::decode(&bytes, family, CODEC)
-        .map_err(|_| invalid())?
+        .map_err(|_| (true, invalid()))?
         .kind
     {
         udp::ResponseKind::Announce {
@@ -1097,7 +1225,7 @@ async fn udp_announce(
                 udp::Peers::V6(p) if p.remainder().is_empty() => {
                     p.iter().map(SocketAddr::V6).collect()
                 }
-                _ => return Err(invalid()),
+                _ => return Err((true, invalid())),
             };
             Ok(Reply {
                 interval: Duration::from_secs((interval as i32).max(300) as u64),
@@ -1115,6 +1243,65 @@ async fn udp_announce(
                 disabled: false,
             })
         }
+        udp::ResponseKind::Error(message) => Err((false, tracker_failure(message))),
+        _ => Err((true, invalid())),
+    }
+}
+const UDP_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
+const UDP_CONNECT_FALLBACK_DELAY: Duration = Duration::from_millis(300);
+async fn udp_connect(
+    transport: &crate::engine::session::udp::Transport,
+    endpoints: &[SocketAddr],
+) -> io::Result<(SocketAddr, udp::Family, u64)> {
+    debug_assert!(!endpoints.is_empty() && endpoints.len() <= 2);
+    if endpoints.len() == 1 {
+        return udp_connect_one(transport, endpoints[0]).await;
+    }
+    let first = udp_connect_one(transport, endpoints[0]);
+    tokio::pin!(first);
+    let first_error = tokio::select! {
+        result = &mut first => match result {
+            Ok(connected) => return Ok(connected),
+            Err(error) => Some(error),
+        },
+        () = tokio::time::sleep(UDP_CONNECT_FALLBACK_DELAY) => None,
+    };
+    if first_error.is_some() {
+        return udp_connect_one(transport, endpoints[1]).await;
+    }
+    let second = udp_connect_one(transport, endpoints[1]);
+    tokio::pin!(second);
+    tokio::select! {
+        result = &mut first => match result {
+            Ok(connected) => Ok(connected),
+            Err(_) => second.await,
+        },
+        result = &mut second => match result {
+            Ok(connected) => Ok(connected),
+            Err(_) => first.await,
+        },
+    }
+}
+async fn udp_connect_one(
+    transport: &crate::engine::session::udp::Transport,
+    endpoint: SocketAddr,
+) -> io::Result<(SocketAddr, udp::Family, u64)> {
+    let connect = udp::Request {
+        connection_id: udp::PROTOCOL_ID,
+        transaction_id: 0,
+        kind: udp::RequestKind::Connect { extensions: &[] },
+    };
+    let bytes = udp_exchange(transport, endpoint, connect).await?;
+    let family = if endpoint.is_ipv4() {
+        udp::Family::V4
+    } else {
+        udp::Family::V6
+    };
+    match udp::Response::decode(&bytes, family, CODEC)
+        .map_err(|_| invalid())?
+        .kind
+    {
+        udp::ResponseKind::Connect { connection_id, .. } => Ok((endpoint, family, connection_id)),
         udp::ResponseKind::Error(message) => Err(tracker_failure(message)),
         _ => Err(invalid()),
     }
@@ -1134,7 +1321,7 @@ async fn udp_exchange(
         _ => endpoint,
     };
     transport.socket.send_to(&packet, destination).await?;
-    timeout(Duration::from_secs(10), &mut reply)
+    timeout(UDP_EXCHANGE_TIMEOUT, &mut reply)
         .await
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
         .map_err(io::Error::other)

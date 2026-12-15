@@ -78,16 +78,19 @@ coordination bounds.
 With `port_mapping = true` (the default), spill asks the IPv4 default gateway
 for TCP and UDP mappings, first using NAT-PMP, then UPnP IGD. PCP is not yet
 supported. The system-service example disables mapping; user and macOS
-examples leave it enabled. An IPv6 listener does not use automatic mapping.
+examples leave it enabled. IPv4 and dual-stack (`[::]`) listeners use automatic
+IPv4 port mapping; specific IPv6-only listeners skip it.
 An IP-valued `port_mapping_gateway` overrides NAT-PMP gateway discovery. An
 HTTP description URL instead skips NAT-PMP and SSDP, using that UPnP IGD directly.
 
 spill requests the listen port as the external port for both protocols. If the
-gateway grants a different number, trackers, new extension handshakes and DHT
-announces advertise that external port. A port change does not trigger extra
-announces: the next regular announce carries it. Different TCP and UDP external
-ports are rejected, since spill advertises one port. When disabled or after a
-failed mapping attempt, the advertised port remains the listen port.
+gateway grants a different number, IPv4 trackers, IPv4 extension handshakes and
+IPv4 DHT announces advertise that external port; IPv6 DHT, IPv6 trackers
+and IPv6 peers continue advertising the local listen port. A port change does
+not trigger extra announces: the next regular announce carries it. Different
+TCP and UDP external ports are rejected, since spill advertises one IPv4 port.
+When disabled or after a failed mapping attempt, the advertised port remains the
+listen port.
 
 NAT-PMP requests a two-hour lease and renews at half the granted lifetime.
 UPnP also requests a two-hour lease and renews halfway through it. If the
@@ -335,12 +338,22 @@ their interface scope. Incoming connections are accepted from any address.
 
 ## IPv4 and IPv6
 
-- `listen = "0.0.0.0:6881"` (default): IPv4 only.
-- `listen = "[::]:6881"`: IPv6 and IPv4 for peers, UDP trackers and the DHT.
-- A specific IPv6 `listen` address: IPv6-only incoming peers, UDP trackers and DHT.
+- `listen = "[::]:6881"` (default): IPv6 and IPv4 (dual-stack) for peers, UDP
+  trackers, the DHT, and IPv4 port mapping. When `listen` is omitted and IPv6
+  or dual-stack binding is unavailable or conflicts with an IPv6-only listener,
+  the daemon falls back to `0.0.0.0:6881` automatically. Because IPv6 peers are
+  often directly reachable without NAT, verify your host IPv6 firewall rules if
+  upgrading an installation that omits `listen` (the web UI and control socket
+  remain loopback/Unix-only).
+- `listen = "0.0.0.0:6881"`: IPv4 only.
+- A specific IPv6 `listen` address: IPv6-only incoming peers, UDP trackers and DHT
+  (IPv4 port mapping is skipped).
 - Peers from trackers and PEX can be IPv4 or IPv6; spill connects to whichever
   your host can reach.
-- IPv6 UDP trackers need an IPv6 or dual-stack `listen`.
+- IPv6 UDP trackers need an IPv6 or dual-stack `listen`. On dual-stack listeners,
+  UDP trackers that resolve to both families try the OS-preferred family first
+  and fail over across families if `Connect` or `Announce` is unreachable or
+  unresponsive.
 
 ## Peer connections
 

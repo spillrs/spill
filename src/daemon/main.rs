@@ -203,7 +203,7 @@ fn load_config(
 ) -> io::Result<config::Config> {
     let mut config = config::Config::read(args.config.as_deref())?;
     if let Some(listen) = args.listen {
-        config.listen = listen;
+        config.listen = config::Listen::explicit(listen);
     }
     if args.no_web {
         config.web_listen = None;
@@ -248,7 +248,7 @@ fn check_config(
                 "download_dir": config.download_dir,
                 "watch_dir": config.watch_dir,
                 "control_socket": config.control_socket,
-                "listen": config.listen,
+                "listen": config.listen.address,
                 "web_listen": config.web_listen,
                 "active_downloads": config.active_downloads,
                 "active_seeds": config.active_seeds,
@@ -413,9 +413,13 @@ async fn serve(
         .map_err(|e| {
             io::Error::new(
                 e.kind(),
-                format!("cannot start torrent session on {}: {e}", config.listen),
+                format!(
+                    "cannot start torrent session on {}: {e}",
+                    config.listen.address
+                ),
             )
         })?;
+    let actual_listen = supervisor.listen_addr();
     let mut stopping = supervisor.shutdown.subscribe();
     let events = supervisor.events();
     let control = control::Control(Arc::new(Mutex::new(supervisor)));
@@ -461,7 +465,7 @@ async fn serve(
     tracing::info!(
         control_socket = %config.control_socket.display(),
         download_dir = %config.download_dir.display(),
-        listen = %config.listen,
+        listen = %actual_listen,
         web_ui = %web_url,
         "daemon_ready"
     );

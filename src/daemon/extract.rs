@@ -9,7 +9,7 @@ use std::{
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::watch;
 
@@ -17,27 +17,37 @@ use tokio::sync::watch;
 pub struct Arguments {
     /// Torrent ID, full-hash alias, or unambiguous prefix.
     id: String,
-    /// Parent directory where payload files will be created (relative paths resolve from CWD).
+    /// Parent directory where payload files will be created.
+    ///
+    /// Relative paths resolve from the current directory.
     #[arg(long, alias = "path")]
     output: PathBuf,
-    /// Optional TOML config file providing [remote_storage] and default state_dir.
-    #[arg(long)]
+    /// TOML config file providing [remote_storage] and default state_dir.
+    #[arg(long, help_heading = "Catalog & config")]
     config: Option<PathBuf>,
     /// Catalog SQLite file or snapshot; defaults to <state_dir>/catalog.sqlite.
-    #[arg(long)]
+    #[arg(long, help_heading = "Catalog & config")]
     catalog: Option<PathBuf>,
-    /// S3 signing region when --config is omitted (defaults to AWS_REGION or AWS_DEFAULT_REGION).
-    #[arg(long, conflicts_with = "config")]
+    /// S3 signing region when --config is omitted.
+    ///
+    /// Defaults to AWS_REGION or AWS_DEFAULT_REGION.
+    #[arg(long, conflicts_with = "config", help_heading = "S3 options")]
     region: Option<String>,
     /// Use path-style S3 URLs when --config is omitted.
-    #[arg(long, conflicts_with = "config")]
+    #[arg(long, conflicts_with = "config", help_heading = "S3 options")]
     path_style: bool,
     /// Custom PEM CA bundle for S3 TLS when --config is omitted.
-    #[arg(long, conflicts_with = "config")]
+    #[arg(long, conflicts_with = "config", help_heading = "S3 options")]
     ca_bundle: Option<PathBuf>,
 }
 
-pub async fn run(args: &Arguments, json: bool, color: clap::ColorChoice) -> io::Result<()> {
+pub async fn run(
+    args: &Arguments,
+    json: bool,
+    color: clap::ColorChoice,
+    no_progress: bool,
+) -> io::Result<()> {
+    let started = Instant::now();
     let loaded_config = match &args.config {
         Some(path) => {
             let config = Config::read(Some(path))?;
@@ -104,10 +114,7 @@ pub async fn run(args: &Arguments, json: bool, color: clap::ColorChoice) -> io::
                         .filter(|v| !v.is_empty())
                 })
                 .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "pass --region, set AWS_REGION, or pass --config",
-                    )
+                    io::Error::new(io::ErrorKind::InvalidInput, "missing S3 signing region")
                 })?;
             let endpoint = header.binding.endpoint.parse().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid saved S3 endpoint")
@@ -173,7 +180,7 @@ pub async fn run(args: &Arguments, json: bool, color: clap::ColorChoice) -> io::
             cancel_tx.send_replace(true);
         }
     });
-    let show_progress = !json && io::stderr().is_terminal();
+    let show_progress = !json && !no_progress && io::stderr().is_terminal();
     let err_paint = crate::cli::Paint::stderr(color);
     let result = destination
         .extract(&meta, &output_dir, cancel_rx, |done, total| {
@@ -208,11 +215,15 @@ pub async fn run(args: &Arguments, json: bool, color: clap::ColorChoice) -> io::
     } else {
         let paint = crate::cli::Paint::stdout(color);
         println!(
-            "{} {} ({}) to {}",
+            "{} {} ({}) to {} {}",
             paint.bold_green("Extracted"),
             paint.bold(name),
             paint.dim(id),
-            paint.cyan(output_dir.display())
+            paint.cyan(output_dir.display()),
+            paint.dim(format!(
+                "in {}",
+                crate::cli::human_elapsed(started.elapsed())
+            ))
         );
     }
     Ok(())

@@ -9,7 +9,8 @@ spill [--json] create [OPTIONS] TARGET
 spill [--json] inspect SOURCE
 spill [--json] verify FILE.torrent --path DIR
 spill [--json] extract ID --output DIR [--config PATH] [--catalog PATH] [--region REGION] [--path-style]
-spill [--socket PATH] [--json] [--color WHEN] COMMAND
+spill [--socket PATH] [--json] [--color WHEN] [--no-progress] COMMAND
+spill generate-shell-completion <bash|elvish|fish|powershell|zsh>
 spill -V | --version
 ```
 
@@ -42,10 +43,12 @@ document per line, and prints errors on stderr as `{"error":"…","code":N}`. Us
 it for scripts and automation. `--color <auto|always|never>` controls ANSI
 styling in human-readable CLI output, help, errors, and foreground daemon logs
 (default `auto`, respecting `NO_COLOR`, `CLICOLOR`, and `CLICOLOR_FORCE`; ignored
-for `--json` and raw binary/file output). `--socket`, `--json`, and `--color` can
-appear before or after the client command. `-V` and `--version` print the
-version with build metadata (commit hash, commit date when available, and target
-triple). For `create`, `--json` prints the output path,
+for `--json` and raw binary/file output). `--no-progress` suppresses progress
+output on stderr for `download`, `create`, and `extract`. `--socket`, `--json`,
+`--color`, and `--no-progress` can appear before or after the client command.
+`-V` and `--version` print the version with build metadata (commit hash, commit
+date when available, and target triple). For `create`, `--json` prints the
+output path,
 `info_hash` (stable ID), `format` (`v1`, `v2` or `hybrid`), `v1` and `v2`
 (lowercase hex or null), `total_bytes`, and `piece_count`; progress stays on stderr.
 
@@ -112,6 +115,7 @@ IDs; `list` text mode displays a 12-character prefix for compact columns.
 | `verify FILE.torrent --path DIR` | Read-only, offline check of complete payload (`--output` is accepted as an alias for `--path`). Stops at the first failure. See [Verifying local payload](#verifying-local-payload). |
 | `extract ID --output DIR [--config PATH] [--catalog PATH] [--region REGION] [--path-style]` | Download every verified piece of a complete remote S3 torrent from the bucket into local files beneath `DIR`, verifying object guards and piece hashes. Reads endpoint, bucket, prefix, and guard mode from the catalog (`--config` is optional; pass `--region` or set `AWS_REGION` when omitting it). Works offline against an exported `--catalog` snapshot or read-only against the live catalog. See [Remote S3 storage](remote-storage.md#extracting-to-local-files). |
 | `restore-catalog SNAPSHOT --state-dir DIR` | Restore an exported catalog snapshot into an empty state directory with the daemon stopped. See [Catalog backup and restore](#catalog-backup-and-restore). |
+| `generate-shell-completion SHELL` | Print a shell completion script for `bash`, `elvish`, `fish`, `powershell`, or `zsh` to stdout. |
 
 ## Catalog backup and restore
 

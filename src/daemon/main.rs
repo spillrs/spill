@@ -31,7 +31,13 @@ use std::{
 };
 use tokio::{sync::Mutex, task::JoinSet};
 
-fn print_error(error: impl std::fmt::Display, code: u8, json: bool, color: clap::ColorChoice) {
+fn print_error(
+    error: impl std::fmt::Display,
+    hint: Option<&str>,
+    code: u8,
+    json: bool,
+    color: clap::ColorChoice,
+) {
     if json {
         eprintln!(
             "{}",
@@ -40,6 +46,21 @@ fn print_error(error: impl std::fmt::Display, code: u8, json: bool, color: clap:
     } else {
         let paint = cli::Paint::stderr(color);
         eprintln!("{} {error}", paint.bold_red("error:"));
+        if let Some(hint) = hint {
+            eprintln!("{} {hint}", paint.bold_cyan("hint:"));
+        }
+    }
+}
+
+fn io_hint(command: &cli::Command, error: &io::Error) -> Option<&'static str> {
+    match (command, error.kind()) {
+        (cli::Command::Config(_), io::ErrorKind::AlreadyExists) => {
+            Some("Pass `--force` to overwrite.")
+        }
+        (cli::Command::Service(_), io::ErrorKind::NotFound) => {
+            Some("Run `spill serve` directly if no user service manager is available.")
+        }
+        _ => None,
     }
 }
 
@@ -73,6 +94,7 @@ fn main() -> ExitCode {
     {
         print_error(
             "--socket is only valid for 'spill serve' and daemon client commands",
+            None,
             2,
             cli.json,
             cli.color,
@@ -81,15 +103,21 @@ fn main() -> ExitCode {
     }
     if json_flag && matches!(&cli.command, cli::Command::Serve(args) if !args.check) {
         print_error(
-            "--json is not supported with 'spill serve' (pass --check to validate config)",
+            "--json is not supported with 'spill serve'",
+            Some("Pass `--check` to validate configuration as JSON."),
             2,
             true,
             cli.color,
         );
         return ExitCode::from(2);
     }
+    if let cli::Command::GenerateShellCompletion { shell } = cli.command {
+        let mut command = cli::Cli::command();
+        clap_complete::generate(shell, &mut command, "spill", &mut io::stdout());
+        return ExitCode::SUCCESS;
+    }
     let offline = match &cli.command {
-        cli::Command::Create(args) => Some(create::run(args, cli.json, cli.color)),
+        cli::Command::Create(args) => Some(create::run(args, cli.json, cli.color, cli.no_progress)),
         cli::Command::Inspect(args) => Some(inspect::run(args, cli.json, cli.color)),
         cli::Command::Verify(args) => Some(verify::run(args, cli.json, cli.color)),
         cli::Command::Config(args) => Some(setup::run_config(args, cli.json, cli.color)),
@@ -100,7 +128,7 @@ fn main() -> ExitCode {
         } => Some(catalog::restore(snapshot, state_dir)),
         cli::Command::Serve(args) if args.check => Some(check_config(
             args,
-            cli.socket.as_deref(),
+            socket_flag.then_some(cli.socket.as_deref()).flatten(),
             cli.json,
             cli.color,
         )),
@@ -115,7 +143,13 @@ fn main() -> ExitCode {
                 } else {
                     1
                 };
-                print_error(error, code, cli.json, cli.color);
+                print_error(
+                    &error,
+                    io_hint(&cli.command, &error),
+                    code,
+                    cli.json,
+                    cli.color,
+                );
                 ExitCode::from(code)
             }
         };
@@ -131,7 +165,8 @@ fn main() -> ExitCode {
             | cli::Command::Verify(_)
             | cli::Command::Config(_)
             | cli::Command::Service(_)
-            | cli::Command::RestoreCatalog { .. } => {
+            | cli::Command::RestoreCatalog { .. }
+            | cli::Command::GenerateShellCompletion { .. } => {
                 unreachable!("offline commands are dispatched before starting the runtime")
             }
             cli::Command::Serve(args) if args.check => {
@@ -139,7 +174,8 @@ fn main() -> ExitCode {
             }
             cli::Command::Serve(args) => {
                 let mut logging = logging::Logging::init(cli::Paint::stderr(cli.color).enabled());
-                match serve(&args, cli.socket.as_deref(), &mut logging).await {
+                let socket = socket_flag.then_some(cli.socket.as_deref()).flatten();
+                match serve(&args, socket, &mut logging).await {
                     Ok(()) => 0,
                     Err(error) => {
                         let code = if error.kind() == io::ErrorKind::InvalidInput {
@@ -152,45 +188,54 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            cli::Command::Download(args) => match download::run(&args, cli.json, cli.color).await {
-                Ok(()) => 0,
-                Err(error) => {
-                    if error.kind() == io::ErrorKind::Interrupted {
-                        130
-                    } else {
-                        let code = if error.kind() == io::ErrorKind::InvalidInput {
-                            2
+            cli::Command::Download(args) => {
+                match download::run(&args, cli.json, cli.color, cli.no_progress).await {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        if error.kind() == io::ErrorKind::Interrupted {
+                            130
                         } else {
-                            1
-                        };
-                        print_error(error, code, cli.json, cli.color);
-                        code
+                            let code = if error.kind() == io::ErrorKind::InvalidInput {
+                                2
+                            } else {
+                                1
+                            };
+                            print_error(error, None, code, cli.json, cli.color);
+                            code
+                        }
                     }
                 }
-            },
-            cli::Command::Extract(args) => match extract::run(&args, cli.json, cli.color).await {
-                Ok(()) => 0,
-                Err(error) => {
-                    if error.kind() == io::ErrorKind::Interrupted {
-                        130
-                    } else {
-                        let code = match error.kind() {
-                            io::ErrorKind::InvalidInput => 2,
-                            io::ErrorKind::NotFound => 3,
-                            _ => 1,
-                        };
-                        print_error(error, code, cli.json, cli.color);
-                        code
+            }
+            cli::Command::Extract(args) => {
+                match extract::run(&args, cli.json, cli.color, cli.no_progress).await {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        if error.kind() == io::ErrorKind::Interrupted {
+                            130
+                        } else {
+                            let code = match error.kind() {
+                                io::ErrorKind::InvalidInput => 2,
+                                io::ErrorKind::NotFound => 3,
+                                _ => 1,
+                            };
+                            let hint = (error.kind() == io::ErrorKind::InvalidInput
+                                && error.to_string() == "missing S3 signing region")
+                                .then_some(
+                                    "Pass `--region`, set `AWS_REGION`, or pass `--config`.",
+                                );
+                            print_error(error, hint, code, cli.json, cli.color);
+                            code
+                        }
                     }
                 }
-            },
+            }
             cli::Command::Client(command) => {
                 match cli::run(command, cli.socket, cli.json, cli.color).await {
                     Ok(()) => 0,
                     Err(cli::Error::Interrupted) => 130,
                     Err(e) => {
                         let code = e.code();
-                        print_error(e, code, cli.json, cli.color);
+                        print_error(&e, e.hint(), code, cli.json, cli.color);
                         code
                     }
                 }

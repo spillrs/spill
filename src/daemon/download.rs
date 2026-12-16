@@ -7,6 +7,7 @@ use std::{
     io::{self, IsTerminal, Read, Write},
     net::{Ipv6Addr, SocketAddr},
     path::PathBuf,
+    time::Instant,
 };
 
 #[derive(clap::Args)]
@@ -27,7 +28,13 @@ pub struct Arguments {
     no_port_mapping: bool,
 }
 
-pub async fn run(args: &Arguments, json: bool, color: clap::ColorChoice) -> io::Result<()> {
+pub async fn run(
+    args: &Arguments,
+    json: bool,
+    color: clap::ColorChoice,
+    no_progress: bool,
+) -> io::Result<()> {
+    let started = Instant::now();
     let source = load_source(&args.source, args.allow_local_network).await?;
     let output_dir = crate::resolve_path(&crate::config::expand_tilde(&args.output)?)?;
     tokio::fs::create_dir_all(&output_dir).await?;
@@ -59,7 +66,7 @@ pub async fn run(args: &Arguments, json: bool, color: clap::ColorChoice) -> io::
         }
     };
     let info_hash = torrent.info_hash().to_string();
-    let interactive = !json && io::stderr().is_terminal();
+    let interactive = !json && !no_progress && io::stderr().is_terminal();
     let err_paint = crate::cli::Paint::stderr(color);
     let interrupted = crate::interrupt();
     tokio::pin!(interrupted);
@@ -108,11 +115,15 @@ pub async fn run(args: &Arguments, json: bool, color: clap::ColorChoice) -> io::
     } else {
         let paint = crate::cli::Paint::stdout(color);
         println!(
-            "{} {} ({}) to {}",
+            "{} {} ({}) to {} {}",
             paint.bold_green("Downloaded"),
             paint.cyan(info_hash),
             crate::cli::human_bytes(final_progress.wanted_verified_bytes),
-            paint.cyan(output_dir.display())
+            paint.cyan(output_dir.display()),
+            paint.dim(format!(
+                "in {}",
+                crate::cli::human_elapsed(started.elapsed())
+            ))
         );
     }
     Ok(())
@@ -177,9 +188,16 @@ fn render_progress(p: &spill::engine::TorrentProgress, paint: crate::cli::Paint)
         } else {
             (100.0 * p.wanted_verified_bytes as f64 / p.wanted_bytes as f64).min(99.9)
         };
+        let remaining = p.wanted_bytes.saturating_sub(p.wanted_verified_bytes);
+        let eta = if p.completed || remaining == 0 || p.download_bytes_per_second <= 0.0 {
+            paint.dim("eta -".to_owned())
+        } else {
+            let secs = (remaining as f64 / p.download_bytes_per_second).round() as u64;
+            paint.dim(format!("eta {}", crate::cli::human_duration(secs)))
+        };
         let _ = write!(
             stderr,
-            "\r\x1b[2K{}  {} / {} ({pct:.1}%)  {}  peers {}",
+            "\r\x1b[2K{}  {} / {} ({pct:.1}%)  {}  peers {}  {eta}",
             paint.state(label),
             crate::cli::human_bytes(p.wanted_verified_bytes),
             crate::cli::human_bytes(p.wanted_bytes),

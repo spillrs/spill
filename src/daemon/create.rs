@@ -9,14 +9,17 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 #[derive(Args)]
 pub struct Arguments {
     /// File or directory to hash.
     target: PathBuf,
-    /// Torrent format; v1 matches mktorrent, v2 and hybrid follow BEP 52.
-    #[arg(short = 'F', long, default_value = "v1", value_parser = clap::builder::PossibleValuesParser::new(["v1", "v2", "hybrid"]).map(|value| match value.as_str() {
+    /// Torrent format (v1, v2, or hybrid).
+    ///
+    /// `v1` matches mktorrent; `v2` and `hybrid` follow BEP 52.
+    #[arg(short = 'F', long, default_value = "v1", help_heading = "Output", value_parser = clap::builder::PossibleValuesParser::new(["v1", "v2", "hybrid"]).map(|value| match value.as_str() {
         "v1" => Format::V1,
         "v2" => Format::V2,
         "hybrid" => Format::Hybrid,
@@ -24,37 +27,42 @@ pub struct Arguments {
     }))]
     format: Format,
     /// Tracker tier; comma-separated URLs are alternatives, repeated -a adds backups.
-    #[arg(short = 'a', long = "announce", value_name = "URL[,URL]", action = clap::ArgAction::Append)]
+    #[arg(short = 'a', long = "announce", value_name = "URL[,URL]", action = clap::ArgAction::Append, help_heading = "Metadata")]
     announce: Vec<String>,
     /// Comment stored outside the info hash.
-    #[arg(short, long)]
+    #[arg(short, long, help_heading = "Metadata")]
     comment: Option<String>,
     /// Omit the creation date for reproducible output.
-    #[arg(short = 'd', long = "no-date")]
+    #[arg(short = 'd', long = "no-date", help_heading = "Output")]
     no_date: bool,
     /// Piece size is 2^N bytes (15..28); default 18 is 256 KiB.
-    #[arg(short = 'l', long = "piece-length", default_value_t = 18, value_parser = clap::value_parser!(u8).range(15..=28), value_name = "N")]
+    #[arg(short = 'l', long = "piece-length", default_value_t = 18, value_parser = clap::value_parser!(u8).range(15..=28), value_name = "N", help_heading = "Output")]
     piece_length: u8,
     /// Torrent root name; defaults to the target basename.
-    #[arg(short, long)]
+    #[arg(short, long, help_heading = "Output")]
     name: Option<OsString>,
-    /// Output path; defaults to NAME.torrent in the current directory. Never overwritten.
-    #[arg(short, long)]
+    /// Output path (defaults to NAME.torrent; never overwritten).
+    #[arg(short, long, help_heading = "Output")]
     output: Option<PathBuf>,
     /// Set the private flag (disables public discovery when used by spill).
-    #[arg(short, long)]
+    #[arg(short, long, help_heading = "Metadata")]
     private: bool,
     /// Source string stored inside the info hash.
-    #[arg(short, long)]
+    #[arg(short, long, help_heading = "Metadata")]
     source: Option<String>,
     /// Hashing workers; defaults to the available CPU count.
-    #[arg(short = 't', long, value_parser = nonzero_threads)]
+    #[arg(short = 't', long, value_parser = nonzero_threads, help_heading = "Execution")]
     threads: Option<usize>,
     /// Print piece progress even when stderr is not a terminal.
-    #[arg(short, long)]
+    #[arg(short, long, help_heading = "Execution")]
     verbose: bool,
     /// Comma-separated HTTP(S) web seed URLs; may be repeated.
-    #[arg(short = 'w', long = "web-seed", value_delimiter = ',')]
+    #[arg(
+        short = 'w',
+        long = "web-seed",
+        value_delimiter = ',',
+        help_heading = "Metadata"
+    )]
     web_seeds: Vec<String>,
 }
 
@@ -66,7 +74,13 @@ fn nonzero_threads(value: &str) -> Result<usize, String> {
     Ok(n)
 }
 
-pub fn run(args: &Arguments, json: bool, color: clap::ColorChoice) -> io::Result<()> {
+pub fn run(
+    args: &Arguments,
+    json: bool,
+    color: clap::ColorChoice,
+    no_progress: bool,
+) -> io::Result<()> {
+    let started = Instant::now();
     let defaults = Options::default();
     let options = Options {
         format: args.format,
@@ -107,7 +121,7 @@ pub fn run(args: &Arguments, json: bool, color: clap::ColorChoice) -> io::Result
     }
     let tty = io::stderr().is_terminal();
     let err_paint = crate::cli::Paint::stderr(color);
-    let progress = args.verbose || tty;
+    let progress = !no_progress && (args.verbose || tty);
     let mut printed = false;
     let torrent = create::create(&args.target, &options, &mut |done, total| {
         if progress {
@@ -153,10 +167,14 @@ pub fn run(args: &Arguments, json: bool, color: clap::ColorChoice) -> io::Result
     } else {
         let paint = crate::cli::Paint::stdout(color);
         println!(
-            "{} {} ({})",
+            "{} {} ({}) {}",
             paint.bold_green("Created"),
             paint.cyan(output.display()),
-            paint.dim(torrent.info_hash)
+            paint.dim(torrent.info_hash),
+            paint.dim(format!(
+                "in {}",
+                crate::cli::human_elapsed(started.elapsed())
+            ))
         );
     }
     Ok(())

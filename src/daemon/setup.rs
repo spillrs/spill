@@ -79,10 +79,7 @@ pub fn run_config(args: &ConfigArgs, json: bool, color: clap::ColorChoice) -> io
             if path.exists() && !*force {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
-                    format!(
-                        "{} already exists (pass --force to overwrite)",
-                        path.display()
-                    ),
+                    format!("{} already exists", path.display()),
                 ));
             }
             write_file(&path, DEFAULT_CONFIG)?;
@@ -485,10 +482,10 @@ fn launchd_service_loaded(target: &str) -> io::Result<bool> {
 
 fn run_command(program: &str, args: &[&str]) -> io::Result<Output> {
     Command::new(program).args(args).output().map_err(|e| {
-        io::Error::other(format!(
-            "cannot run {program} {}: {e} (run `spill serve` directly if no user service manager is available)",
-            args.join(" ")
-        ))
+        io::Error::new(
+            e.kind(),
+            format!("cannot run {program} {}: {e}", args.join(" ")),
+        )
     })
 }
 

@@ -151,15 +151,24 @@ pub fn early_color_choice() -> ColorChoice {
     version = VERSION,
     styles = STYLES,
     about = "A modern torrent client built in Rust",
-    after_help = "Run `spill serve` in one terminal (or `spill service install` to run in the background), then control it from another terminal or http://127.0.0.1:8080.\n`spill download`, `spill create`, `spill inspect` and `spill verify` work without a daemon. Torrent IDs and full-hash aliases accept unambiguous prefixes.\nUse --json for automation. Guide: https://spill.rs/docs/ | Rust engine: https://docs.rs/spill"
+    after_help = "Use `spill --help` for full usage details. Guide: https://spill.rs/docs/",
+    after_long_help = "Run `spill serve` in one terminal (or `spill service install` to run in the background), then control it from another terminal or http://127.0.0.1:8080.\n`spill download`, `spill create`, `spill inspect` and `spill verify` work without a daemon. Torrent IDs and full-hash aliases accept unambiguous prefixes.\nUse --json for automation. Guide: https://spill.rs/docs/ | Rust engine: https://docs.rs/spill"
 )]
 pub struct Cli {
-    #[arg(long, global = true, help_heading = "Global options")]
-    /// Unix control socket path (client commands default to SPILL_SOCKET or platform default; serve overrides control_socket).
+    /// Unix control socket path.
+    ///
+    /// Client commands default to SPILL_SOCKET or the platform default; `serve` overrides `control_socket`.
+    #[arg(
+        long,
+        global = true,
+        env = "SPILL_SOCKET",
+        help_heading = "Global options"
+    )]
     pub socket: Option<PathBuf>,
-    #[arg(long, global = true, help_heading = "Global options")]
     /// Print response data (and errors) as JSON for automation.
+    #[arg(long, global = true, help_heading = "Global options")]
     pub json: bool,
+    /// Control the use of color in output.
     #[arg(
         long,
         global = true,
@@ -168,94 +177,176 @@ pub struct Cli {
         value_name = "WHEN",
         help_heading = "Global options"
     )]
-    /// Control the use of color in output.
     pub color: ColorChoice,
+    /// Hide interactive progress output.
+    #[arg(long, global = true, help_heading = "Global options")]
+    pub no_progress: bool,
     #[command(subcommand)]
     pub command: Command,
 }
 #[derive(Clone, Debug, Default, clap::Args)]
 pub struct ServeArgs {
     /// TOML config path; omit to use built-in defaults.
-    #[arg(long)]
+    #[arg(long, help_heading = "Configuration")]
     pub config: Option<PathBuf>,
     /// Validate configuration and exit without starting the daemon.
-    #[arg(long)]
+    #[arg(long, help_heading = "Configuration")]
     pub check: bool,
-    /// Listen address for TCP/uTP peers, DHT, and UDP trackers (e.g. [::]:6881).
-    #[arg(long, value_name = "ADDR")]
+    /// Listen address for TCP/uTP peers, DHT, and UDP trackers.
+    ///
+    /// Example: `[::]:6881`.
+    #[arg(long, value_name = "ADDR", help_heading = "Network")]
     pub listen: Option<SocketAddr>,
     /// Loopback address for the web interface (default: 127.0.0.1:8080).
-    #[arg(long, value_name = "ADDR", conflicts_with = "no_web")]
+    #[arg(
+        long,
+        value_name = "ADDR",
+        conflicts_with = "no_web",
+        help_heading = "Network"
+    )]
     pub web: Option<SocketAddr>,
     /// Disable the web interface.
-    #[arg(long, conflicts_with = "web")]
+    #[arg(long, conflicts_with = "web", help_heading = "Network")]
     pub no_web: bool,
-    /// Default directory for downloaded torrents (relative paths resolve from the current directory).
-    #[arg(long, value_name = "DIR")]
+    /// Default directory for downloaded torrents.
+    ///
+    /// Relative paths resolve from the current directory.
+    #[arg(long, value_name = "DIR", help_heading = "Directories")]
     pub download_dir: Option<PathBuf>,
     /// Directory watched for new .torrent files to add automatically.
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", help_heading = "Directories")]
     pub watch_dir: Option<PathBuf>,
-    /// Directory for catalog, lock file, and debug log (relative paths resolve from the current directory).
-    #[arg(long, value_name = "DIR")]
+    /// Directory for catalog, lock file, and debug log.
+    ///
+    /// Relative paths resolve from the current directory.
+    #[arg(long, value_name = "DIR", help_heading = "Directories")]
     pub state_dir: Option<PathBuf>,
     /// Maximum concurrent active downloads (0-64).
-    #[arg(long, value_name = "N")]
+    #[arg(long, value_name = "N", help_heading = "Limits")]
     pub active_downloads: Option<usize>,
     /// Maximum concurrent online seeds (0-100000).
-    #[arg(long, value_name = "N")]
+    #[arg(long, value_name = "N", help_heading = "Limits")]
     pub active_seeds: Option<usize>,
 }
 #[derive(Subcommand)]
 pub enum Command {
     /// Run the single-user daemon in the foreground.
+    #[command(display_order = 1)]
     Serve(ServeArgs),
-    /// Download a torrent or magnet directly and exit without a running daemon.
+    /// Download a torrent or magnet directly without a running daemon.
+    #[command(display_order = 2)]
     Download(crate::download::Arguments),
+    #[command(flatten)]
+    Client(Operation),
+    /// Create a .torrent from a file or directory without a daemon.
+    #[command(display_order = 21)]
+    Create(crate::create::Arguments),
+    /// Inspect a .torrent file or magnet link without a daemon.
+    #[command(display_order = 22)]
+    Inspect(crate::inspect::Arguments),
+    /// Check complete local payload against a .torrent offline.
+    ///
+    /// Verifies every piece without modifying files or networking.
+    #[command(display_order = 23)]
+    Verify(crate::verify::Arguments),
+    /// Extract a complete remote S3 torrent into local files.
+    #[command(display_order = 24)]
+    Extract(crate::extract::Arguments),
     /// Generate a starter configuration file.
+    #[command(display_order = 25)]
     Config(crate::setup::ConfigArgs),
     /// Install, print, or remove the user background service (systemd / launchd).
+    #[command(display_order = 26)]
     Service(crate::setup::ServiceArgs),
-    /// Create a .torrent from a file or directory without a running daemon.
-    Create(crate::create::Arguments),
-    /// Inspect a .torrent file or magnet link without a running daemon.
-    Inspect(crate::inspect::Arguments),
-    /// Check complete local payload against a .torrent without modifying files or networking.
-    Verify(crate::verify::Arguments),
-    /// Restore an exported catalog into an empty state directory with the daemon stopped.
+    /// Restore an exported catalog into an empty state directory.
+    ///
+    /// Run with the daemon stopped.
+    #[command(display_order = 28)]
     RestoreCatalog {
         snapshot: PathBuf,
         #[arg(long)]
         state_dir: PathBuf,
     },
-    /// Extract a complete remote S3 torrent from the bucket into local files.
-    Extract(crate::extract::Arguments),
-    #[command(flatten)]
-    Client(Operation),
+    /// Generate shell completion scripts.
+    #[command(display_order = 29)]
+    GenerateShellCompletion {
+        /// Shell to generate completions for.
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
 }
 #[derive(Subcommand)]
 pub enum Operation {
-    /// Add one or more local .torrent files (or - for stdin), magnet links, or HTTP(S) torrent URLs.
+    /// Add one or more .torrent files, magnet links, or HTTP(S) URLs.
+    ///
+    /// Accepts local .torrent paths (or - for stdin), magnet links, or HTTP(S) torrent URLs.
+    #[command(display_order = 3)]
     Add {
         #[arg(required = true)]
         sources: Vec<String>,
-        /// Output directory (relative paths resolve from the current directory); defaults to download_dir.
+        /// Output directory (defaults to download_dir).
+        ///
+        /// Relative paths resolve from the current directory.
         #[arg(long)]
         output: Option<PathBuf>,
         /// Store verified pieces in the configured S3 bucket instead of local files.
         #[arg(long, conflicts_with = "output")]
         remote: bool,
-        /// Adopt an existing partial directory in place, verifying matching pieces and downloading missing ones.
+        /// Adopt an existing partial directory in place.
+        ///
+        /// Verifies matching pieces, repairs mismatches, and downloads missing pieces.
         #[arg(long, conflicts_with = "remote")]
         adopt_partial: bool,
         /// Add paused, without starting discovery or payload I/O.
         #[arg(long)]
         paused: bool,
-        /// Initial per-torrent setting as KEY=VALUE (JSON, or rate/duration shorthand); may be repeated.
+        /// Initial per-torrent setting as KEY=VALUE (may be repeated).
+        ///
+        /// Values accept JSON or human rate/duration shorthand (e.g. 2MiB, 24h).
         #[arg(long = "set", value_name = "KEY=VALUE")]
         settings: Vec<String>,
     },
+    /// List torrents; --watch refreshes until interrupted.
+    #[command(display_order = 4)]
+    List {
+        /// Refresh every second until interrupted.
+        #[arg(long)]
+        watch: bool,
+    },
+    /// Show daemon health and torrents.
+    #[command(display_order = 5)]
+    Status,
+    /// Show one torrent's progress, settings, accounting, peers, and sources.
+    #[command(display_order = 6)]
+    Get { id: String },
+    /// List files and priorities in torrent order.
+    #[command(display_order = 7)]
+    Files { id: String },
+    /// Change per-torrent settings using KEY=VALUE.
+    ///
+    /// Values accept JSON or human rate/duration units (e.g. 2MiB, 500K, 24h, 7d).
+    #[command(
+        display_order = 8,
+        after_help = "Keys:\n  download_limit=<bytes/s>   Download cap, e.g. 2MiB, 500K, 1048576 (0 = unlimited)\n  upload_limit=<bytes/s>     Upload cap, e.g. 1MiB, 500K, 1048576 (0 = unlimited)\n  seed_ratio=<f64>           Stop seeding at upload/size ratio (0 = off)\n  seed_time=<duration>       Stop seeding after active time, e.g. 24h, 7d, 86400 (0 = off)\n  file_priorities=<arr|obj>  [\"skip\",\"normal\",\"high\"] or {\"0\":\"skip\"}\n  trackers=<bool>            Allow tracker announces\n  tracker_tiers=<arr|null>   Override tracker tiers ([[url],...] or [url,...]; null resets)\n  announce_all_tiers=<bool>  Announce to one working tracker per tier (public torrents)\n  dht=<bool>                 Allow DHT and local discovery\n  pex=<bool>                 Allow peer exchange\n  web_seeds=<bool>           Allow HTTP(S) web seeds"
+    )]
+    Set {
+        id: String,
+        #[arg(required = true)]
+        values: Vec<String>,
+    },
+    /// Wait until one or more torrents complete.
+    ///
+    /// Exits non-zero on torrent error or timeout.
+    #[command(display_order = 9)]
+    Wait {
+        #[arg(required = true)]
+        ids: Vec<String>,
+        /// Abort after this many seconds (1..=31536000) if torrents are not yet complete.
+        #[arg(long, value_name = "SECS", value_parser = parse_timeout)]
+        timeout: Option<u64>,
+    },
     /// Stop one or more torrents (or --all) and keep them paused across restarts.
+    #[command(display_order = 10)]
     Pause {
         #[arg(required_unless_present = "all", conflicts_with = "all")]
         ids: Vec<String>,
@@ -264,6 +355,7 @@ pub enum Operation {
         all: bool,
     },
     /// Allow one or more paused torrents (or --all) to run when a slot is available.
+    #[command(display_order = 11)]
     Resume {
         #[arg(required_unless_present = "all", conflicts_with = "all")]
         ids: Vec<String>,
@@ -272,19 +364,22 @@ pub enum Operation {
         all: bool,
     },
     /// Remove one or more torrents, keeping downloaded files unless explicitly deleted.
+    #[command(display_order = 12)]
     Remove {
         #[arg(required = true)]
         ids: Vec<String>,
-        #[arg(long)]
         /// Also delete payload files created by spill, never adopted files.
+        #[arg(long)]
         delete_payload: bool,
     },
     /// Verify payload on disk, then leave the torrent paused.
+    #[command(display_order = 13)]
     Recheck {
         #[arg(required = true)]
         ids: Vec<String>,
     },
     /// Announce again when the tracker permits it.
+    #[command(display_order = 14)]
     Reannounce {
         #[arg(required_unless_present = "all", conflicts_with = "all")]
         ids: Vec<String>,
@@ -292,41 +387,15 @@ pub enum Operation {
         #[arg(long)]
         all: bool,
     },
-    /// Supply direct peer endpoints (IP:PORT) to a running public torrent without restarting it.
+    /// Supply direct peer endpoints (IP:PORT) to a running public torrent.
+    #[command(display_order = 15)]
     AddPeers {
         id: String,
         #[arg(required = true, value_name = "ADDR")]
         peers: Vec<SocketAddr>,
     },
-    /// Wait until one or more torrents complete (exits non-zero on error or timeout).
-    Wait {
-        #[arg(required = true)]
-        ids: Vec<String>,
-        /// Abort after this many seconds (1..=31536000) if torrents are not yet complete.
-        #[arg(long, value_name = "SECS", value_parser = parse_timeout)]
-        timeout: Option<u64>,
-    },
-    /// Show one torrent's progress, settings, accounting, peers, and sources.
-    Get { id: String },
-    /// Change per-torrent settings using KEY=VALUE (JSON, or human rate/duration units).
-    #[command(
-        after_help = "Keys:\n  download_limit=<bytes/s>   Download cap, e.g. 2MiB, 500K, 1048576 (0 = unlimited)\n  upload_limit=<bytes/s>     Upload cap, e.g. 1MiB, 500K, 1048576 (0 = unlimited)\n  seed_ratio=<f64>           Stop seeding at upload/size ratio (0 = off)\n  seed_time=<duration>       Stop seeding after active time, e.g. 24h, 7d, 86400 (0 = off)\n  file_priorities=<arr|obj>  [\"skip\",\"normal\",\"high\"] or {\"0\":\"skip\"}\n  trackers=<bool>            Allow tracker announces\n  tracker_tiers=<arr|null>   Override tracker tiers ([[url],...] or [url,...]; null resets)\n  announce_all_tiers=<bool>  Announce to one working tracker per tier (public torrents)\n  dht=<bool>                 Allow DHT and local discovery\n  pex=<bool>                 Allow peer exchange\n  web_seeds=<bool>           Allow HTTP(S) web seeds"
-    )]
-    Set {
-        id: String,
-        #[arg(required = true)]
-        values: Vec<String>,
-    },
-    /// List torrents; --watch refreshes until interrupted.
-    List {
-        #[arg(long)]
-        watch: bool,
-    },
-    /// Show daemon health and torrents.
-    Status,
-    /// List files and priorities in torrent order.
-    Files { id: String },
     /// Export a torrent's stored .torrent metainfo bytes.
+    #[command(display_order = 16)]
     Export {
         id: String,
         /// Write raw .torrent bytes to a new file instead of stdout.
@@ -334,14 +403,17 @@ pub enum Operation {
         output: Option<PathBuf>,
     },
     /// Show daemon health, listeners, inbound peers, port mapping, and admission state.
+    #[command(display_order = 17)]
     Health,
     /// Print the recent daemon debug.log (use -f to follow).
+    #[command(display_order = 18)]
     Logs {
         /// Poll for new log output until interrupted.
         #[arg(short, long)]
         follow: bool,
     },
     /// Change daemon-wide payload caps until restart.
+    #[command(display_order = 19)]
     SetBandwidth {
         /// Download cap in bytes/s or human units (e.g. 2MiB, 500K); 0 means unlimited.
         #[arg(long, value_parser = parse_rate, required_unless_present = "upload")]
@@ -350,17 +422,19 @@ pub enum Operation {
         #[arg(long, value_parser = parse_rate, required_unless_present = "download")]
         upload: Option<u64>,
     },
-    /// Export a consistent catalog snapshot to a new absolute path.
-    ExportCatalog { path: PathBuf },
     /// Stop the daemon cleanly and save progress.
+    #[command(display_order = 20)]
     Shutdown,
+    /// Export a consistent catalog snapshot to a new absolute path.
+    #[command(display_order = 27)]
+    ExportCatalog { path: PathBuf },
 }
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("{0}")]
     Usage(String),
     #[error("daemon unavailable: {0}")]
-    Transport(String),
+    Transport(String, Option<&'static str>),
     #[error("{1}")]
     Remote(u8, String),
     #[error("interrupted")]
@@ -370,40 +444,52 @@ impl Error {
     pub fn code(&self) -> u8 {
         match self {
             Self::Usage(_) => 2,
-            Self::Transport(_) => 4,
+            Self::Transport(..) => 4,
             Self::Remote(c, _) => *c,
             Self::Interrupted => 130,
+        }
+    }
+    pub fn hint(&self) -> Option<&'static str> {
+        match self {
+            Self::Transport(_, hint) => *hint,
+            _ => None,
         }
     }
 }
 pub async fn query(path: &Path, request: &Request) -> Result<Response, Error> {
     let mut stream = tokio::net::UnixStream::connect(path).await.map_err(|e| {
-        Error::Transport(format!(
-            "{}: {e} (start with 'spill serve' or pass --socket)",
-            path.display()
-        ))
+        Error::Transport(
+            format!("{}: {e}", path.display()),
+            Some("Start the daemon with `spill serve` or pass `--socket`."),
+        )
     })?;
-    let mut bytes = serde_json::to_vec(request).map_err(|e| Error::Transport(e.to_string()))?;
+    let mut bytes =
+        serde_json::to_vec(request).map_err(|e| Error::Transport(e.to_string(), None))?;
     bytes.push(b'\n');
     stream
         .write_all(&bytes)
         .await
-        .map_err(|e| Error::Transport(format!("{}: {e}", path.display())))?;
+        .map_err(|e| Error::Transport(format!("{}: {e}", path.display()), None))?;
     let mut bytes = Vec::new();
     use tokio::io::AsyncReadExt;
     let mut read = BufReader::new(stream).take(64 * 1024 * 1024);
     tokio::time::timeout(Duration::from_secs(60), read.read_until(b'\n', &mut bytes))
         .await
-        .map_err(|_| Error::Transport(format!("{}: timed out waiting for reply", path.display())))?
-        .map_err(|e| Error::Transport(format!("{}: {e}", path.display())))?;
+        .map_err(|_| {
+            Error::Transport(
+                format!("{}: timed out waiting for reply", path.display()),
+                None,
+            )
+        })?
+        .map_err(|e| Error::Transport(format!("{}: {e}", path.display()), None))?;
     if bytes.is_empty() {
-        return Err(Error::Transport(format!(
-            "{}: empty response from daemon",
-            path.display()
-        )));
+        return Err(Error::Transport(
+            format!("{}: empty response from daemon", path.display()),
+            None,
+        ));
     }
     serde_json::from_slice(&bytes)
-        .map_err(|e| Error::Transport(format!("{}: invalid response: {e}", path.display())))
+        .map_err(|e| Error::Transport(format!("{}: invalid response: {e}", path.display()), None))
 }
 fn parse_timeout(raw: &str) -> Result<u64, String> {
     let secs: u64 = raw
@@ -540,7 +626,7 @@ fn human_rate(rate: f64) -> String {
         format!("{}/s", human_bytes(rate.round() as u64))
     }
 }
-fn human_duration(seconds: u64) -> String {
+pub(crate) fn human_duration(seconds: u64) -> String {
     if seconds < 60 {
         format!("{seconds}s")
     } else if seconds < 3600 {
@@ -549,6 +635,15 @@ fn human_duration(seconds: u64) -> String {
         format!("{}h {}m", seconds / 3600, (seconds % 3600) / 60)
     } else {
         format!("{}d {}h", seconds / 86_400, (seconds % 86_400) / 3600)
+    }
+}
+pub(crate) fn human_elapsed(elapsed: Duration) -> String {
+    if elapsed < Duration::from_secs(1) {
+        format!("{}ms", elapsed.as_millis())
+    } else if elapsed < Duration::from_secs(60) {
+        format!("{:.1}s", elapsed.as_secs_f64())
+    } else {
+        human_duration(elapsed.as_secs())
     }
 }
 fn list_text(rows: &[Value], paint: Paint) {
@@ -1414,12 +1509,12 @@ async fn run_export(
         return Ok(());
     }
     use base64::Engine;
-    let encoded = response.data["metainfo"]
-        .as_str()
-        .ok_or_else(|| Error::Transport("invalid export response: missing metainfo".into()))?;
+    let encoded = response.data["metainfo"].as_str().ok_or_else(|| {
+        Error::Transport("invalid export response: missing metainfo".into(), None)
+    })?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded)
-        .map_err(|e| Error::Transport(format!("invalid export response: {e}")))?;
+        .map_err(|e| Error::Transport(format!("invalid export response: {e}"), None))?;
     if let Some(path) = output {
         crate::create::publish(&path, &bytes).map_err(|e| Error::Remote(1, e.to_string()))?;
         let id = response.data["id"].as_str().unwrap_or("");
@@ -1457,11 +1552,7 @@ pub async fn run(
     let paint = Paint::stdout(color);
     let err_paint = Paint::stderr(color);
     let socket = socket
-        .or_else(|| {
-            std::env::var_os("SPILL_SOCKET")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
+        .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(config::socket);
     match command {
         Operation::Add {

@@ -244,6 +244,7 @@ async fn version_flags_and_color_control() {
     assert!(!String::from_utf8(plain.stdout).unwrap().contains("\x1b["));
 
     let check_json = Command::new(BIN)
+        .env("SPILL_SOCKET", "/tmp/spill-env-ignored.sock")
         .args(["--color=always", "--json", "serve", "--check"])
         .output()
         .await
@@ -251,8 +252,29 @@ async fn version_flags_and_color_control() {
     assert!(check_json.status.success());
     let json_text = String::from_utf8(check_json.stdout).unwrap();
     assert!(!json_text.contains("\x1b["));
-    assert_eq!(
-        serde_json::from_str::<Value>(&json_text).unwrap()["valid"],
-        true
+    let checked: Value = serde_json::from_str(&json_text).unwrap();
+    assert_eq!(checked["valid"], true);
+    assert_ne!(checked["control_socket"], "/tmp/spill-env-ignored.sock");
+
+    let completions = Command::new(BIN)
+        .args(["generate-shell-completion", "bash"])
+        .output()
+        .await
+        .unwrap();
+    assert!(completions.status.success());
+    let script = String::from_utf8(completions.stdout).unwrap();
+    assert!(script.contains("spill"), "{script}");
+
+    let missing_daemon = Command::new(BIN)
+        .args(["--socket", "/tmp/spill-definitely-missing.sock", "health"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(missing_daemon.status.code(), Some(4));
+    let stderr = String::from_utf8(missing_daemon.stderr).unwrap();
+    assert!(stderr.contains("error: daemon unavailable:"), "{stderr}");
+    assert!(
+        stderr.contains("hint: Start the daemon with `spill serve`"),
+        "{stderr}"
     );
 }

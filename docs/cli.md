@@ -9,12 +9,12 @@ spill [--json] create [OPTIONS] TARGET
 spill [--json] inspect SOURCE
 spill [--json] verify FILE.torrent --path DIR
 spill [--json] extract ID --output DIR [--config PATH] [--catalog PATH] [--region REGION] [--path-style]
-spill [--socket PATH] [--json] COMMAND
-spill --version
+spill [--socket PATH] [--json] [--color WHEN] COMMAND
+spill -V | --version
 ```
 
 `spill serve` runs the daemon in the foreground, writing operational logs to
-stderr (respecting `NO_COLOR`) and appending detailed logs to
+stderr (respecting `--color`, `NO_COLOR`, and `CLICOLOR_FORCE`) and appending detailed logs to
 `<state_dir>/debug.log`. Pass `--check` to validate configuration without
 starting the daemon. Quick flags (`--listen ADDR`, `--web ADDR`, `--no-web`,
 `--download-dir DIR`, `--watch-dir DIR`, `--state-dir DIR`, `--socket PATH`,
@@ -39,8 +39,13 @@ Pass `--socket` (or export `SPILL_SOCKET`) if your config sets a different
 
 `--json` prints raw JSON response data instead of human-readable text, one
 document per line, and prints errors on stderr as `{"error":"…","code":N}`. Use
-it for scripts and automation. `--socket` and `--json` can appear before or
-after the client command. For `create`, `--json` prints the output path,
+it for scripts and automation. `--color <auto|always|never>` controls ANSI
+styling in human-readable CLI output, help, errors, and foreground daemon logs
+(default `auto`, respecting `NO_COLOR`, `CLICOLOR`, and `CLICOLOR_FORCE`; ignored
+for `--json` and raw binary/file output). `--socket`, `--json`, and `--color` can
+appear before or after the client command. `-V` and `--version` print the
+version with build metadata (commit hash, commit date when available, and target
+triple). For `create`, `--json` prints the output path,
 `info_hash` (stable ID), `format` (`v1`, `v2` or `hybrid`), `v1` and `v2`
 (lowercase hex or null), `total_bytes`, and `piece_count`; progress stays on stderr.
 

@@ -14,7 +14,7 @@ pub struct Arguments {
     path: PathBuf,
 }
 
-pub fn run(args: &Arguments, json: bool) -> io::Result<()> {
+pub fn run(args: &Arguments, json: bool, color: clap::ColorChoice) -> io::Result<()> {
     let mut bytes = Vec::new();
     std::fs::File::open(&args.torrent)?
         .take(MAX_META as u64 + 1)
@@ -30,7 +30,12 @@ pub fn run(args: &Arguments, json: bool) -> io::Result<()> {
             })
         );
     } else {
-        println!("Verified {}", meta.info_hash());
+        let paint = crate::cli::Paint::stdout(color);
+        println!(
+            "{} {}",
+            paint.bold_green("Verified"),
+            paint.cyan(meta.info_hash())
+        );
     }
     Ok(())
 }

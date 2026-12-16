@@ -27,7 +27,7 @@ pub struct Arguments {
     no_port_mapping: bool,
 }
 
-pub async fn run(args: &Arguments, json: bool) -> io::Result<()> {
+pub async fn run(args: &Arguments, json: bool, color: clap::ColorChoice) -> io::Result<()> {
     let source = load_source(&args.source, args.allow_local_network).await?;
     let output_dir = crate::resolve_path(&crate::config::expand_tilde(&args.output)?)?;
     tokio::fs::create_dir_all(&output_dir).await?;
@@ -60,6 +60,7 @@ pub async fn run(args: &Arguments, json: bool) -> io::Result<()> {
     };
     let info_hash = torrent.info_hash().to_string();
     let interactive = !json && io::stderr().is_terminal();
+    let err_paint = crate::cli::Paint::stderr(color);
     let interrupted = crate::interrupt();
     tokio::pin!(interrupted);
     let mut cancelled = false;
@@ -68,7 +69,7 @@ pub async fn run(args: &Arguments, json: bool) -> io::Result<()> {
             changed = torrent.changed() => {
                 let p = torrent.snapshot().progress;
                 if interactive {
-                    render_progress(&p);
+                    render_progress(&p, err_paint);
                 }
                 if !changed || p.completed {
                     break;
@@ -105,11 +106,13 @@ pub async fn run(args: &Arguments, json: bool) -> io::Result<()> {
             })
         );
     } else {
+        let paint = crate::cli::Paint::stdout(color);
         println!(
-            "Downloaded {} ({}) to {}",
-            info_hash,
+            "{} {} ({}) to {}",
+            paint.bold_green("Downloaded"),
+            paint.cyan(info_hash),
             crate::cli::human_bytes(final_progress.wanted_verified_bytes),
-            output_dir.display()
+            paint.cyan(output_dir.display())
         );
     }
     Ok(())
@@ -152,8 +155,22 @@ async fn load_source(source: &str, allow_local_network: bool) -> io::Result<Torr
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
 }
 
-fn render_progress(p: &spill::engine::TorrentProgress) {
+fn phase_label(phase: spill::engine::TorrentPhase) -> &'static str {
+    use spill::engine::TorrentPhase;
+    match phase {
+        TorrentPhase::Starting => "starting",
+        TorrentPhase::ResolvingMetadata => "metadata",
+        TorrentPhase::PreparingDestination | TorrentPhase::Recovering => "recovering",
+        TorrentPhase::Checking => "checking",
+        TorrentPhase::Downloading => "downloading",
+        TorrentPhase::Seeding => "seeding",
+        TorrentPhase::Stopping | TorrentPhase::Stopped => "stopping",
+    }
+}
+
+fn render_progress(p: &spill::engine::TorrentProgress, paint: crate::cli::Paint) {
     let mut stderr = io::stderr().lock();
+    let label = phase_label(p.phase);
     if p.metadata_ready && p.wanted_bytes > 0 {
         let pct = if p.completed {
             100.0
@@ -162,18 +179,23 @@ fn render_progress(p: &spill::engine::TorrentProgress) {
         };
         let _ = write!(
             stderr,
-            "\r\x1b[2K{:?}  {} / {} ({pct:.1}%)  {}/s  peers {}",
-            p.phase,
+            "\r\x1b[2K{}  {} / {} ({pct:.1}%)  {}  peers {}",
+            paint.state(label),
             crate::cli::human_bytes(p.wanted_verified_bytes),
             crate::cli::human_bytes(p.wanted_bytes),
-            crate::cli::human_bytes(p.download_bytes_per_second.round() as u64),
+            paint.cyan(format!(
+                "{}/s",
+                crate::cli::human_bytes(p.download_bytes_per_second.round() as u64)
+            )),
             p.active_peers,
         );
     } else {
         let _ = write!(
             stderr,
-            "\r\x1b[2K{:?}  awaiting metadata  peers {}",
-            p.phase, p.active_peers
+            "\r\x1b[2K{}  {}  peers {}",
+            paint.state(label),
+            paint.dim("awaiting metadata"),
+            p.active_peers
         );
     }
     let _ = stderr.flush();

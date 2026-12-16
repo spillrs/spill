@@ -2,7 +2,7 @@
 use serde::Deserialize;
 use std::{
     fs::{File, OpenOptions},
-    io::{self, IsTerminal, Write},
+    io::{self, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     sync::{
@@ -66,6 +66,7 @@ pub(crate) struct Health {
 }
 
 pub(crate) struct Logging {
+    ansi: bool,
     health: Arc<Health>,
     startup: Option<tracing::subscriber::DefaultGuard>,
     // Retain state ownership until queued writes have drained.
@@ -73,9 +74,10 @@ pub(crate) struct Logging {
     worker: Option<(SyncSender<Message>, JoinHandle<()>)>,
 }
 impl Logging {
-    pub(crate) fn init() -> Self {
-        let startup = tracing::subscriber::set_default(Registry::default().with(console()));
+    pub(crate) fn init(ansi: bool) -> Self {
+        let startup = tracing::subscriber::set_default(Registry::default().with(console(ansi)));
         Self {
+            ansi,
             health: Arc::default(),
             startup: Some(startup),
             _state_lock: None,
@@ -93,7 +95,7 @@ impl Logging {
     ) -> io::Result<()> {
         self._state_lock = Some(lock);
         let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| config.console_filter.clone());
-        let console = console().with_filter(parse_filter(&filter)?);
+        let console = console(self.ansi).with_filter(parse_filter(&filter)?);
         let file_filter = parse_filter(&config.file_filter)?;
         let outputs: Box<dyn Layer<Registry> + Send + Sync> = if config.file_enabled {
             let path = state.join("debug.log");
@@ -114,6 +116,7 @@ impl Logging {
                 })?;
             let (sender, receiver) = mpsc::sync_channel(1024);
             let health = self.health.clone();
+            let ansi = self.ansi;
             let writer = Queue {
                 sender: sender.clone(),
                 health: health.clone(),
@@ -123,7 +126,7 @@ impl Logging {
                 .spawn(move || {
                     // Never send writer failures back through the failing file output.
                     tracing::subscriber::with_default(
-                        Registry::default().with(console_layer()),
+                        Registry::default().with(console_layer(ansi)),
                         || run_writer(file, receiver, health),
                     );
                 })?;
@@ -159,16 +162,14 @@ fn parse_filter(value: &str) -> io::Result<EnvFilter> {
         .parse(value)
         .map_err(io::Error::other)
 }
-fn console_layer<S>() -> impl Layer<S> + Send + Sync
+fn console_layer<S>(ansi: bool) -> impl Layer<S> + Send + Sync
 where
     S: Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
 {
-    fmt::layer()
-        .with_ansi(io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none())
-        .with_writer(Console::new())
+    fmt::layer().with_ansi(ansi).with_writer(Console::new())
 }
-fn console() -> impl Layer<Registry> + Send + Sync {
-    console_layer()
+fn console(ansi: bool) -> impl Layer<Registry> + Send + Sync {
+    console_layer(ansi)
 }
 
 #[derive(Clone, Copy)]

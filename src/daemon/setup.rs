@@ -58,7 +58,7 @@ pub enum ServiceCommand {
     Uninstall,
 }
 
-pub fn run_config(args: &ConfigArgs, json: bool) -> io::Result<()> {
+pub fn run_config(args: &ConfigArgs, json: bool, color: clap::ColorChoice) -> io::Result<()> {
     match &args.command {
         ConfigCommand::Init { output, force } => {
             if output.as_deref() == Some(Path::new("-")) {
@@ -89,9 +89,15 @@ pub fn run_config(args: &ConfigArgs, json: bool) -> io::Result<()> {
             if json {
                 println!("{}", serde_json::json!({"path": path, "created": true}));
             } else {
-                println!("Wrote default configuration to {}", path.display());
+                let paint = crate::cli::Paint::stdout(color);
                 println!(
-                    "Validate edits with: spill serve --config {} --check",
+                    "{} {}",
+                    paint.bold_green("Wrote default configuration to"),
+                    paint.cyan(path.display())
+                );
+                println!(
+                    "{} spill serve --config {} --check",
+                    paint.dim("Validate edits with:"),
                     shell_quote(&path)
                 );
             }
@@ -100,7 +106,7 @@ pub fn run_config(args: &ConfigArgs, json: bool) -> io::Result<()> {
     }
 }
 
-pub fn run_service(args: &ServiceArgs, json: bool) -> io::Result<()> {
+pub fn run_service(args: &ServiceArgs, json: bool, color: clap::ColorChoice) -> io::Result<()> {
     match &args.command {
         ServiceCommand::Print { config } => {
             let exe = current_exe()?;
@@ -167,27 +173,48 @@ pub fn run_service(args: &ServiceArgs, json: bool) -> io::Result<()> {
                     })
                 );
             } else {
-                println!("Installed user service: {}", unit_path.display());
+                let paint = crate::cli::Paint::stdout(color);
                 println!(
-                    "Config:                 {}{}",
-                    config_path.display(),
-                    if created_config { " (created)" } else { "" }
+                    "{} {}",
+                    paint.bold_green("Installed user service:"),
+                    paint.cyan(unit_path.display())
                 );
-                println!("Binary:                 {}", exe.display());
-                println!("Downloads:              {}", loaded.download_dir.display());
+                println!(
+                    "{:<24}{}{}",
+                    paint.dim("Config:"),
+                    paint.cyan(config_path.display()),
+                    if created_config {
+                        paint.dim(" (created)")
+                    } else {
+                        paint.dim("")
+                    }
+                );
+                println!("{:<24}{}", paint.dim("Binary:"), paint.cyan(exe.display()));
+                println!(
+                    "{:<24}{}",
+                    paint.dim("Downloads:"),
+                    paint.cyan(loaded.download_dir.display())
+                );
                 if let Some(url) = &web_url {
-                    println!("Web UI:                 {url}");
+                    println!("{:<24}{}", paint.dim("Web UI:"), paint.cyan(url));
                 }
                 if started {
                     println!(
-                        "\nService is running. Check status with `spill health` or `spill logs`."
+                        "\n{} Check status with `spill health` or `spill logs`.",
+                        paint.green("Service is running.")
                     );
                 } else {
-                    println!("\nService file written (--no-start).");
+                    println!("\n{}", paint.dim("Service file written (--no-start)."));
                 }
                 #[cfg(not(target_os = "macos"))]
-                println!("Keep running after logout: loginctl enable-linger \"$USER\"");
-                println!("Uninstall later:        spill service uninstall");
+                println!(
+                    "{} loginctl enable-linger \"$USER\"",
+                    paint.dim("Keep running after logout:")
+                );
+                println!(
+                    "{:<24}spill service uninstall",
+                    paint.dim("Uninstall later:")
+                );
             }
             Ok(())
         }
@@ -217,11 +244,25 @@ pub fn run_service(args: &ServiceArgs, json: bool) -> io::Result<()> {
                         "removed": removed,
                     })
                 );
-            } else if removed || stopped {
-                println!("Uninstalled user service: {}", unit_path.display());
-                println!("Config, state, and downloaded files were kept.");
             } else {
-                println!("No user service installed at {}", unit_path.display());
+                let paint = crate::cli::Paint::stdout(color);
+                if removed || stopped {
+                    println!(
+                        "{} {}",
+                        paint.bold_green("Uninstalled user service:"),
+                        paint.cyan(unit_path.display())
+                    );
+                    println!(
+                        "{}",
+                        paint.dim("Config, state, and downloaded files were kept.")
+                    );
+                } else {
+                    println!(
+                        "{} {}",
+                        paint.dim("No user service installed at"),
+                        paint.cyan(unit_path.display())
+                    );
+                }
             }
             Ok(())
         }

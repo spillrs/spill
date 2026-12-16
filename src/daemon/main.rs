@@ -31,19 +31,23 @@ use std::{
 };
 use tokio::{sync::Mutex, task::JoinSet};
 
-fn print_error(error: impl std::fmt::Display, code: u8, json: bool) {
+fn print_error(error: impl std::fmt::Display, code: u8, json: bool, color: clap::ColorChoice) {
     if json {
         eprintln!(
             "{}",
             serde_json::json!({"error": error.to_string(), "code": code})
         );
     } else {
-        eprintln!("{error}");
+        let paint = cli::Paint::stderr(color);
+        eprintln!("{} {error}", paint.bold_red("error:"));
     }
 }
 
 fn main() -> ExitCode {
-    let matches = match cli::Cli::command().try_get_matches() {
+    let matches = match cli::Cli::command()
+        .color(cli::early_color_choice())
+        .try_get_matches()
+    {
         Ok(matches) => matches,
         Err(e) => {
             let code = e.exit_code() as u8;
@@ -71,6 +75,7 @@ fn main() -> ExitCode {
             "--socket is only valid for 'spill serve' and daemon client commands",
             2,
             cli.json,
+            cli.color,
         );
         return ExitCode::from(2);
     }
@@ -79,22 +84,26 @@ fn main() -> ExitCode {
             "--json is not supported with 'spill serve' (pass --check to validate config)",
             2,
             true,
+            cli.color,
         );
         return ExitCode::from(2);
     }
     let offline = match &cli.command {
-        cli::Command::Create(args) => Some(create::run(args, cli.json)),
-        cli::Command::Inspect(args) => Some(inspect::run(args, cli.json)),
-        cli::Command::Verify(args) => Some(verify::run(args, cli.json)),
-        cli::Command::Config(args) => Some(setup::run_config(args, cli.json)),
-        cli::Command::Service(args) => Some(setup::run_service(args, cli.json)),
+        cli::Command::Create(args) => Some(create::run(args, cli.json, cli.color)),
+        cli::Command::Inspect(args) => Some(inspect::run(args, cli.json, cli.color)),
+        cli::Command::Verify(args) => Some(verify::run(args, cli.json, cli.color)),
+        cli::Command::Config(args) => Some(setup::run_config(args, cli.json, cli.color)),
+        cli::Command::Service(args) => Some(setup::run_service(args, cli.json, cli.color)),
         cli::Command::RestoreCatalog {
             snapshot,
             state_dir,
         } => Some(catalog::restore(snapshot, state_dir)),
-        cli::Command::Serve(args) if args.check => {
-            Some(check_config(args, cli.socket.as_deref(), cli.json))
-        }
+        cli::Command::Serve(args) if args.check => Some(check_config(
+            args,
+            cli.socket.as_deref(),
+            cli.json,
+            cli.color,
+        )),
         _ => None,
     };
     if let Some(result) = offline {
@@ -106,7 +115,7 @@ fn main() -> ExitCode {
                 } else {
                     1
                 };
-                print_error(error, code, cli.json);
+                print_error(error, code, cli.json, cli.color);
                 ExitCode::from(code)
             }
         };
@@ -129,7 +138,7 @@ fn main() -> ExitCode {
                 unreachable!("offline commands are dispatched before starting the runtime")
             }
             cli::Command::Serve(args) => {
-                let mut logging = logging::Logging::init();
+                let mut logging = logging::Logging::init(cli::Paint::stderr(cli.color).enabled());
                 match serve(&args, cli.socket.as_deref(), &mut logging).await {
                     Ok(()) => 0,
                     Err(error) => {
@@ -143,7 +152,7 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            cli::Command::Download(args) => match download::run(&args, cli.json).await {
+            cli::Command::Download(args) => match download::run(&args, cli.json, cli.color).await {
                 Ok(()) => 0,
                 Err(error) => {
                     if error.kind() == io::ErrorKind::Interrupted {
@@ -154,12 +163,12 @@ fn main() -> ExitCode {
                         } else {
                             1
                         };
-                        print_error(error, code, cli.json);
+                        print_error(error, code, cli.json, cli.color);
                         code
                     }
                 }
             },
-            cli::Command::Extract(args) => match extract::run(&args, cli.json).await {
+            cli::Command::Extract(args) => match extract::run(&args, cli.json, cli.color).await {
                 Ok(()) => 0,
                 Err(error) => {
                     if error.kind() == io::ErrorKind::Interrupted {
@@ -170,20 +179,22 @@ fn main() -> ExitCode {
                             io::ErrorKind::NotFound => 3,
                             _ => 1,
                         };
-                        print_error(error, code, cli.json);
+                        print_error(error, code, cli.json, cli.color);
                         code
                     }
                 }
             },
-            cli::Command::Client(command) => match cli::run(command, cli.socket, cli.json).await {
-                Ok(()) => 0,
-                Err(cli::Error::Interrupted) => 130,
-                Err(e) => {
-                    let code = e.code();
-                    print_error(e, code, cli.json);
-                    code
+            cli::Command::Client(command) => {
+                match cli::run(command, cli.socket, cli.json, cli.color).await {
+                    Ok(()) => 0,
+                    Err(cli::Error::Interrupted) => 130,
+                    Err(e) => {
+                        let code = e.code();
+                        print_error(e, code, cli.json, cli.color);
+                        code
+                    }
                 }
-            },
+            }
         }
     });
     ExitCode::from(code)
@@ -236,6 +247,7 @@ fn check_config(
     args: &cli::ServeArgs,
     socket: Option<&std::path::Path>,
     json: bool,
+    color: clap::ColorChoice,
 ) -> io::Result<()> {
     let config = load_config(args, socket)?;
     if json {
@@ -255,10 +267,21 @@ fn check_config(
                 "remote_storage": config.remote_storage.is_some(),
             })
         );
-    } else if let Some(path) = &args.config {
-        println!("Configuration valid: {}", path.display());
     } else {
-        println!("Configuration valid (built-in defaults)");
+        let paint = cli::Paint::stdout(color);
+        if let Some(path) = &args.config {
+            println!(
+                "{} {}",
+                paint.bold_green("Configuration valid:"),
+                paint.cyan(path.display())
+            );
+        } else {
+            println!(
+                "{} {}",
+                paint.bold_green("Configuration valid"),
+                paint.dim("(built-in defaults)")
+            );
+        }
     }
     Ok(())
 }

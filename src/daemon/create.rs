@@ -66,7 +66,7 @@ fn nonzero_threads(value: &str) -> Result<usize, String> {
     Ok(n)
 }
 
-pub fn run(args: &Arguments, json: bool) -> io::Result<()> {
+pub fn run(args: &Arguments, json: bool, color: clap::ColorChoice) -> io::Result<()> {
     let defaults = Options::default();
     let options = Options {
         format: args.format,
@@ -106,12 +106,16 @@ pub fn run(args: &Arguments, json: bool) -> io::Result<()> {
         vacant(output)?;
     }
     let tty = io::stderr().is_terminal();
+    let err_paint = crate::cli::Paint::stderr(color);
     let progress = args.verbose || tty;
     let mut printed = false;
     let torrent = create::create(&args.target, &options, &mut |done, total| {
         if progress {
             if tty {
-                eprint!("\rHashed {done} of {total} pieces.");
+                eprint!(
+                    "\r\x1b[2K{} {done} of {total} pieces.",
+                    err_paint.cyan("Hashed")
+                );
             } else {
                 eprintln!("Hashed {done} of {total} pieces.");
             }
@@ -147,7 +151,13 @@ pub fn run(args: &Arguments, json: bool) -> io::Result<()> {
             })
         );
     } else {
-        println!("Created {} ({})", output.display(), torrent.info_hash);
+        let paint = crate::cli::Paint::stdout(color);
+        println!(
+            "{} {} ({})",
+            paint.bold_green("Created"),
+            paint.cyan(output.display()),
+            paint.dim(torrent.info_hash)
+        );
     }
     Ok(())
 }

@@ -205,3 +205,54 @@ async fn client_commands_are_top_level_without_a_ctl_alias() {
             .success()
     );
 }
+
+#[tokio::test]
+async fn version_flags_and_color_control() {
+    let mut outputs = Vec::new();
+    for flag in ["-V", "--version"] {
+        let out = Command::new(BIN).arg(flag).output().await.unwrap();
+        assert!(
+            out.status.success(),
+            "{flag}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            text.starts_with(concat!("spill ", env!("CARGO_PKG_VERSION"), " (")),
+            "{flag}: unexpected version output: {text:?}"
+        );
+        assert!(text.trim_end().ends_with(')'), "{flag}: {text:?}");
+        outputs.push(text);
+    }
+    assert_eq!(outputs[0], outputs[1]);
+
+    let colored = Command::new(BIN)
+        .args(["--color=always", "--help"])
+        .output()
+        .await
+        .unwrap();
+    assert!(colored.status.success());
+    assert!(String::from_utf8(colored.stdout).unwrap().contains("\x1b["));
+
+    let plain = Command::new(BIN)
+        .env("CLICOLOR_FORCE", "1")
+        .args(["--color=never", "--help"])
+        .output()
+        .await
+        .unwrap();
+    assert!(plain.status.success());
+    assert!(!String::from_utf8(plain.stdout).unwrap().contains("\x1b["));
+
+    let check_json = Command::new(BIN)
+        .args(["--color=always", "--json", "serve", "--check"])
+        .output()
+        .await
+        .unwrap();
+    assert!(check_json.status.success());
+    let json_text = String::from_utf8(check_json.stdout).unwrap();
+    assert!(!json_text.contains("\x1b["));
+    assert_eq!(
+        serde_json::from_str::<Value>(&json_text).unwrap()["valid"],
+        true
+    );
+}

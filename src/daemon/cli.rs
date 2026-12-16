@@ -3,9 +3,13 @@ use crate::{
     config,
     control::{Request, Response},
 };
-use clap::{Parser, Subcommand};
+use clap::{
+    ColorChoice, Parser, Subcommand,
+    builder::styling::{AnsiColor, Effects, Styles},
+};
 use serde_json::{Map, Value};
 use std::{
+    fmt,
     io::{self, IsTerminal, Read},
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -13,20 +17,159 @@ use std::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+const VERSION: &str = env!("SPILL_VERSION");
+
+const STYLES: Styles = Styles::styled()
+    .header(AnsiColor::Green.on_default().effects(Effects::BOLD))
+    .usage(AnsiColor::Green.on_default().effects(Effects::BOLD))
+    .literal(AnsiColor::Cyan.on_default().effects(Effects::BOLD))
+    .placeholder(AnsiColor::Cyan.on_default())
+    .error(AnsiColor::Red.on_default().effects(Effects::BOLD))
+    .valid(AnsiColor::Green.on_default())
+    .invalid(AnsiColor::Yellow.on_default());
+
+#[derive(Clone, Copy)]
+pub(crate) struct Paint(bool);
+
+pub(crate) struct Styled<T>(Option<&'static str>, T);
+
+impl<T: fmt::Display> fmt::Display for Styled<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(code) = self.0 {
+            f.write_str(code)?;
+            self.1.fmt(f)?;
+            f.write_str("\x1b[0m")
+        } else {
+            self.1.fmt(f)
+        }
+    }
+}
+
+impl Paint {
+    pub(crate) fn stdout(choice: ColorChoice) -> Self {
+        Self(should_color(choice, io::stdout().is_terminal()))
+    }
+    pub(crate) fn stderr(choice: ColorChoice) -> Self {
+        Self(should_color(choice, io::stderr().is_terminal()))
+    }
+    pub(crate) fn enabled(self) -> bool {
+        self.0
+    }
+    fn wrap<T>(self, code: &'static str, value: T) -> Styled<T> {
+        Styled(self.0.then_some(code), value)
+    }
+    pub(crate) fn bold<T>(self, value: T) -> Styled<T> {
+        self.wrap("\x1b[1m", value)
+    }
+    pub(crate) fn dim<T>(self, value: T) -> Styled<T> {
+        self.wrap("\x1b[2m", value)
+    }
+    pub(crate) fn red<T>(self, value: T) -> Styled<T> {
+        self.wrap("\x1b[31m", value)
+    }
+    pub(crate) fn bold_red<T>(self, value: T) -> Styled<T> {
+        self.wrap("\x1b[1;31m", value)
+    }
+    pub(crate) fn green<T>(self, value: T) -> Styled<T> {
+        self.wrap("\x1b[32m", value)
+    }
+    pub(crate) fn bold_green<T>(self, value: T) -> Styled<T> {
+        self.wrap("\x1b[1;32m", value)
+    }
+    pub(crate) fn yellow<T>(self, value: T) -> Styled<T> {
+        self.wrap("\x1b[33m", value)
+    }
+    pub(crate) fn bold_yellow<T>(self, value: T) -> Styled<T> {
+        self.wrap("\x1b[1;33m", value)
+    }
+    pub(crate) fn cyan<T>(self, value: T) -> Styled<T> {
+        self.wrap("\x1b[36m", value)
+    }
+    pub(crate) fn bold_cyan<T>(self, value: T) -> Styled<T> {
+        self.wrap("\x1b[1;36m", value)
+    }
+    pub(crate) fn state(self, state: &str) -> Styled<&str> {
+        match state {
+            "seeding" => self.green(state),
+            "downloading" => self.cyan(state),
+            "metadata" | "checking" | "recovering" | "starting" => self.yellow(state),
+            "retrying" => self.red(state),
+            "paused" | "queued" | "stopping" => self.dim(state),
+            _ => Styled(None, state),
+        }
+    }
+}
+
+fn should_color(choice: ColorChoice, is_tty: bool) -> bool {
+    match choice {
+        ColorChoice::Always => true,
+        ColorChoice::Never => false,
+        ColorChoice::Auto => {
+            if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+                return false;
+            }
+            if std::env::var_os("CLICOLOR_FORCE").is_some_and(|v| !v.is_empty() && v != "0") {
+                return true;
+            }
+            if std::env::var_os("CLICOLOR").is_some_and(|v| v == "0") {
+                return false;
+            }
+            is_tty && std::env::var_os("TERM").is_none_or(|v| v != "dumb")
+        }
+    }
+}
+
+pub fn early_color_choice() -> ColorChoice {
+    let mut args = std::env::args_os().skip(1);
+    let mut choice = ColorChoice::Auto;
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        let value = if arg == "--color" {
+            args.next()
+        } else {
+            arg.to_str()
+                .and_then(|s| s.strip_prefix("--color="))
+                .map(std::ffi::OsString::from)
+        };
+        if let Some(value) = value {
+            match value.to_str() {
+                Some("always") => choice = ColorChoice::Always,
+                Some("never") => choice = ColorChoice::Never,
+                Some("auto") => choice = ColorChoice::Auto,
+                _ => {}
+            }
+        }
+    }
+    choice
+}
+
 #[derive(Parser)]
 #[command(
     name = "spill",
-    version,
+    version = VERSION,
+    styles = STYLES,
     about = "A modern torrent client built in Rust",
     after_help = "Run `spill serve` in one terminal (or `spill service install` to run in the background), then control it from another terminal or http://127.0.0.1:8080.\n`spill download`, `spill create`, `spill inspect` and `spill verify` work without a daemon. Torrent IDs and full-hash aliases accept unambiguous prefixes.\nUse --json for automation. Guide: https://spill.rs/docs/ | Rust engine: https://docs.rs/spill"
 )]
 pub struct Cli {
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Global options")]
     /// Unix control socket path (client commands default to SPILL_SOCKET or platform default; serve overrides control_socket).
     pub socket: Option<PathBuf>,
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Global options")]
     /// Print response data (and errors) as JSON for automation.
     pub json: bool,
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        default_value_t = ColorChoice::Auto,
+        value_name = "WHEN",
+        help_heading = "Global options"
+    )]
+    /// Control the use of color in output.
+    pub color: ColorChoice,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -408,19 +551,30 @@ fn human_duration(seconds: u64) -> String {
         format!("{}d {}h", seconds / 86_400, (seconds % 86_400) / 3600)
     }
 }
-fn list_text(rows: &[Value]) {
+fn list_text(rows: &[Value], paint: Paint) {
     println!(
-        "{:<12}  {:<11}  {:>25}  {:>10}  {:>10}  {:>5}  {:>8}  NAME",
-        "ID", "STATE", "PROGRESS", "DOWN", "UP", "PEERS", "ETA"
+        "{}  {}  {}  {}  {}  {}  {}  {}",
+        paint.bold_green(format!("{:<12}", "ID")),
+        paint.bold_green(format!("{:<11}", "STATE")),
+        paint.bold_green(format!("{:>25}", "PROGRESS")),
+        paint.bold_green(format!("{:>10}", "DOWN")),
+        paint.bold_green(format!("{:>10}", "UP")),
+        paint.bold_green(format!("{:>5}", "PEERS")),
+        paint.bold_green(format!("{:>8}", "ETA")),
+        paint.bold_green("NAME"),
     );
     if rows.is_empty() && io::stdout().is_terminal() {
-        println!("(no torrents — run 'spill add <file-or-magnet>' or open the web UI)");
+        println!(
+            "{}",
+            paint.dim("(no torrents — run 'spill add <file-or-magnet>' or open the web UI)")
+        );
         return;
     }
     for row in rows {
         let id = row["id"].as_str().unwrap_or("");
         let short = &id[..id.len().min(12)];
         let state = row["state"].as_str().unwrap_or("?");
+        let completed = row["completed"] == true;
         let (progress, remaining) = if row["total_bytes"].is_null() {
             ("-".to_owned(), 0)
         } else {
@@ -430,7 +584,7 @@ fn list_text(rows: &[Value]) {
             let verified = row["wanted_verified_bytes"]
                 .as_u64()
                 .unwrap_or_else(|| row["verified_bytes"].as_u64().unwrap_or(0));
-            let pct = if row["completed"] == true {
+            let pct = if completed {
                 100.0
             } else if wanted == 0 {
                 0.0
@@ -453,30 +607,72 @@ fn list_text(rows: &[Value]) {
             .as_f64()
             .unwrap_or(0.0);
         let peers = row["transfer"]["active_peers"].as_u64().unwrap_or(0);
-        let eta = if row["completed"] == true || remaining == 0 || down <= 0.0 {
+        let eta = if completed || remaining == 0 || down <= 0.0 {
             "-".to_owned()
         } else {
             human_duration((remaining as f64 / down).round() as u64)
         };
         let name = clean(row["name"].as_str().unwrap_or("magnet"));
-        let tag = if row["remote"] == true { " [s3]" } else { "" };
+        let tag = if row["remote"] == true {
+            paint.cyan(" [s3]")
+        } else {
+            Styled(None, "")
+        };
+        let progress_cell = if progress == "-" {
+            paint.dim(progress)
+        } else if completed {
+            paint.green(progress)
+        } else {
+            Styled(None, progress)
+        };
+        let down_text = human_rate(down);
+        let down_cell = if down > 0.0 {
+            paint.cyan(down_text)
+        } else {
+            paint.dim(down_text)
+        };
+        let up_text = human_rate(up);
+        let up_cell = if up > 0.0 {
+            paint.green(up_text)
+        } else {
+            paint.dim(up_text)
+        };
+        let peers_cell = if peers == 0 {
+            paint.dim(peers)
+        } else {
+            Styled(None, peers)
+        };
+        let eta_cell = if eta == "-" {
+            paint.dim(eta)
+        } else {
+            Styled(None, eta)
+        };
         println!(
-            "{short:<12}  {state:<11}  {progress:>25}  {:>10}  {:>10}  {peers:>5}  {eta:>8}  {name}{tag}",
-            human_rate(down),
-            human_rate(up)
+            "{:<12}  {:<11}  {:>25}  {:>10}  {:>10}  {:>5}  {:>8}  {name}{tag}",
+            paint.cyan(short),
+            paint.state(state),
+            progress_cell,
+            down_cell,
+            up_cell,
+            peers_cell,
+            eta_cell,
         );
         if let Some(error) = row["last_error"].as_str() {
-            println!("  Error: {}", clean(error));
+            println!("  {} {}", paint.bold_red("Error:"), clean(error));
         }
         if let Some(error) = row["tracker_error"].as_str() {
-            println!("  Tracker: {}", clean(error));
+            println!("  {} {}", paint.bold_yellow("Tracker:"), clean(error));
         }
     }
 }
-fn files_text(files: &[Value]) {
+fn files_text(files: &[Value], paint: Paint) {
     println!(
-        "{:>5}  {:>10}  {:>6}  {:<8}  PATH",
-        "INDEX", "SIZE", "DONE", "PRIORITY"
+        "{}  {}  {}  {}  {}",
+        paint.bold_green(format!("{:>5}", "INDEX")),
+        paint.bold_green(format!("{:>10}", "SIZE")),
+        paint.bold_green(format!("{:>6}", "DONE")),
+        paint.bold_green(format!("{:<8}", "PRIORITY")),
+        paint.bold_green("PATH"),
     );
     for file in files {
         let index = file["index"].as_u64().unwrap_or(0);
@@ -498,50 +694,107 @@ fn files_text(files: &[Value]) {
         };
         let priority = file["priority"].as_str().unwrap_or("?");
         let path = clean(file["path"].as_str().unwrap_or(""));
-        let tag = if padding { " [padding]" } else { "" };
-        println!("{index:>5}  {length:>10}  {done:>6}  {priority:<8}  {path}{tag}");
+        let skipped = padding || priority == "skip";
+        let length_cell = if skipped {
+            paint.dim(length)
+        } else {
+            Styled(None, length)
+        };
+        let done_cell = if done == "100%" {
+            paint.green(done)
+        } else if done == "-" || skipped {
+            paint.dim(done)
+        } else {
+            Styled(None, done)
+        };
+        let priority_cell = match priority {
+            "high" => paint.bold_cyan(priority),
+            "skip" => paint.dim(priority),
+            _ => Styled(None, priority),
+        };
+        let path_cell = if skipped {
+            paint.dim(path)
+        } else {
+            Styled(None, path)
+        };
+        let tag = if padding {
+            paint.dim(" [padding]")
+        } else {
+            Styled(None, "")
+        };
+        println!(
+            "{:>5}  {:>10}  {:>6}  {:<8}  {path_cell}{tag}",
+            paint.dim(index),
+            length_cell,
+            done_cell,
+            priority_cell,
+        );
     }
 }
-fn get_text(row: &Value) {
+fn get_text(row: &Value, paint: Paint) {
     let name = clean(row["name"].as_str().unwrap_or("magnet"));
-    println!("{:<18} {name}", "Name:");
-    println!("{:<18} {}", "ID:", row["id"].as_str().unwrap_or(""));
-    println!("{:<18} {}", "Format:", row["format"].as_str().unwrap_or(""));
+    println!("{:<18} {}", paint.dim("Name:"), paint.bold(name));
+    println!(
+        "{:<18} {}",
+        paint.dim("ID:"),
+        paint.cyan(row["id"].as_str().unwrap_or(""))
+    );
+    println!(
+        "{:<18} {}",
+        paint.dim("Format:"),
+        row["format"].as_str().unwrap_or("")
+    );
     if let Some(v1) = row["v1"].as_str() {
-        println!("{:<18} {v1}", "SHA-1:");
+        println!("{:<18} {}", paint.dim("SHA-1:"), paint.cyan(v1));
     }
     if let Some(v2) = row["v2"].as_str() {
-        println!("{:<18} {v2}", "SHA-256:");
+        println!("{:<18} {}", paint.dim("SHA-256:"), paint.cyan(v2));
     }
+    let state = row["state"].as_str().unwrap_or("?");
+    let intent = row["intent"].as_str().unwrap_or("?");
     println!(
-        "{:<18} {} (intent: {})",
-        "State:",
-        row["state"].as_str().unwrap_or("?"),
-        row["intent"].as_str().unwrap_or("?")
+        "{:<18} {} {}",
+        paint.dim("State:"),
+        paint.state(state),
+        paint.dim(format!("(intent: {intent})"))
     );
     if row["remote"] == true {
-        println!("{:<18} remote (S3)", "Storage:");
+        println!(
+            "{:<18} {}",
+            paint.dim("Storage:"),
+            paint.cyan("remote (S3)")
+        );
     } else if let Some(dir) = row["output_dir"].as_str() {
-        println!("{:<18} {}", "Save to:", clean(dir));
+        println!("{:<18} {}", paint.dim("Save to:"), paint.cyan(clean(dir)));
     }
     if let Some(total) = row["total_bytes"].as_u64() {
         let wanted = row["wanted_bytes"].as_u64().unwrap_or(total);
         let verified = row["wanted_verified_bytes"].as_u64().unwrap_or(0);
-        let pct = if row["completed"] == true {
+        let completed = row["completed"] == true;
+        let pct = if completed {
             100.0
         } else if wanted == 0 {
             0.0
         } else {
             (100.0 * verified as f64 / wanted as f64).min(99.9)
         };
-        println!(
-            "{:<18} {} / {} ({pct:.1}%)",
-            "Progress:",
+        let summary = format!(
+            "{} / {} ({pct:.1}%)",
             human_bytes(verified),
             human_bytes(wanted)
         );
+        let summary = if completed {
+            paint.green(summary)
+        } else {
+            Styled(None, summary)
+        };
+        println!("{:<18} {summary}", paint.dim("Progress:"));
     } else {
-        println!("{:<18} awaiting metadata", "Progress:");
+        println!(
+            "{:<18} {}",
+            paint.dim("Progress:"),
+            paint.yellow("awaiting metadata")
+        );
     }
     if let Some(transfer) = row["transfer"].as_object() {
         let down = transfer
@@ -556,11 +809,21 @@ fn get_text(row: &Value) {
             .get("active_peers")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        let down_text = human_rate(down);
+        let up_text = human_rate(up);
         println!(
             "{:<18} down {}  up {}  peers {peers}",
-            "Transfer:",
-            human_rate(down),
-            human_rate(up)
+            paint.dim("Transfer:"),
+            if down > 0.0 {
+                paint.cyan(down_text)
+            } else {
+                paint.dim(down_text)
+            },
+            if up > 0.0 {
+                paint.green(up_text)
+            } else {
+                paint.dim(up_text)
+            },
         );
     }
     let dl = row["downloaded_bytes"].as_u64().unwrap_or(0);
@@ -568,7 +831,7 @@ fn get_text(row: &Value) {
     let seed_secs = row["seed_seconds"].as_f64().unwrap_or(0.0) as u64;
     println!(
         "{:<18} down {}  up {}  seed {}",
-        "Lifetime:",
+        paint.dim("Lifetime:"),
         human_bytes(dl),
         human_bytes(ul),
         human_duration(seed_secs)
@@ -589,68 +852,89 @@ fn get_text(row: &Value) {
                 format!("{}/s", human_bytes(n))
             }
         };
-        println!("{:<18} down {}  up {}", "Caps:", cap(dl_cap), cap(ul_cap));
+        println!(
+            "{:<18} down {}  up {}",
+            paint.dim("Caps:"),
+            cap(dl_cap),
+            cap(ul_cap)
+        );
         let sources: Vec<_> = ["trackers", "dht", "pex", "web_seeds"]
             .into_iter()
             .filter(|k| settings.get(*k) == Some(&Value::Bool(true)))
             .collect();
         println!(
             "{:<18} {}",
-            "Sources:",
+            paint.dim("Sources:"),
             if sources.is_empty() {
-                "none".to_owned()
+                paint.dim("none".to_owned())
             } else {
-                sources.join(", ")
+                Styled(None, sources.join(", "))
             }
         );
     }
     if let Some(error) = row["last_error"].as_str() {
-        println!("{:<18} {}", "Error:", clean(error));
+        println!("{:<18} {}", paint.bold_red("Error:"), clean(error));
     }
     if let Some(error) = row["tracker_error"].as_str() {
-        println!("{:<18} {}", "Tracker warning:", clean(error));
+        println!(
+            "{:<18} {}",
+            paint.bold_yellow("Tracker warning:"),
+            clean(error)
+        );
     }
     if let Some(error) = row["transfer"]["metadata_error"].as_str() {
-        println!("{:<18} {}", "Metadata error:", clean(error));
+        println!(
+            "{:<18} {}",
+            paint.bold_yellow("Metadata error:"),
+            clean(error)
+        );
     }
 }
-fn health_text(data: &Value) {
-    println!("{:<26} {}", "Version:", data["version"].as_str().unwrap());
-    println!("{:<26} {}", "PID:", data["pid"]);
-    println!("{:<26} {}", "Running torrents:", data["running"]);
+fn health_text(data: &Value, paint: Paint) {
     println!(
         "{:<26} {}",
-        "Web UI:",
+        paint.dim("Version:"),
+        paint.bold(data["version"].as_str().unwrap())
+    );
+    println!("{:<26} {}", paint.dim("PID:"), data["pid"]);
+    println!("{:<26} {}", paint.dim("Running torrents:"), data["running"]);
+    println!(
+        "{:<26} {}",
+        paint.dim("Web UI:"),
         match data["web_listen"].as_str() {
-            Some(addr) => format!("http://{addr}"),
-            None => "disabled".into(),
+            Some(addr) => paint.cyan(format!("http://{addr}")),
+            None => paint.dim("disabled".into()),
         }
     );
     if let Some(dir) = data["download_dir"].as_str() {
-        println!("{:<26} {}", "Downloads:", clean(dir));
+        println!("{:<26} {}", paint.dim("Downloads:"), paint.cyan(clean(dir)));
     }
     if let Some(dir) = data["state_dir"].as_str() {
-        println!("{:<26} {}", "State dir:", clean(dir));
+        println!("{:<26} {}", paint.dim("State dir:"), paint.cyan(clean(dir)));
     }
     println!(
         "{:<26} {}",
-        "Admission:",
+        paint.dim("Admission:"),
         if data["admission_closed"] == true {
-            "closed"
+            paint.yellow("closed")
         } else {
-            "open"
+            paint.green("open")
         }
     );
-    println!("{:<26} {}", "Advertised port:", data["advertised_port"]);
+    println!(
+        "{:<26} {}",
+        paint.dim("Advertised port:"),
+        data["advertised_port"]
+    );
     for (label, key) in [
         ("Session download cap:", "download_limit"),
         ("Session upload cap:", "upload_limit"),
     ] {
         if let Some(rate) = data["bandwidth"][key].as_u64() {
             if rate == 0 {
-                println!("{label:<26} unlimited");
+                println!("{:<26} {}", paint.dim(label), paint.dim("unlimited"));
             } else {
-                println!("{label:<26} {}/s", human_bytes(rate));
+                println!("{:<26} {}/s", paint.dim(label), human_bytes(rate));
             }
         }
     }
@@ -659,18 +943,20 @@ fn health_text(data: &Value) {
             ("TCP listener:", "tcp_listen"),
             ("UDP listener:", "udp_listen"),
         ] {
-            println!(
-                "{label:<26} {}",
-                network[key].as_str().unwrap_or("not running")
-            );
+            let value = match network[key].as_str() {
+                Some(addr) => Styled(None, addr),
+                None => paint.dim("not running"),
+            };
+            println!("{:<26} {value}", paint.dim(label));
         }
         for (label, key) in [("uTP:", "utp_enabled"), ("DHT:", "dht_enabled")] {
             println!(
-                "{label:<26} {}",
+                "{:<26} {}",
+                paint.dim(label),
                 if network[key] == true {
-                    "enabled"
+                    paint.green("enabled")
                 } else {
-                    "disabled"
+                    paint.dim("disabled")
                 }
             );
         }
@@ -678,22 +964,22 @@ fn health_text(data: &Value) {
             let inbound = &network[key];
             println!(
                 "{:<26} {} ({} public)",
-                format!("Inbound {transport} peers:"),
+                paint.dim(format!("Inbound {transport} peers:")),
                 inbound["active"],
                 inbound["active_public"]
             );
             println!(
                 "{:<26} {} ({} public)",
-                format!("Inbound {transport} handshakes:"),
+                paint.dim(format!("Inbound {transport} handshakes:")),
                 inbound["total"],
                 inbound["public_total"]
             );
             println!(
                 "{:<26} {}",
-                format!("Last public {transport}:"),
+                paint.dim(format!("Last public {transport}:")),
                 match inbound["last_public_ago_secs"].as_u64() {
-                    Some(seconds) => format!("{} ago", human_duration(seconds)),
-                    None => "none observed since startup".into(),
+                    Some(seconds) => Styled(None, format!("{} ago", human_duration(seconds))),
+                    None => paint.dim("none observed since startup".into()),
                 }
             );
         }
@@ -701,50 +987,63 @@ fn health_text(data: &Value) {
     let lsd = &data["network"]["lsd"];
     println!(
         "{:<26} {}",
-        "Local discovery:",
+        paint.dim("Local discovery:"),
         if lsd["enabled"] != true {
-            "disabled"
+            paint.dim("disabled")
         } else if lsd["active"] == true {
-            "listening"
+            paint.green("listening")
         } else {
-            "unavailable"
+            paint.yellow("unavailable")
         }
     );
     if let Some(error) = lsd["last_error"].as_str() {
-        println!("{:<26} {}", "Local discovery error:", clean(error));
+        println!(
+            "{:<26} {}",
+            paint.bold_red("Local discovery error:"),
+            clean(error)
+        );
     }
     let mapping = &data["port_mapping"];
     println!(
         "{:<26} {}",
-        "Port mapping:",
+        paint.dim("Port mapping:"),
         if mapping["enabled"] != true {
-            "disabled"
+            paint.dim("disabled")
+        } else if let Some(protocol) = mapping["protocol"].as_str() {
+            paint.green(protocol)
         } else {
-            mapping["protocol"].as_str().unwrap_or("not established")
+            paint.yellow("not established")
         }
     );
     if let Some(error) = mapping["last_error"].as_str() {
-        println!("{:<26} {}", "Port mapping error:", clean(error));
+        println!(
+            "{:<26} {}",
+            paint.bold_red("Port mapping error:"),
+            clean(error)
+        );
     }
     let logging = &data["logging"];
     let log_status = if logging["file_enabled"] != true {
-        "disabled".to_owned()
+        paint.dim("disabled".to_owned())
     } else if logging["write_failed"] == true {
-        format!(
+        paint.red(format!(
             "write failed ({} dropped)",
             logging["events_dropped"].as_u64().unwrap_or(0)
-        )
+        ))
     } else if logging["events_dropped"].as_u64().unwrap_or(0) > 0 {
-        format!(
+        paint.yellow(format!(
             "ok ({} dropped)",
             logging["events_dropped"].as_u64().unwrap_or(0)
-        )
+        ))
     } else if let Some(path) = logging["path"].as_str() {
-        format!("ok ({})", clean(path))
+        Styled(
+            None,
+            format!("{} ({})", paint.green("ok"), paint.cyan(clean(path))),
+        )
     } else {
-        "ok".to_owned()
+        paint.green("ok".to_owned())
     };
-    println!("{:<26} {log_status}", "Debug log:");
+    println!("{:<26} {log_status}", paint.dim("Debug log:"));
 }
 
 fn build_add_request(
@@ -832,6 +1131,7 @@ async fn run_batch(
     socket: &Path,
     ids: Vec<String>,
     json: bool,
+    err_paint: Paint,
     mut build: impl FnMut(String) -> Request,
     mut print_one: impl FnMut(&str, &Value),
 ) -> Result<(), Error> {
@@ -851,7 +1151,7 @@ async fn run_batch(
                     serde_json::json!({"id": id, "error": err.to_string(), "code": err.code()})
                 );
             } else {
-                eprintln!("{id}: {err}");
+                eprintln!("{} {id}: {err}", err_paint.bold_red("error:"));
             }
             if first_error.is_none() {
                 first_error = Some(err);
@@ -889,6 +1189,8 @@ async fn run_add(
     paused: bool,
     settings: Vec<String>,
     json: bool,
+    paint: Paint,
+    err_paint: Paint,
 ) -> Result<(), Error> {
     let single = sources.len() == 1;
     let mut results = Vec::with_capacity(sources.len());
@@ -911,7 +1213,7 @@ async fn run_add(
                         serde_json::json!({"source": source, "error": err.to_string(), "code": err.code()})
                     );
                 } else {
-                    eprintln!("{source}: {err}");
+                    eprintln!("{} {source}: {err}", err_paint.bold_red("error:"));
                 }
                 if first_error.is_none() {
                     first_error = Some(err);
@@ -931,7 +1233,7 @@ async fn run_add(
                     serde_json::json!({"source": source, "error": err.to_string(), "code": err.code()})
                 );
             } else {
-                eprintln!("{source}: {err}");
+                eprintln!("{} {source}: {err}", err_paint.bold_red("error:"));
             }
             if first_error.is_none() {
                 first_error = Some(err);
@@ -941,7 +1243,7 @@ async fn run_add(
         if json {
             results.push(response.data);
         } else {
-            println!("{}", response.data["id"].as_str().unwrap_or(""));
+            println!("{}", paint.cyan(response.data["id"].as_str().unwrap_or("")));
         }
     }
     if json {
@@ -991,6 +1293,7 @@ async fn run_wait(
     ids: Vec<String>,
     timeout: Option<u64>,
     json: bool,
+    paint: Paint,
 ) -> Result<(), Error> {
     let interrupted = crate::interrupt();
     tokio::pin!(interrupted);
@@ -1018,13 +1321,17 @@ async fn run_wait(
         for row in &snapshots {
             let id = row["id"].as_str().unwrap_or("");
             let name = clean(row["name"].as_str().unwrap_or("magnet"));
-            println!("completed {id} ({name})");
+            println!(
+                "{} {} ({name})",
+                paint.bold_green("completed"),
+                paint.cyan(id)
+            );
         }
     }
     Ok(())
 }
 
-async fn run_logs(socket: &Path, follow: bool, json: bool) -> Result<(), Error> {
+async fn run_logs(socket: &Path, follow: bool, json: bool, err_paint: Paint) -> Result<(), Error> {
     use std::io::Write;
     let interrupted = crate::interrupt();
     tokio::pin!(interrupted);
@@ -1043,7 +1350,10 @@ async fn run_logs(socket: &Path, follow: bool, json: bool) -> Result<(), Error> 
                 return Ok(());
             }
         } else if response.data["enabled"] != true {
-            eprintln!("File logging is disabled (set logging.file_enabled = true and restart).");
+            eprintln!(
+                "{} File logging is disabled (set logging.file_enabled = true and restart).",
+                err_paint.bold_yellow("warning:")
+            );
             return Ok(());
         } else {
             let text = response.data["text"].as_str().unwrap_or("");
@@ -1087,6 +1397,7 @@ async fn run_export(
     id: String,
     output: Option<PathBuf>,
     json: bool,
+    paint: Paint,
 ) -> Result<(), Error> {
     if let Some(path) = &output {
         crate::create::vacant(path).map_err(|e| Error::Remote(1, e.to_string()))?;
@@ -1121,7 +1432,12 @@ async fn run_export(
                 })
             );
         } else {
-            println!("Exported {} ({id})", path.display());
+            println!(
+                "{} {} ({})",
+                paint.bold_green("Exported"),
+                paint.cyan(path.display()),
+                paint.dim(id)
+            );
         }
     } else {
         use std::io::Write;
@@ -1132,7 +1448,14 @@ async fn run_export(
     Ok(())
 }
 
-pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Result<(), Error> {
+pub async fn run(
+    command: Operation,
+    socket: Option<PathBuf>,
+    json: bool,
+    color: ColorChoice,
+) -> Result<(), Error> {
+    let paint = Paint::stdout(color);
+    let err_paint = Paint::stderr(color);
     let socket = socket
         .or_else(|| {
             std::env::var_os("SPILL_SOCKET")
@@ -1158,6 +1481,8 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
                 paused,
                 settings,
                 json,
+                paint,
+                err_paint,
             )
             .await;
         }
@@ -1167,8 +1492,15 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
                 &socket,
                 ids,
                 json,
+                err_paint,
                 |id| Request::Pause { id },
-                |_, data| println!("paused {}", data["id"].as_str().unwrap_or("")),
+                |_, data| {
+                    println!(
+                        "{} {}",
+                        paint.yellow("paused"),
+                        paint.cyan(data["id"].as_str().unwrap_or(""))
+                    )
+                },
             )
             .await;
         }
@@ -1178,8 +1510,15 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
                 &socket,
                 ids,
                 json,
+                err_paint,
                 |id| Request::Resume { id },
-                |_, data| println!("resumed {}", data["id"].as_str().unwrap_or("")),
+                |_, data| {
+                    println!(
+                        "{} {}",
+                        paint.green("resumed"),
+                        paint.cyan(data["id"].as_str().unwrap_or(""))
+                    )
+                },
             )
             .await;
         }
@@ -1188,8 +1527,15 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
                 &socket,
                 ids,
                 json,
+                err_paint,
                 |id| Request::Recheck { id },
-                |_, data| println!("rechecking {}", data["id"].as_str().unwrap_or("")),
+                |_, data| {
+                    println!(
+                        "{} {}",
+                        paint.yellow("rechecking"),
+                        paint.cyan(data["id"].as_str().unwrap_or(""))
+                    )
+                },
             )
             .await;
         }
@@ -1199,8 +1545,9 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
                 &socket,
                 ids,
                 json,
+                err_paint,
                 |id| Request::Reannounce { id },
-                |id, _| println!("reannounced {id}"),
+                |id, _| println!("{} {}", paint.green("reannounced"), paint.cyan(id)),
             )
             .await;
         }
@@ -1212,30 +1559,39 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
                 &socket,
                 ids,
                 json,
+                err_paint,
                 |id| Request::Remove { id, delete_payload },
                 |_, data| {
-                    let id = data["removed"].as_str().unwrap_or("");
+                    let id = paint.cyan(data["removed"].as_str().unwrap_or(""));
                     if data["delete_payload"] == true {
                         if data["deleted_payload"] == true {
-                            println!("removed {id} (payload deleted)");
+                            println!(
+                                "{} {id} {}",
+                                paint.yellow("removed"),
+                                paint.dim("(payload deleted)")
+                            );
                         } else {
-                            println!("removed {id} (adopted files kept)");
+                            println!(
+                                "{} {id} {}",
+                                paint.yellow("removed"),
+                                paint.dim("(adopted files kept)")
+                            );
                         }
                     } else {
-                        println!("removed {id}");
+                        println!("{} {id}", paint.yellow("removed"));
                     }
                 },
             )
             .await;
         }
         Operation::Wait { ids, timeout } => {
-            return run_wait(&socket, ids, timeout, json).await;
+            return run_wait(&socket, ids, timeout, json, paint).await;
         }
         Operation::Export { id, output } => {
-            return run_export(&socket, id, output, json).await;
+            return run_export(&socket, id, output, json, paint).await;
         }
         Operation::Logs { follow } => {
-            return run_logs(&socket, follow, json).await;
+            return run_logs(&socket, follow, json, err_paint).await;
         }
         _ => {}
     }
@@ -1291,44 +1647,51 @@ pub async fn run(command: Operation, socket: Option<PathBuf>, json: bool) -> Res
             println!("{}", response.data);
         } else {
             match kind {
-                "get" => get_text(&response.data),
+                "get" => get_text(&response.data, paint),
                 "list" => list_text(
                     response.data["torrents"]
                         .as_array()
                         .map_or(&[], Vec::as_slice),
+                    paint,
                 ),
                 "status" => {
-                    health_text(&response.data["health"]);
+                    health_text(&response.data["health"], paint);
                     println!();
                     list_text(
                         response.data["torrents"]
                             .as_array()
                             .map_or(&[], Vec::as_slice),
+                        paint,
                     );
                 }
-                "files" => files_text(response.data["files"].as_array().map_or(&[], Vec::as_slice)),
+                "files" => files_text(
+                    response.data["files"].as_array().map_or(&[], Vec::as_slice),
+                    paint,
+                ),
                 "add-peers" => {
                     println!(
-                        "Queued {} peer(s) for {}",
+                        "{} {} peer(s) for {}",
+                        paint.bold_green("Queued"),
                         response.data["queued"].as_u64().unwrap_or(0),
-                        response.data["id"].as_str().unwrap_or("")
+                        paint.cyan(response.data["id"].as_str().unwrap_or(""))
                     );
                 }
-                "health" => health_text(&response.data),
+                "health" => health_text(&response.data, paint),
                 "set" | "set-bandwidth" => {
                     if let Some(settings) = response.data.as_object() {
                         for (key, value) in settings {
-                            println!("{key}={value}");
+                            println!("{}={}", paint.cyan(key), value);
                         }
                     }
                 }
                 "export-catalog" => {
                     println!(
-                        "exported catalog to {}",
-                        response.data["path"].as_str().unwrap_or("")
+                        "{} {}",
+                        paint.bold_green("exported catalog to"),
+                        paint.cyan(response.data["path"].as_str().unwrap_or(""))
                     );
                 }
-                "shutdown" => println!("daemon stopping"),
+                "shutdown" => println!("{}", paint.yellow("daemon stopping")),
                 _ => println!("{}", serde_json::to_string_pretty(&response.data).unwrap()),
             }
         }

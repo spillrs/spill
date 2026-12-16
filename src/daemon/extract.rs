@@ -37,7 +37,7 @@ pub struct Arguments {
     ca_bundle: Option<PathBuf>,
 }
 
-pub async fn run(args: &Arguments, json: bool) -> io::Result<()> {
+pub async fn run(args: &Arguments, json: bool, color: clap::ColorChoice) -> io::Result<()> {
     let loaded_config = match &args.config {
         Some(path) => {
             let config = Config::read(Some(path))?;
@@ -174,13 +174,15 @@ pub async fn run(args: &Arguments, json: bool) -> io::Result<()> {
         }
     });
     let show_progress = !json && io::stderr().is_terminal();
+    let err_paint = crate::cli::Paint::stderr(color);
     let result = destination
         .extract(&meta, &output_dir, cancel_rx, |done, total| {
             if show_progress {
                 let pct = 100.0 * f64::from(done) / f64::from(total.max(1));
                 let _ = write!(
                     io::stderr(),
-                    "\rExtracting {done}/{total} pieces ({pct:.1}%)   "
+                    "\r\x1b[2K{} {done}/{total} pieces ({pct:.1}%)",
+                    err_paint.cyan("Extracting")
                 );
                 let _ = io::stderr().flush();
             }
@@ -204,7 +206,14 @@ pub async fn run(args: &Arguments, json: bool) -> io::Result<()> {
             })
         );
     } else {
-        println!("Extracted {name} ({id}) to {}", output_dir.display());
+        let paint = crate::cli::Paint::stdout(color);
+        println!(
+            "{} {} ({}) to {}",
+            paint.bold_green("Extracted"),
+            paint.bold(name),
+            paint.dim(id),
+            paint.cyan(output_dir.display())
+        );
     }
     Ok(())
 }

@@ -99,7 +99,7 @@ Subscription IDs accept the 40-character DHT target, an unambiguous 64-character
 | `subscribe URI [--output DIR \| --remote] [--retention keep\|remove\|delete-payload] [--poll-interval DURATION] [--paused] [--set KEY=VALUE]...` | Subscribe to a BEP 46 `magnet:?xs=urn:btpk:...` feed (with optional `&s=<hex-salt>`). Polls the DHT immediately unless `--paused`, stores each resolved version under an isolated directory beneath `DIR` (default `download_dir`) or in S3 with `--remote`, and applies `--retention` (`keep` by default) to older owned versions. `--poll-interval` accepts seconds or duration units (minimum `60s`, default `30m`). |
 | `subscriptions` | List BEP 46 subscriptions with target, public key, salt, sequence number, current torrent ID, retention, pause state, timestamps, and last error. |
 | `pause-subscription ID` | Pause automatic polling and subscriber reannouncement for a subscription (without pausing its current torrent). |
-| `resume-subscription ID` | Resume automatic polling and subscriber reannouncement for a paused subscription. |
+| `resume-subscription ID` | Resume automatic polling and subscriber reannouncement for a paused subscription and trigger an immediate poll. |
 | `refresh-subscription ID` | Poll the DHT immediately for a subscription, bypassing its poll interval and paused state. |
 | `unsubscribe ID [--remove-torrent] [--delete-payload]` | Remove a subscription. `--remove-torrent` or `--delete-payload` also removes the current torrent only when it is owned by this subscription and not referenced by another subscription. |
 

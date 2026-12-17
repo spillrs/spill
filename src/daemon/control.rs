@@ -412,7 +412,14 @@ impl Control {
                     }
                     UnsubscribeError::Catalog(e) => Error::Catalog(e),
                 })?;
+            self.bep46.cancel_pending_poll(&target);
             let (removed_torrent, deleted_payload) = if let Some((torrent_id, intent)) = action {
+                if intent == Intent::RemoveDelete && !sub.remote {
+                    supervisor.register_version_dir_cleanup(
+                        torrent_id.clone(),
+                        sub.output_dir.join(&sub.target[..16]),
+                    );
+                }
                 let deleted = supervisor
                     .remove(&torrent_id, intent == Intent::RemoveDelete)
                     .await?;
@@ -794,6 +801,12 @@ impl Control {
                 let mutable =
                     spill::protocol::magnet::MutableMagnet::parse(&uri, Default::default())
                         .map_err(|e| Error::Invalid(e.to_string()))?;
+                let probe = mutable.resolve_uri(&spill::protocol::magnet::Bep46Payload {
+                    info_hash: spill::protocol::identity::InfoHashV1::from_bytes([0; 20]),
+                    name: None,
+                });
+                spill::protocol::magnet::Magnet::parse(&probe, Default::default())
+                    .map_err(|e| Error::Invalid(e.to_string()))?;
                 let retention = retention.unwrap_or_default();
                 if remote && retention == Retention::DeletePayload {
                     return Err(Error::Invalid(
@@ -822,7 +835,7 @@ impl Control {
                     target: encoding::hex_key(mutable.target().0),
                     pubkey: encoding::hex_key(*mutable.public_key()),
                     salt: mutable.salt().to_vec(),
-                    uri: mutable.to_uri(),
+                    uri,
                     name: mutable
                         .display_name()
                         .map(|n| String::from_utf8_lossy(n).into_owned()),
@@ -845,7 +858,7 @@ impl Control {
                 };
                 supervisor.db.insert_subscription(&sub)?;
                 if !paused {
-                    self.bep46.wake();
+                    self.bep46.wake_polls();
                 }
                 Ok(subscription_view(&sub))
             }
@@ -861,6 +874,7 @@ impl Control {
                     .db
                     .set_subscription_paused(&sub.target, true)?
                     .ok_or_else(|| Error::MissingSubscription(id))?;
+                self.bep46.cancel_pending_poll(&updated.target);
                 Ok(subscription_view(&updated))
             }
             Request::ResumeSubscription { id } => {
@@ -869,7 +883,7 @@ impl Control {
                     .db
                     .set_subscription_paused(&sub.target, false)?
                     .ok_or_else(|| Error::MissingSubscription(id))?;
-                self.bep46.wake();
+                self.bep46.request_poll(&updated.target);
                 Ok(subscription_view(&updated))
             }
             Request::RefreshSubscription { .. } | Request::Unsubscribe { .. } => {

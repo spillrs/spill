@@ -635,15 +635,61 @@ async fn subscription_lifecycle_salted_dirs_reannounce_ownership_and_restart() {
         assert_eq!(sub_a2["current_torrent_id"], seed_v1.info_hash.to_string());
         assert_eq!(sub_a2["current_torrent_owned"], true);
 
-        // Pause / resume controls.
+        // Pause / resume controls: resume triggers an immediate poll even within poll_interval_secs.
         let paused_a = daemon
             .call(json!({"op":"pause_subscription","id":target_a}))
             .await;
         assert_eq!(paused_a["paused"], true);
+        dht.publish(sign_bep46(
+            &kp,
+            salt_a,
+            3,
+            seed_v1.info_hash,
+            Some("Feed A Resumed"),
+        ));
         let resumed_a = daemon
             .call(json!({"op":"resume_subscription","id":target_a}))
             .await;
         assert_eq!(resumed_a["paused"], false);
+        let sub_a3 = wait_subscription(&daemon, &target_a, |s| s["seq"] == 3).await;
+        assert_eq!(sub_a3["name"], "Feed A Resumed");
+
+        // Reject mutable magnet whose percent-encoded resolved URI would exceed the 16 KiB magnet limit.
+        let oversized_tracker = " ".repeat(6000);
+        let expanding_uri = format!(
+            "magnet:?xs=urn:btpk:{pk_hex}&s=deadbeef&tr=http://t.example/{oversized_tracker}"
+        );
+        let expanded = daemon
+            .raw(json!({"op":"subscribe","uri":expanding_uri}))
+            .await;
+        assert_eq!(expanded["code"], 2, "{expanded}");
+
+        // Application failure (blocked version dir) records last_checked_at and last_error cleanly.
+        let blocked_salt = b"blocked";
+        let blocked_item = sign_bep46(&kp, blocked_salt, 1, seed_v2.info_hash, Some("Blocked"));
+        let blocked_target = hex(&blocked_item.target().0);
+        // Use an unseeded infohash not already in catalog so version_dir creation is attempted.
+        let fresh_ih = InfoHashV1::from_bytes([0x99; 20]);
+        dht.publish(sign_bep46(&kp, blocked_salt, 1, fresh_ih, Some("Blocked")));
+        let blocked_root = Temp::new();
+        std::fs::write(blocked_root.0.join(&blocked_target[..16]), b"blocker").unwrap();
+        let blocked_uri = format!("magnet:?xs=urn:btpk:{pk_hex}&s={}", hex(blocked_salt));
+        daemon
+            .call(json!({
+                "op": "subscribe",
+                "uri": blocked_uri,
+                "output_dir": blocked_root.0,
+                "poll_interval_secs": 3600,
+            }))
+            .await;
+        let blocked_sub = wait_subscription(&daemon, &blocked_target, |s| {
+            s["last_checked_at"].is_number() && s["last_error"].is_string()
+        })
+        .await;
+        assert!(blocked_sub["seq"].is_null(), "{blocked_sub}");
+        daemon
+            .call(json!({"op":"unsubscribe","id":blocked_target}))
+            .await;
 
         // Restart persistence & catalog export/restore validation for schema v6.
         let snap_path = root.0.join("catalog-v6.sqlite");
@@ -670,7 +716,7 @@ async fn subscription_lifecycle_salted_dirs_reannounce_ownership_and_restart() {
             .iter()
             .find(|s| s["target"] == target_a)
             .unwrap();
-        assert_eq!(restored_a["seq"], 2);
+        assert_eq!(restored_a["seq"], 3);
         assert_eq!(restored_a["current_torrent_owned"], true);
         assert_eq!(
             restored_a["current_torrent_id"],
@@ -747,7 +793,7 @@ async fn subscription_retirements_rollback_manual_readd_cancellation_and_chainin
             DaemonConfig {
                 dht: true,
                 dht_bootstrap: vec![dht.router_addr.to_string()],
-                active_downloads: 4,
+                active_downloads: 1,
                 active_seeds: 4,
                 ..DaemonConfig::default()
             },
@@ -826,7 +872,7 @@ async fn subscription_retirements_rollback_manual_readd_cancellation_and_chainin
         daemon
             .call(json!({"op":"remove","id":seed1.info_hash.to_string(),"delete_payload":true}))
             .await;
-        assert!(!v1_dir.exists(), "empty version dir should be cleaned up");
+        assert!(!v1_dir.join("data.bin").exists());
 
         let c1 = sign_bep46(&kp, salt_chain, 1, seed1.info_hash, Some("c1"));
         dht.publish(c1.clone());
@@ -908,13 +954,39 @@ async fn subscription_retirements_rollback_manual_readd_cancellation_and_chainin
             b"payload-three"
         );
 
-        // Unsubscribe --delete-payload succeeds on owned seed1 and cleans up cleanly.
+        // Unsubscribe --delete-payload succeeds on owned seed1 and cleans up its proven version dir.
+        let unsub_v_dir = Path::new(
+            daemon
+                .call(json!({"op":"get","id":seed1.info_hash.to_string()}))
+                .await["output_dir"]
+                .as_str()
+                .unwrap(),
+        )
+        .to_path_buf();
         let unsub = daemon
             .call(json!({"op":"unsubscribe","id":chain_target,"delete_payload":true}))
             .await;
         assert_eq!(unsub["removed_torrent"], seed1.info_hash.to_string());
         assert_eq!(unsub["deleted_payload"], true);
         wait_torrent_removed(&daemon, &seed1.info_hash.to_string()).await;
+        assert!(
+            !unsub_v_dir.exists(),
+            "owned version dir should be cleaned up"
+        );
+
+        // Removing an unrelated torrent in a user directory matching the version-dir naming pattern
+        // with delete_payload must never delete the user's directory or its parent.
+        let lookalike_root = Temp::new();
+        let lookalike_parent = lookalike_root.0.join("0123456789abcdef");
+        let lookalike_dir = lookalike_parent.join("seq-archive");
+        std::fs::create_dir_all(&lookalike_dir).unwrap();
+        let lookalike_id = daemon.add(&seed1.metainfo, Some(&lookalike_dir)).await;
+        daemon.state(&lookalike_id, "seeding").await;
+        daemon
+            .call(json!({"op":"remove","id":lookalike_id,"delete_payload":true}))
+            .await;
+        assert!(lookalike_dir.exists(), "user seq-archive dir must remain");
+        assert!(lookalike_parent.exists(), "user parent dir must remain");
 
         daemon.stop().await;
         seed1.shutdown().await;

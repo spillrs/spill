@@ -98,33 +98,44 @@ pub async fn run(
                 );
                 let _ = stderr.flush();
             }
-            let resolved = tokio::select! {
-                result = tokio::time::timeout(
-                    BEP46_RESOLVE_TIMEOUT,
-                    session.dht_get_mutable(*mutable.public_key(), mutable.salt(), None),
-                ) => match result {
-                    Ok(Ok(Some(item))) => Ok(item),
-                    Ok(Ok(None)) => Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "no BEP 46 mutable item found on DHT",
-                    )),
-                    Ok(Err(error)) => Err(error),
-                    Err(_) => Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "timed out resolving BEP 46 mutable feed on DHT",
-                    )),
-                },
-                signal = &mut interrupted => {
-                    signal?;
-                    let _ = session.shutdown().await;
-                    if interactive {
-                        let _ = writeln!(io::stderr());
+            let resolved: io::Result<(Magnet, ResolvedMutable)> = async {
+                let item = tokio::select! {
+                    result = tokio::time::timeout(
+                        BEP46_RESOLVE_TIMEOUT,
+                        session.dht_get_mutable(*mutable.public_key(), mutable.salt(), None),
+                    ) => match result {
+                        Ok(Ok(Some(item))) => Ok(item),
+                        Ok(Ok(None)) => Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "no BEP 46 mutable item found on DHT",
+                        )),
+                        Ok(Err(error)) => Err(error),
+                        Err(_) => Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "timed out resolving BEP 46 mutable feed on DHT",
+                        )),
+                    },
+                    signal = &mut interrupted => {
+                        signal?;
+                        Err(io::Error::from(io::ErrorKind::Interrupted))
                     }
-                    return Err(io::Error::from(io::ErrorKind::Interrupted));
-                }
-            };
-            let item = match resolved {
-                Ok(item) => item,
+                }?;
+                let payload = Bep46Payload::decode(item.value())
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                let resolved_uri = mutable.resolve_uri(&payload);
+                let magnet = Magnet::parse(&resolved_uri, Default::default())
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                let meta = ResolvedMutable {
+                    public_key: hex_key(*mutable.public_key()),
+                    salt: (!mutable.salt().is_empty()).then(|| hex_bytes(mutable.salt())),
+                    dht_target: hex_key(mutable.target().0),
+                    seq: item.seq(),
+                };
+                Ok((magnet, meta))
+            }
+            .await;
+            match resolved {
+                Ok((magnet, meta)) => (TorrentSource::Magnet(magnet), Some(meta)),
                 Err(error) => {
                     let _ = session.shutdown().await;
                     if interactive {
@@ -132,35 +143,7 @@ pub async fn run(
                     }
                     return Err(error);
                 }
-            };
-            let payload = match Bep46Payload::decode(item.value()) {
-                Ok(payload) => payload,
-                Err(error) => {
-                    let _ = session.shutdown().await;
-                    if interactive {
-                        let _ = writeln!(io::stderr());
-                    }
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, error));
-                }
-            };
-            let resolved_uri = mutable.resolve_uri(&payload);
-            let magnet = match Magnet::parse(&resolved_uri, Default::default()) {
-                Ok(magnet) => magnet,
-                Err(error) => {
-                    let _ = session.shutdown().await;
-                    if interactive {
-                        let _ = writeln!(io::stderr());
-                    }
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, error));
-                }
-            };
-            let meta = ResolvedMutable {
-                public_key: hex_key(*mutable.public_key()),
-                salt: (!mutable.salt().is_empty()).then(|| hex_bytes(mutable.salt())),
-                dht_target: hex_key(mutable.target().0),
-                seq: item.seq(),
-            };
-            (TorrentSource::Magnet(magnet), Some(meta))
+            }
         }
     };
     let destination = if args.adopt_partial {

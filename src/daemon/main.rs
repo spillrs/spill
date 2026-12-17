@@ -573,7 +573,7 @@ async fn serve(
                         }
                     };
                     deadline = update_deadline(result, &mut reconcile_failed);
-                    coordinator.wake();
+                    coordinator.wake_retirements();
                 }
                 _ = sleep => {
                     let result = {
@@ -585,7 +585,7 @@ async fn serve(
                         }
                     };
                     deadline = update_deadline(result, &mut reconcile_failed);
-                    coordinator.wake();
+                    coordinator.wake_retirements();
                 }
                 _ = dht_tick.tick() => {
                     control.supervisor.lock().await.save_dht().await;

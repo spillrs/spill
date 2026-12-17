@@ -76,7 +76,13 @@ pub struct Subscription {
 
 pub struct SubscriptionUpdate {
     pub subscription: Subscription,
-    pub torrent_inserted: bool,
+    pub need_reconcile: bool,
+    pub retirement_scheduled: bool,
+}
+
+pub struct ExecutedRetirement {
+    pub intent: Intent,
+    pub version_parent: Option<PathBuf>,
 }
 
 pub enum UnsubscribeError {
@@ -231,6 +237,7 @@ impl Catalog {
     pub fn record_subscription_check(
         &self,
         target: &str,
+        interactive: bool,
         checked_at: u64,
         error: Option<&str>,
     ) -> Result<Option<Subscription>> {
@@ -238,13 +245,16 @@ impl Catalog {
         let tx = state
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let updated = tx.execute(
+        let Some(sub) = read_subscription(&tx, target)? else {
+            return Ok(None);
+        };
+        if !interactive && sub.paused {
+            return Ok(Some(sub));
+        }
+        tx.execute(
             "UPDATE subscriptions SET last_checked_at=?2,last_error=?3 WHERE target=?1",
             params![target, checked_at, error],
         )?;
-        if updated == 0 {
-            return Ok(None);
-        }
         let sub = read_subscription(&tx, target)?;
         tx.commit()?;
         Ok(sub)
@@ -261,7 +271,7 @@ impl Catalog {
 
     pub fn apply_subscription_update(
         &self,
-        target: &str,
+        interactive: bool,
         item: &MutableItem,
         payload: &Bep46Payload,
         resolved_uri: &str,
@@ -269,151 +279,202 @@ impl Catalog {
         now_ts: u64,
     ) -> Result<Option<SubscriptionUpdate>> {
         let mut state = self.0.lock().unwrap();
+        let target = encoding::hex_key(item.target().0);
         let expected_pubkey = encoding::hex_key(*item.public_key());
         let new_identity = TorrentIdentity::V1(payload.info_hash);
         let v1_hex = new_identity.to_string();
-        let existing_torrent_id = state
-            .by_id
-            .get(&v1_hex)
-            .or_else(|| state.by_hash.get(&v1_hex))
-            .map(|seq| state.rows[seq].id.clone());
 
-        let tx = state
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(sub) = read_subscription(&tx, target)? else {
-            return Ok(None);
-        };
-        if sub.pubkey != expected_pubkey || sub.salt != item.salt() {
-            return Ok(None);
-        }
-        if sub.seq.is_some_and(|current| item.seq() <= current) {
-            tx.execute(
-                "UPDATE subscriptions SET last_checked_at=?2,last_error=NULL WHERE target=?1",
-                params![target, now_ts],
-            )?;
-            let updated = read_subscription(&tx, target)?.expect("updated subscription");
-            tx.commit()?;
-            return Ok(Some(SubscriptionUpdate {
-                subscription: updated,
-                torrent_inserted: false,
-            }));
-        }
+        let (updated, inserted_row, intent_updates, retirement_scheduled) = {
+            let State {
+                connection,
+                rows,
+                by_id,
+                by_hash,
+                ..
+            } = &mut *state;
+            let existing_torrent_id = by_id
+                .get(&v1_hex)
+                .or_else(|| by_hash.get(&v1_hex))
+                .map(|seq| rows[seq].id.clone());
 
-        let next_name = payload
-            .name
-            .as_deref()
-            .map(|n| String::from_utf8_lossy(n).into_owned())
-            .or_else(|| sub.name.clone());
-
-        // Case 1: same info hash preserves current_torrent_id and ownership with no retirement.
-        let same_torrent = sub
-            .current_torrent_id
-            .as_deref()
-            .is_some_and(|cur| cur == v1_hex || existing_torrent_id.as_deref() == Some(cur));
-        let mut inserted_row: Option<Row> = None;
-
-        if same_torrent {
-            tx.execute(
-                "UPDATE subscriptions SET seq=?2,signed_value=?3,signature=?4,name=?5,last_checked_at=?6,last_updated_at=?6,last_error=NULL WHERE target=?1",
-                params![
-                    target,
-                    item.seq(),
-                    item.value(),
-                    item.signature().as_slice(),
-                    next_name,
-                    now_ts,
-                ],
-            )?;
-        } else {
-            let (actual_new_id, new_owned) = if let Some(existing_id) = existing_torrent_id {
-                // Case 2: rollback to a torrent pending retirement for this subscription.
-                let cancelled = tx.execute(
-                    "DELETE FROM subscription_retirements WHERE torrent_id=?1 AND subscription_target=?2",
-                    params![existing_id, target],
-                )?;
-                // Case 3: otherwise link existing torrent unowned, leaving its settings/intent untouched.
-                (existing_id, cancelled > 0)
-            } else {
-                // Case 4: insert a fresh subscription-owned torrent via the shared Row path.
-                let row = Row {
-                    id: v1_hex.clone(),
-                    identity: new_identity,
-                    parsed: None,
-                    magnet: Some(resolved_uri.to_owned()),
-                    output_dir: if sub.remote {
-                        sub.output_dir.clone()
-                    } else {
-                        version_dir
-                    },
-                    remote: sub.remote,
-                    adopt_partial: false,
-                    intent: Intent::Run,
-                    settings: sub.settings.clone(),
-                    checkpoint: Checkpoint::default(),
-                    progress: ProgressSummary::default(),
-                    created_files: None,
-                    last_error: None,
-                    retry_count: 0,
-                    retry_at: 0,
-                    added_at: now_ts,
-                };
-                insert_row_sql(&tx, &row)?;
-                inserted_row = Some(row);
-                (v1_hex, true)
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some(sub) = read_subscription(&tx, &target)? else {
+                return Ok(None);
             };
-
-            tx.execute(
-                "UPDATE subscriptions SET seq=?2,signed_value=?3,signature=?4,name=?5,current_torrent_id=?6,current_torrent_owned=?7,last_checked_at=?8,last_updated_at=?8,last_error=NULL WHERE target=?1",
-                params![
-                    target,
-                    item.seq(),
-                    item.value(),
-                    item.signature().as_slice(),
-                    next_name,
-                    actual_new_id,
-                    new_owned,
-                    now_ts,
-                ],
-            )?;
-
-            // Case 5: chain pending retirements and retire the previous owned torrent if configured.
-            if let Some(old_id) = &sub.current_torrent_id {
+            if (!interactive && sub.paused)
+                || sub.pubkey != expected_pubkey
+                || sub.salt != item.salt()
+            {
+                return Ok(None);
+            }
+            if sub.seq.is_some_and(|current| item.seq() <= current) {
                 tx.execute(
-                    "UPDATE subscription_retirements SET replacement_torrent_id=?1 WHERE subscription_target=?2 AND replacement_torrent_id=?3",
-                    params![actual_new_id, target, old_id],
+                    "UPDATE subscriptions SET last_checked_at=?2,last_error=NULL WHERE target=?1",
+                    params![&target, now_ts],
                 )?;
-                if sub.current_torrent_owned
-                    && sub.retention != Retention::Keep
-                    && old_id != &actual_new_id
-                {
-                    let referenced_elsewhere: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM subscriptions WHERE current_torrent_id=?1 AND target!=?2)",
-                        params![old_id, target],
-                        |r| r.get(0),
+                let updated = read_subscription(&tx, &target)?.expect("updated subscription");
+                tx.commit()?;
+                return Ok(Some(SubscriptionUpdate {
+                    subscription: updated,
+                    need_reconcile: false,
+                    retirement_scheduled: false,
+                }));
+            }
+
+            let next_name = payload
+                .name
+                .as_deref()
+                .map(|n| String::from_utf8_lossy(n).into_owned())
+                .or_else(|| sub.name.clone());
+
+            // Case 1: same info hash preserves current_torrent_id and ownership with no retirement.
+            let same_torrent = sub
+                .current_torrent_id
+                .as_deref()
+                .is_some_and(|cur| cur == v1_hex || existing_torrent_id.as_deref() == Some(cur));
+            let mut inserted_row: Option<Row> = None;
+            let mut intent_updates: Vec<(String, Intent)> = Vec::new();
+            let mut retirement_scheduled = false;
+
+            if same_torrent {
+                tx.execute(
+                    "UPDATE subscriptions SET seq=?2,signed_value=?3,signature=?4,name=?5,last_checked_at=?6,last_updated_at=?6,last_error=NULL WHERE target=?1",
+                    params![
+                        &target,
+                        item.seq(),
+                        item.value(),
+                        item.signature().as_slice(),
+                        next_name,
+                        now_ts,
+                    ],
+                )?;
+            } else {
+                let (actual_new_id, new_owned) = if let Some(existing_id) = existing_torrent_id {
+                    // Case 2: rollback to a torrent pending retirement for this subscription.
+                    let cancelled = tx.execute(
+                        "DELETE FROM subscription_retirements WHERE torrent_id=?1 AND subscription_target=?2",
+                        params![existing_id, &target],
                     )?;
-                    if !referenced_elsewhere {
-                        tx.execute(
-                            "INSERT OR REPLACE INTO subscription_retirements(torrent_id,subscription_target,replacement_torrent_id,action,created_at) VALUES(?1,?2,?3,?4,?5)",
-                            params![old_id, target, actual_new_id, sub.retention, now_ts],
+                    if cancelled > 0
+                        && by_id
+                            .get(&existing_id)
+                            .is_some_and(|seq| rows[seq].intent == Intent::Paused)
+                    {
+                        update_intent_sql(&tx, &existing_id, &Intent::Run)?;
+                        intent_updates.push((existing_id.clone(), Intent::Run));
+                    }
+                    // Case 3: otherwise link existing torrent unowned, leaving its settings/intent untouched.
+                    (existing_id, cancelled > 0)
+                } else {
+                    // Case 4: insert a fresh subscription-owned torrent via the shared Row path.
+                    let row = Row {
+                        id: v1_hex.clone(),
+                        identity: new_identity,
+                        parsed: None,
+                        magnet: Some(resolved_uri.to_owned()),
+                        output_dir: if sub.remote {
+                            sub.output_dir.clone()
+                        } else {
+                            version_dir
+                        },
+                        remote: sub.remote,
+                        adopt_partial: false,
+                        intent: Intent::Run,
+                        settings: sub.settings.clone(),
+                        checkpoint: Checkpoint::default(),
+                        progress: ProgressSummary::default(),
+                        created_files: None,
+                        last_error: None,
+                        retry_count: 0,
+                        retry_at: 0,
+                        added_at: now_ts,
+                    };
+                    insert_row_sql(&tx, &row)?;
+                    inserted_row = Some(row);
+                    (v1_hex, true)
+                };
+
+                tx.execute(
+                    "UPDATE subscriptions SET seq=?2,signed_value=?3,signature=?4,name=?5,current_torrent_id=?6,current_torrent_owned=?7,last_checked_at=?8,last_updated_at=?8,last_error=NULL WHERE target=?1",
+                    params![
+                        &target,
+                        item.seq(),
+                        item.value(),
+                        item.signature().as_slice(),
+                        next_name,
+                        actual_new_id,
+                        new_owned,
+                        now_ts,
+                    ],
+                )?;
+
+                // Case 5: chain pending retirements and retire the previous owned torrent if configured.
+                if let Some(old_id) = &sub.current_torrent_id {
+                    tx.execute(
+                        "UPDATE subscription_retirements SET replacement_torrent_id=?1 WHERE subscription_target=?2 AND replacement_torrent_id=?3",
+                        params![actual_new_id, &target, old_id],
+                    )?;
+                    if sub.current_torrent_owned
+                        && sub.retention != Retention::Keep
+                        && old_id != &actual_new_id
+                    {
+                        let referenced_elsewhere: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM subscriptions WHERE current_torrent_id=?1 AND target!=?2)",
+                            params![old_id, &target],
+                            |r| r.get(0),
                         )?;
+                        if !referenced_elsewhere {
+                            tx.execute(
+                                "INSERT OR REPLACE INTO subscription_retirements(torrent_id,subscription_target,replacement_torrent_id,action,created_at) VALUES(?1,?2,?3,?4,?5)",
+                                params![old_id, &target, actual_new_id, sub.retention, now_ts],
+                            )?;
+                            retirement_scheduled = true;
+                            // Release download slots held by superseded incomplete versions so their
+                            // replacement cannot starve under tight active_downloads caps.
+                            if by_id.get(old_id).is_some_and(|seq| {
+                                let row = &rows[seq];
+                                row.intent == Intent::Run && !row.checkpoint.complete
+                            }) {
+                                update_intent_sql(&tx, old_id, &Intent::Paused)?;
+                                intent_updates.push((old_id.clone(), Intent::Paused));
+                            }
+                        }
                     }
                 }
             }
-        }
 
-        let updated = read_subscription(&tx, target)?.expect("updated subscription");
-        tx.commit()?;
-        let torrent_inserted = if let Some(row) = inserted_row {
-            State::cache_insert(&mut state, row);
-            true
-        } else {
-            false
+            let updated = read_subscription(&tx, &target)?.expect("updated subscription");
+            tx.commit()?;
+            (updated, inserted_row, intent_updates, retirement_scheduled)
         };
+
+        let mut need_reconcile = false;
+        if let Some(row) = inserted_row {
+            State::cache_insert(&mut state, row);
+            need_reconcile = true;
+        }
+        for (id, intent) in intent_updates {
+            State::cache_intent(&mut state, &id, intent);
+            need_reconcile = true;
+        }
         Ok(Some(SubscriptionUpdate {
             subscription: updated,
-            torrent_inserted,
+            need_reconcile,
+            retirement_scheduled,
         }))
+    }
+
+    pub fn owned_subscription_version_parent(&self, torrent_id: &str) -> Result<Option<PathBuf>> {
+        let state = self.0.lock().unwrap();
+        let row: Option<(String, String)> = state
+            .connection
+            .query_row(
+                "SELECT output_dir,target FROM subscriptions WHERE current_torrent_id=?1 AND current_torrent_owned=1 AND remote=0 LIMIT 1",
+                [torrent_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(dir, target)| PathBuf::from(dir).join(&target[..16])))
     }
 
     pub fn pending_retirement_ids(&self) -> Result<Vec<String>> {
@@ -427,9 +488,12 @@ impl Catalog {
         Ok(ids)
     }
 
-    pub fn execute_subscription_retirement(&self, torrent_id: &str) -> Result<Option<Intent>> {
+    pub fn execute_subscription_retirement(
+        &self,
+        torrent_id: &str,
+    ) -> Result<Option<ExecutedRetirement>> {
         let mut state = self.0.lock().unwrap();
-        let intent = {
+        let executed = {
             let State {
                 connection,
                 rows,
@@ -437,14 +501,15 @@ impl Catalog {
                 ..
             } = &mut *state;
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let retirement: Option<(String, Retention)> = tx
+            let retirement: Option<(String, Retention, String, String, bool)> = tx
                 .query_row(
-                    "SELECT replacement_torrent_id,action FROM subscription_retirements WHERE torrent_id=?1",
+                    "SELECT r.replacement_torrent_id,r.action,s.output_dir,s.target,s.remote FROM subscription_retirements r JOIN subscriptions s ON s.target=r.subscription_target WHERE r.torrent_id=?1",
                     [torrent_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
                 )
                 .optional()?;
-            let Some((replacement_id, action)) = retirement else {
+            let Some((replacement_id, action, sub_output_dir, sub_target, remote)) = retirement
+            else {
                 return Ok(None);
             };
             let Some(replacement) = by_id.get(&replacement_id).map(|seq| &rows[seq]) else {
@@ -476,16 +541,21 @@ impl Catalog {
                 Retention::Remove => Intent::RemoveKeep,
                 Retention::Keep => unreachable!("keep never enters subscription_retirements"),
             };
+            let version_parent = (action == Retention::DeletePayload && !remote)
+                .then(|| PathBuf::from(sub_output_dir).join(&sub_target[..16]));
             update_intent_sql(&tx, torrent_id, &intent)?;
             tx.execute(
                 "DELETE FROM subscription_retirements WHERE torrent_id=?1",
                 [torrent_id],
             )?;
             tx.commit()?;
-            intent
+            ExecutedRetirement {
+                intent,
+                version_parent,
+            }
         };
-        State::cache_intent(&mut state, torrent_id, intent.clone());
-        Ok(Some(intent))
+        State::cache_intent(&mut state, torrent_id, executed.intent.clone());
+        Ok(Some(executed))
     }
 
     pub fn delete_subscription(

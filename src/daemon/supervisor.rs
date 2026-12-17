@@ -103,6 +103,7 @@ pub struct Supervisor {
     retry_deadlines: BTreeSet<(u64, String)>,
     failure_recording_failed: bool,
     running: HashMap<String, Running>,
+    version_dir_cleanups: HashMap<String, std::path::PathBuf>,
     pub shutdown: watch::Sender<bool>,
 }
 fn inferred_completion(p: &spill::engine::torrent::TorrentProgress) -> Option<bool> {
@@ -147,22 +148,9 @@ fn spawn_watcher(
 fn io_error(e: impl std::error::Error + Send + Sync + 'static) -> io::Error {
     io::Error::other(e)
 }
-fn cleanup_empty_version_dir(output_dir: &std::path::Path) {
-    if !output_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|name| name.starts_with("seq-"))
-    {
-        return;
-    }
-    if std::fs::remove_dir(output_dir).is_ok()
-        && let Some(parent) = output_dir.parent()
-        && parent
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|name| name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        let _ = std::fs::remove_dir(parent);
+fn cleanup_empty_version_dir(output_dir: &std::path::Path, expected_parent: &std::path::Path) {
+    if output_dir.parent() == Some(expected_parent) && std::fs::remove_dir(output_dir).is_ok() {
+        let _ = std::fs::remove_dir(expected_parent);
     }
 }
 fn ipv6_dual_stack_unavailable(error: &io::Error) -> bool {
@@ -271,6 +259,7 @@ impl Supervisor {
             retry_deadlines: BTreeSet::new(),
             failure_recording_failed: false,
             running: HashMap::new(),
+            version_dir_cleanups: HashMap::new(),
             shutdown: watch::channel(false).0,
         })
     }
@@ -279,6 +268,13 @@ impl Supervisor {
     }
     pub(crate) fn session(&self) -> Session {
         self.session.clone()
+    }
+    pub(crate) fn register_version_dir_cleanup(
+        &mut self,
+        id: String,
+        version_parent: std::path::PathBuf,
+    ) {
+        self.version_dir_cleanups.insert(id, version_parent);
     }
     pub fn listen_addr(&self) -> std::net::SocketAddr {
         self.session.local_addr()
@@ -438,16 +434,29 @@ impl Supervisor {
             .row(id)
             .map_err(io_error)?
             .ok_or(io::ErrorKind::NotFound)?;
-        let deleted = if delete && let Some(binding) = row.created_files.clone() {
-            let deleted = !binding.is_read_only();
+        let version_parent = if delete {
+            self.version_dir_cleanups
+                .get(id)
+                .cloned()
+                .or_else(|| self.db.owned_subscription_version_parent(id).ok().flatten())
+        } else {
+            None
+        };
+        let deleted = if delete && (row.created_files.is_some() || version_parent.is_some()) {
+            let binding = row.created_files.clone();
+            let deleted = binding.as_ref().is_some_and(|b| !b.is_read_only());
             let output_dir = row.output_dir.clone();
             tokio::task::spawn_blocking(move || {
-                match spill::engine::provisioning::remove(&output_dir, &binding) {
-                    Ok(()) => Ok(()),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                    Err(error) => Err(error),
-                }?;
-                cleanup_empty_version_dir(&output_dir);
+                if let Some(binding) = binding {
+                    match spill::engine::provisioning::remove(&output_dir, &binding) {
+                        Ok(()) => Ok(()),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                        Err(error) => Err(error),
+                    }?;
+                }
+                if let Some(parent) = version_parent {
+                    cleanup_empty_version_dir(&output_dir, &parent);
+                }
                 Ok::<(), io::Error>(())
             })
             .await
@@ -457,6 +466,7 @@ impl Supervisor {
             false
         };
         self.db.delete(id).map_err(io_error)?;
+        self.version_dir_cleanups.remove(id);
         Ok(deleted)
     }
     pub fn view(&self, row: &Row, summary: bool) -> Value {

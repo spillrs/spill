@@ -265,7 +265,10 @@ rolls back the changes and stops startup. Catalogs newer than the binary support
 and nonempty unversioned catalogs are rejected. See
 [Upgrading](install.md#upgrading).
 
-Keep the state directory: it contains the authority to reopen partial downloads.
+Keep the state directory: it contains the authority to reopen partial downloads
+and, under `<state_dir>/keys/`, the Ed25519 private seeds for any BEP 46
+[mutable torrent publications](mutable-torrents.md) (excluded from
+`spill export-catalog` backups).
 If you choose a fresh `state_dir`, re-add torrents. Complete payload can be
 adopted automatically from the original download directory; partial files are
 not adopted into a fresh catalog unless you opt in with `--adopt-partial`.

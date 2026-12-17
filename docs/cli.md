@@ -92,7 +92,7 @@ IDs; `list` text mode displays a 12-character prefix for compact columns.
 
 ### Mutable feeds (BEP 46)
 
-Subscription and publication IDs accept the 40-character DHT target, an unambiguous 64-character public key (when only one feed uses that key), or a unique prefix of either. See [Mutable feeds (BEP 46)](torrents.md#mutable-feeds-bep-46).
+Subscription and publication IDs accept the 40-character DHT target, an unambiguous 64-character public key (when only one feed uses that key), or a unique prefix of either. See [Mutable torrents (BEP 46)](mutable-torrents.md).
 
 | Command | What it does |
 |---|---|

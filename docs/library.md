@@ -175,7 +175,7 @@ For BEP 46 mutable torrents, `spill::protocol::magnet::MutableMagnet` parses and
 formats `xs=urn:btpk:` links (including optional `s=` hex salts and DHT target
 derivation) and `spill::protocol::magnet::Bep46Payload` encodes and decodes the
 canonical `{ih, n}` DHT item payload for use with `Session::dht_get_mutable` and
-`Session::dht_put_mutable`.
+`Session::dht_put_mutable`. See [Mutable torrents (BEP 46)](mutable-torrents.md#rust-library).
 
 For v2/hybrid details:
 

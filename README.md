@@ -1,8 +1,11 @@
 # spill
 
-A modern torrent client built in Rust.
-Run it as a single-user daemon on Linux and macOS, or embed the engine in your
-application.
+A BitTorrent engine and daemon for modern swarms.
+
+Full BitTorrent v2 (BEP 52), hybrid, and classic v1 support—from large datasets,
+model weights, S3-backed mirrors, and Ed25519-signed mutable feeds (BEP 46) to
+everyday transfers and private swarms. Run spill as a single-user daemon on
+Linux and macOS, or embed the engine directly in a Rust application.
 
 The [user guide](https://spill.rs/docs/) covers the latest published release.
 Documentation for this checkout lives in [`docs/`](docs/index.md).
@@ -30,10 +33,10 @@ cargo binstall spill
 cargo install spill --locked
 ```
 
-Prebuilt binaries are static on Linux x86_64/ARM64 (no glibc version requirement) and
-support Apple Silicon and Intel macOS 11+. See the
-[installation guide](https://spill.rs/docs/install/) for manual downloads, upgrades,
-and service setup. There are no Linux distro packages yet.
+Prebuilt binaries are static on Linux x86_64/ARM64 (no glibc version requirement)
+and support Apple Silicon and Intel macOS 11+. See the
+[installation guide](https://spill.rs/docs/install/) for manual downloads,
+upgrades, and service setup. There are no Linux distro packages yet.
 
 Run spill in the background at login for script, Cargo, or manual installs
 (writes a default config and registers a user systemd unit on Linux or
@@ -49,29 +52,25 @@ Or run the daemon in the foreground:
 spill serve
 ```
 
-Downloads default to `~/Downloads`, and the loopback web interface is available at
-`http://127.0.0.1:8080` (pass `--no-web` or `--web ADDR` to change). In another
-terminal:
+Downloads default to `~/Downloads`, and the loopback web interface is available
+at `http://127.0.0.1:8080` (pass `--no-web` or `--web ADDR` to change).
+
+## Usage
+
+### Daemon and scripting
 
 ```sh
-spill add /path/to/file.torrent
+id=$(spill add /path/to/release.torrent)
 spill add 'magnet:?xt=urn:btih:…'
 spill list --watch
 ```
 
-Download a single torrent or magnet and exit without starting a daemon:
+For scripts and agents, use newline-delimited JSON output (`--json`), `wait`,
+and typed exit codes:
 
 ```sh
-spill download /path/to/file.torrent -o ./downloads
-```
-
-See the [quickstart](https://spill.rs/docs/quickstart/).
-
-For automation, use JSON output and `wait` rather than an interactive watch:
-
-```sh
-id=$(spill add /path/to/file.torrent)
-spill wait "$id"
+id=$(spill add /path/to/release.torrent)
+spill wait "$id" --timeout 3600
 spill --json list
 spill --json get "$id"
 spill set "$id" upload_limit=1MiB seed_ratio=2
@@ -82,26 +81,63 @@ spill logs                      # recent daemon debug.log
 spill shutdown
 ```
 
-Create a torrent from a local file or directory without a running daemon:
+Replace `$id` with the ID printed by `add`, or an unambiguous prefix.
+
+### Standalone tools (no daemon)
+
+Download a single torrent or magnet, create v1/v2/hybrid metainfo, inspect, or
+verify existing files without starting a daemon:
 
 ```sh
-spill create ./payload -a https://tracker.example/announce -o payload.torrent
+spill download /path/to/release.torrent -o ./downloads --json
+spill create ./release -a https://tracker.example/announce --format hybrid -o release.torrent
+spill inspect release.torrent --json
+spill verify release.torrent --path .
 ```
 
-Replace `$id` with the ID printed by `add`, or an unambiguous prefix.
-See the [CLI reference](https://spill.rs/docs/cli/) and
+### Mutable feeds (BEP 46)
+
+Publish a public v1 or hybrid torrent as an Ed25519-signed DHT feed, ship
+updates under the same permanent `magnet:?xs=urn:btpk:…` URI, or subscribe from
+another host:
+
+```sh
+uri=$(spill publish "$id" --name release-v1)
+spill publish "$new_id" --update "$target" --name release-v2
+
+spill subscribe "$uri" --output ./releases --retention delete-payload
+spill download "$uri" -o ./latest --json
+```
+
+See the [mutable torrents guide](docs/mutable-torrents.md).
+
+### Remote S3 storage
+
+With `[remote_storage]` configured in `spill.toml`, download and seed verified
+pieces directly in an S3-compatible bucket (such as AWS S3 or Cloudflare R2),
+then reconstruct and verify files locally on any machine:
+
+```sh
+spill add dataset-v2.torrent --remote
+spill extract "$id" --output ./downloads --config spill.toml
+```
+
+See the [remote S3 storage guide](docs/remote-storage.md),
+[quickstart](https://spill.rs/docs/quickstart/),
+[CLI reference](https://spill.rs/docs/cli/), and
 [configuration reference](https://spill.rs/docs/configuration/).
 
 ## Embed in a Rust application
 
-Use the engine without daemon dependencies:
+Use the engine without CLI, SQLite, or web UI dependencies:
 
 ```sh
 cargo add spill --no-default-features
 ```
 
-The engine runs in your application's Tokio runtime; no daemon process or
-catalog is required. Start with the [library guide](https://spill.rs/docs/library/),
+The engine runs in your application's Tokio runtime with explicit memory and
+connection bounds; no daemon process or catalog is required. Start with the
+[library guide](https://spill.rs/docs/library/),
 [Rust API reference](https://docs.rs/spill), and runnable
 [`download`](examples/download.rs) and [`progress`](examples/progress.rs)
 examples. The latter demonstrates concurrent, resumable downloads.
@@ -124,8 +160,8 @@ cargo test --workspace --locked
 
 `cargo test` runs protocol codec tests, daemon end-to-end tests, public-engine
 end-to-end tests, and Rust documentation examples without public networking.
-Interoperability tests against Transmission and scale scenarios are opt-in;
-see [`tests/interop/README.md`](tests/interop/README.md).
+Interoperability tests against Transmission and libtorrent, plus scale
+scenarios, are opt-in; see [`tests/interop/README.md`](tests/interop/README.md).
 
 ## License
 

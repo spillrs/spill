@@ -213,59 +213,15 @@ conflict (or remove and re-add with another `--output`).
   that became empty. Read-only adopted seeds and unrelated files in those
   directories are left alone, and non-empty directories are kept.
 
-## Mutable feeds (BEP 46)
+## Mutable torrents (BEP 46)
 
-A BEP 46 mutable magnet identifies a feed by an Ed25519 public key and optional
-hex salt (`magnet:?xs=urn:btpk:<64-hex>[&s=<hex-salt>]`) instead of a fixed info
-hash. Each update is a BEP 44 signed DHT item containing a v1 info hash (`ih`)
-and an optional display name (`n`) at a strictly increasing sequence number.
+spill resolves, subscribes to, and publishes updatable BEP 46 mutable magnets
+(`magnet:?xs=urn:btpk:<64-hex>[&s=<hex-salt>]`) backed by BEP 44 Ed25519-signed
+DHT items. Subscriptions store each resolved version in an isolated version
+directory (or S3 with `--remote`), support `keep`, `remove`, and
+`delete-payload` retention policies with ownership and rollback safety, and
+reannounce verified items hourly. Publications persist signed items before
+writing to the DHT, retry pending writes with backoff, republish periodically,
+and track sequence history across conflicts.
 
-- **One-shot downloads:** `spill download 'magnet:?xs=urn:btpk:…'` resolves the
-  latest signed item over the DHT (with a 45-second resolution deadline; pass
-  `--dht-bootstrap HOST:PORT` to override default routers) and downloads that
-  version into the output directory.
-- **Daemon subscriptions:** `spill subscribe URI` polls the DHT periodically
-  (default every 30 minutes; minimum 60 seconds) and downloads each newer
-  verified sequence number. Pass `refresh-subscription ID` to poll immediately,
-  or `pause-subscription` / `resume-subscription` to toggle automatic polling.
-- **Isolated version directories:** Local subscriptions place each resolved
-  version in `<output_dir>/<target[..16]>/seq-<seq>-<info_hash[..12]>/`, so
-  updated releases with the same torrent name (or multiple salted feeds sharing
-  one public key) never collide on disk.
-- **Retention policies:** `--retention` controls what happens to a previous
-  subscription-owned torrent once an update points to a new info hash:
-  - `keep` (default): leave previous versions in the daemon and on disk.
-  - `remove`: remove the previous torrent once the replacement resolves its
-    metadata, keeping its files on disk.
-  - `delete-payload`: remove the previous torrent and delete its writable
-    payload (and empty version directory) once the replacement finishes
-    downloading.
-  If a feed rolls back to a version whose retirement is still pending, that
-  retirement is cancelled. If another update arrives before a pending retirement
-  runs, the pending retirement waits for the newest replacement.
-- **Ownership safety:** If a feed resolves to an info hash already present in
-  the daemon, spill links the subscription to it without taking ownership and
-  never retires or deletes it. Manually removing a subscription's current
-  torrent clears ownership so re-adding it elsewhere is treated as independent.
-  `unsubscribe --remove-torrent` and `unsubscribe --delete-payload` act only on
-  a current torrent owned by that subscription and unreferenced by any other
-  subscription.
-- **Subscriber reannouncement:** While unpaused, a subscription holding a
-  verified signed item reannounces it to the DHT roughly every hour on a
-  best-effort basis to help keep the feed alive.
-- **Publishing feeds:** `spill publish TORRENT_ID` publishes a resolved, public
-  v1 or hybrid torrent to the DHT (unresolved magnets, private torrents, and
-  pure v2 torrents are rejected). Ed25519 keys are stored as 32-byte raw seeds
-  under `<state_dir>/keys/<64-hex-pubkey>.key` (`0o700` directory, `0o600`
-  file), outside `catalog.sqlite` so catalog backups never include private keys.
-  Multiple salted feeds can share one key via `--key-file` and `--salt`.
-  Each update persists the exact signed item as `pending` before writing to the
-  DHT, retries `pending` items on a short exponential backoff (2 seconds up to
-  5 minutes) if the DHT is temporarily unavailable, and republishes `published`
-  items every hour (configurable via `--republish-interval`). If a verified
-  conflicting item at a higher sequence number is observed on the DHT, the
-  publication transitions to `conflict` and pauses periodic republishing until
-  resolved with `spill publish TORRENT_ID --update ID`. `unpublish` retains
-  sequence history and the key file by default so sequence numbers are never
-  reused after DHT expiration; pass `--delete-key` over the local CLI to delete
-  an unshared key file.
+See [Mutable torrents (BEP 46)](mutable-torrents.md) for the full guide.

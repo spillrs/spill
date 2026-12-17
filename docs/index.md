@@ -1,10 +1,12 @@
 # spill
 
-A modern torrent client built in Rust.
+A BitTorrent engine and daemon for modern swarms.
 
-Run spill as a single-user daemon on Linux and macOS, controlled through the
-CLI or built-in local web interface. Or embed the same engine in your Rust
-application without running a separate daemon.
+Full BitTorrent v2 (BEP 52), hybrid, and classic v1 support—from large datasets,
+model weights, S3-backed mirrors, and Ed25519-signed mutable feeds (BEP 46) to
+everyday transfers and private swarms. Run spill as a single-user daemon on
+Linux and macOS, controlled through the CLI or built-in local web interface, or
+embed the same engine in your Rust application without running a separate daemon.
 
 ## Run the client
 
@@ -27,6 +29,8 @@ catalog is required.
 - Download and seed v1, v2-only and hybrid `.torrent` files and magnet links.
   V2/hybrid metainfo TCP discovery and daemon lifecycles have been checked
   with libtorrent 2.1.2.0; see [Scope](#scope) for the validation limits.
+- Resolve, subscribe to, and publish updatable BEP 46 mutable torrents over
+  BEP 44 Ed25519-signed DHT items ([Mutable torrents](mutable-torrents.md)).
 - Connect to peers over TCP and uTP (BEP 29).
 - Discover peers through HTTP, HTTPS and UDP trackers, the DHT, peer exchange
   (PEX) and local service discovery (LSD); download from HTTP web seeds.
@@ -38,9 +42,9 @@ catalog is required.
   ([Remote S3 storage](remote-storage.md)).
 - Share one peer port over TCP and UDP, with optional NAT-PMP or UPnP mapping.
 
-Read [Torrents](torrents.md), [Remote S3 storage](remote-storage.md),
-[Networking](networking.md), and [Private trackers](private-trackers.md) for
-exact behavior.
+Read [Torrents](torrents.md), [Mutable torrents](mutable-torrents.md),
+[Remote S3 storage](remote-storage.md), [Networking](networking.md), and
+[Private trackers](private-trackers.md) for exact behavior.
 [Limits and performance](limits.md) documents resource bounds and measured workloads.
 
 ## Scope

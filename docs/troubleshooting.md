@@ -241,6 +241,33 @@ allow only spill. The firewall permission does not configure your router.
   learn IPv6 contacts from IPv4 nodes, then verify them over IPv6. `listen = "[::]:…"` enables both families.
 - `dht_bootstrap = []` with no saved nodes leaves the DHT with nobody to talk to.
 
+## Mutable torrents (BEP 46)
+
+- **Publication stays `pending`:** `spill publish` saves the signed item durably
+  and retries automatically, but needs at least one remote DHT node to accept
+  the `put`. Check that the daemon has bootstrapped (`dht_bootstrap` is not
+  empty and outbound UDP is allowed). Inspect `last_error` and
+  `last_stored_nodes` in `spill --json publications`.
+- **Publication enters `conflict`:** Another host or process published a higher
+  sequence number (or a different value at the same sequence) under the same
+  public key and salt. Periodic republishing pauses to avoid fighting over the
+  key. Inspect `spill --json publications` and resolve by publishing a newer
+  update with `spill publish TORRENT_ID --update TARGET` (or pass `--seq N`).
+- **`--key-file` import refused while DHT is unreachable:** Importing an
+  existing Ed25519 key with no local sequence history requires DHT discovery so
+  spill does not accidentally publish sequence `1` over an active feed. Restore
+  DHT connectivity or pass an explicit `--seq N` higher than any prior release.
+- **`publish` rejects a torrent:** BEP 46 only supports resolved, public **v1**
+  or **hybrid** torrents. Wait for a magnet to finish metadata resolution, or
+  recreate the torrent without `--private` and with `--format v1` or `--format hybrid`.
+- **`subscribe` or `download` times out resolving a mutable magnet:** BEP 44
+  DHT items expire after two hours if no publisher or subscriber reannounces
+  them. Confirm the publisher is online (and using the same public key and
+  optional `&s=` hex salt) and that DHT bootstrapping works. If the feed
+  resolves to an info hash but stays in `metadata`, ensure at least one peer is
+  actively seeding the resolved torrent (and reachable via DHT or a `&tr=`
+  tracker).
+
 ## Torrents recheck after an upgrade
 
 An incompatible resume checkpoint causes the bound torrent's payload to be

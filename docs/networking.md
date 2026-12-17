@@ -266,7 +266,8 @@ explicit BEP 32 dual-stack exception, item-bearing `get` replies trim trailing
 unnecessary UDP fragmentation, retaining the item and write token within the
 2048-byte ceiling. Client lookups on `Session` expose mutable items only
 (`dht_get_mutable` and `dht_put_mutable`); immutable client lookups are not
-exposed.
+exposed. See [Mutable torrents (BEP 46)](mutable-torrents.md) for daemon
+subscriptions, publishing, and library usage.
 
 #### Bootstrap routers and privacy
 

@@ -94,3 +94,5 @@ See [Web interface and HTTP API](web.md).
 
 - Customize background service setup or system-wide systemd units: [Install](install.md#run-in-the-background-recommended).
 - Explore offline tools (`download`, `create`, `inspect`, `verify`, `extract`) and JSON output: [Command line](cli.md).
+- Create, subscribe to, and publish updatable feeds over the DHT: [Mutable torrents (BEP 46)](mutable-torrents.md).
+- Store and seed pieces directly in an S3-compatible bucket: [Remote S3 storage](remote-storage.md).

@@ -349,6 +349,8 @@ def discovery_case(lt, args, binary, root, torrent, method, mode):
                        for h in result["reverse_handshakes"]), result["reverse_handshakes"]
             leecher.stop()
         else:
+            daemon.wait(alias, lambda r: len(r["transfer"]["dht"]) == len(swarm_keys)
+                        and all(s["announced"] > 0 for s in r["transfer"]["dht"]), args.timeout)
             control(daemon.socket, "set", id=alias, values={"dht": False})
             daemon.wait(alias, lambda r: r["state"] == "seeding", args.timeout)
             source.handle.pause()

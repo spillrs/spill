@@ -17,7 +17,7 @@ import subprocess
 import time
 
 import libtorrent_v2 as wire
-from libtorrent_discovery import Daemon, DhtRelay
+from libtorrent_discovery import Daemon, DhtRelay, register_dht
 from transmission_smoke import control
 
 
@@ -50,7 +50,16 @@ def start_lt_node(lt, host):
         "enable_lsd": False,
         "enable_upnp": False,
         "enable_natpmp": False,
+        "enable_outgoing_utp": False,
+        "enable_incoming_utp": False,
         "dht_bootstrap_nodes": "",
+        "dht_ignore_dark_internet": False,
+        "dht_restrict_routing_ips": False,
+        "dht_restrict_search_ips": False,
+        "dht_block_ratelimit": 1000,
+        "allow_multiple_connections_per_ip": True,
+        "out_enc_policy": int(lt.enc_policy.pe_enabled),
+        "in_enc_policy": int(lt.enc_policy.pe_enabled),
         "alert_mask": (
             lt.alert.category_t.dht_notification
             | lt.alert.category_t.status_notification
@@ -113,8 +122,11 @@ def lt_cpp_put_mutable(helper, host, store_addr, seed_hex, salt, seq, ih_bytes, 
         capture_output=True,
         text=True,
         timeout=timeout,
-        check=True,
     )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"lt_bep46_put exited {proc.returncode}: stdout={proc.stdout!r} stderr={proc.stderr!r}"
+        )
     info = json.loads(proc.stdout)
     assert info["num_success"] >= 1 and info["seq"] == seq, info
     return bytes.fromhex(info["pubkey"])
@@ -143,7 +155,8 @@ def run_lt_to_spill(lt, args, binary, helper, root, salt):
         )
         wire.wait_for("lt seed", lambda h=h: h.status().is_seeding, args.timeout)
 
-    store_id = probe_node_id(lt, args.host, store_addr)
+    store_id = register_dht(lt, args.host, store_addr, ih1, store_addr)
+    register_dht(lt, args.host, store_addr, ih2, store_addr)
     relay = DhtRelay(lt, args.host, store_addr, store_id)
     daemon = None
     try:
@@ -192,6 +205,8 @@ def run_lt_to_spill(lt, args, binary, helper, root, salt):
             args.host,
             trackers=False,
             dht=True,
+            active_downloads=4,
+            active_seeds=4,
             bootstrap=[f"{relay.bootstrap[0]}:{relay.bootstrap[1]}"],
         )
         control(daemon.socket, "subscribe", uri=uri, retention="keep")
@@ -253,6 +268,8 @@ def run_spill_to_lt(lt, args, binary, root, salt):
             args.host,
             trackers=False,
             dht=True,
+            active_downloads=4,
+            active_seeds=4,
             bootstrap=[f"{relay.bootstrap[0]}:{relay.bootstrap[1]}"],
         )
         id1 = control(

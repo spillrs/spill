@@ -91,10 +91,39 @@ int main(int argc, char** argv) {
     pack.set_bool(lt::settings_pack::enable_upnp, false);
     pack.set_bool(lt::settings_pack::enable_natpmp, false);
     pack.set_str(lt::settings_pack::dht_bootstrap_nodes, "");
+    pack.set_bool(lt::settings_pack::dht_ignore_dark_internet, false);
+    pack.set_bool(lt::settings_pack::dht_restrict_routing_ips, false);
+    pack.set_bool(lt::settings_pack::dht_restrict_search_ips, false);
+    pack.set_int(lt::settings_pack::dht_block_ratelimit, 1000);
     pack.set_int(lt::settings_pack::alert_mask,
-                 lt::alert_category::dht | lt::alert_category::error);
+                 lt::alert_category::dht | lt::alert_category::stats | lt::alert_category::error);
     lt::session ses(pack);
     ses.add_dht_node({target_host, target_port});
+
+    // Wait for add_dht_node to populate the routing table before starting dht_put_item.
+    auto const ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool have_node = false;
+    while (!have_node && std::chrono::steady_clock::now() < ready_deadline) {
+        ses.post_dht_stats();
+        ses.wait_for_alert(std::chrono::milliseconds(100));
+        std::vector<lt::alert*> alerts;
+        ses.pop_alerts(&alerts);
+        for (lt::alert* a : alerts) {
+            if (auto* stats = lt::alert_cast<lt::dht_stats_alert>(a)) {
+                for (auto const& bucket : stats->routing_table) {
+                    if (bucket.num_nodes > 0) {
+                        have_node = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (!have_node) {
+        std::cerr << "timed out waiting for DHT routing table to add " << target_host << ":"
+                  << target_port << "\n";
+        return 1;
+    }
 
     auto const put_cb = [pk, sk, desired_seq, ih, name](
                             lt::entry& item,
@@ -124,11 +153,15 @@ int main(int argc, char** argv) {
         ses.pop_alerts(&alerts);
         for (lt::alert* a : alerts) {
             if (auto* put = lt::alert_cast<lt::dht_put_alert>(a)) {
-                if (put->public_key == pk.bytes && put->num_success >= 1) {
-                    std::cout << "{\"pubkey\":\"" << encode_hex(pk.bytes.data(), 32)
-                              << "\",\"seq\":" << put->seq
-                              << ",\"num_success\":" << put->num_success << "}\n";
-                    return 0;
+                if (put->public_key == pk.bytes) {
+                    if (put->num_success >= 1) {
+                        std::cout << "{\"pubkey\":\"" << encode_hex(pk.bytes.data(), 32)
+                                  << "\",\"seq\":" << put->seq
+                                  << ",\"num_success\":" << put->num_success << "}\n";
+                        return 0;
+                    }
+                    std::cerr << "dht_put_alert failed: " << put->message() << "\n";
+                    return 1;
                 }
             }
         }

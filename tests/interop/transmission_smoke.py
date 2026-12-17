@@ -114,7 +114,13 @@ class ControlError(RuntimeError):
 def control(path, op, **arguments):
     """The daemon's public newline-delimited JSON protocol, without adapters."""
     with socket.socket(socket.AF_UNIX) as sock:
-        sock.settimeout(60 if op in ("add", "set", "pause", "remove", "shutdown") else 5)
+        sock.settimeout(
+            120
+            if op in ("publish", "refresh_subscription")
+            else 60
+            if op in ("add", "set", "pause", "remove", "shutdown", "unpublish")
+            else 5
+        )
         sock.connect(str(path))
         sock.sendall(json.dumps({"op": op, **arguments}).encode() + b"\n")
         limit = 64 * 1024 * 1024

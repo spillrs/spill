@@ -136,6 +136,35 @@ pub struct Want {
     pub ipv6: bool,
 }
 
+/// Mutable BEP 44 `put` fields. All three of `k`, `sig`, and `seq` are required
+/// together; partial sets are rejected rather than downgraded to immutable puts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PutMutable<'a> {
+    pub key: [u8; 32],
+    pub sig: [u8; 64],
+    pub seq: i64,
+    pub salt: &'a [u8],
+    pub cas: Option<i64>,
+}
+
+/// BEP 44 item payload carried in a KRPC `get` response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResponseItem<'a> {
+    Mutable {
+        key: [u8; 32],
+        signature: [u8; 64],
+        seq: i64,
+        value: &'a [u8],
+    },
+    Immutable {
+        value: &'a [u8],
+    },
+    /// Unauthenticated sequence hint returned when the responder omitted `v`.
+    SequenceOnly {
+        seq: i64,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Query<'a> {
     Ping,
@@ -152,6 +181,16 @@ pub enum Query<'a> {
         /// None when implied_port is nonzero: use the actual UDP source port.
         port: Option<u16>,
         token: &'a [u8],
+    },
+    Get {
+        target: NodeId,
+        seq: Option<i64>,
+        want: Option<Want>,
+    },
+    Put {
+        token: &'a [u8],
+        value: &'a [u8],
+        mutable: Option<PutMutable<'a>>,
     },
     /// Not a supported handler. Arguments remain in document()["a"].
     Unknown {
@@ -332,6 +371,56 @@ impl<'a> Message<'a> {
                             token: bytes(args, "token")?,
                         }
                     }
+                    b"get" => Query::Get {
+                        target: NodeId(array20(args, "target")?),
+                        seq: args
+                            .get(b"seq")
+                            .map(|node| non_negative_int(node, "seq"))
+                            .transpose()?,
+                        want: want(args)?,
+                    },
+                    b"put" => {
+                        let token = bytes(args, "token")?;
+                        let value = field(args, "v")?
+                            .raw_bytes()
+                            .ok_or(Error::InvalidField("v"))?;
+                        let has_mutable = args.get(b"k").is_some()
+                            || args.get(b"sig").is_some()
+                            || args.get(b"seq").is_some()
+                            || args.get(b"salt").is_some()
+                            || args.get(b"cas").is_some();
+                        let mutable = if has_mutable {
+                            let key = fixed_bytes::<32>(args, "k")?;
+                            let sig = fixed_bytes::<64>(args, "sig")?;
+                            let seq_node = args.get(b"seq").ok_or(Error::InvalidField("seq"))?;
+                            let seq = non_negative_int(seq_node, "seq")?;
+                            let salt = match args.get(b"salt") {
+                                None => b"".as_slice(),
+                                Some(node) => match node.value() {
+                                    Value::Bytes(salt) => salt,
+                                    _ => return Err(Error::InvalidField("salt")),
+                                },
+                            };
+                            let cas = args
+                                .get(b"cas")
+                                .map(|node| non_negative_int(node, "cas"))
+                                .transpose()?;
+                            Some(PutMutable {
+                                key,
+                                sig,
+                                seq,
+                                salt,
+                                cas,
+                            })
+                        } else {
+                            None
+                        };
+                        Query::Put {
+                            token,
+                            value,
+                            mutable,
+                        }
+                    }
                     _ => Query::Unknown { method },
                 };
                 Kind::Query { id, query }
@@ -478,6 +567,49 @@ impl<'a> Message<'a> {
         }))
     }
 
+    /// Extract a BEP 44 item or unauthenticated sequence hint from a response.
+    /// Callers must still verify canonical encoding and Ed25519 signatures.
+    pub fn item(&self) -> Result<Option<ResponseItem<'a>>, Error> {
+        if !matches!(self.kind, Kind::Response { .. }) {
+            return Ok(None);
+        }
+        let response = self.document.get(b"r").expect("validated response");
+        let value = response.get(b"v");
+        let has_mutable_meta = response.get(b"k").is_some()
+            || response.get(b"sig").is_some()
+            || response.get(b"seq").is_some();
+        match (value, has_mutable_meta) {
+            (None, false) => Ok(None),
+            (Some(v), false) => Ok(Some(ResponseItem::Immutable {
+                value: v.raw_bytes().ok_or(Error::InvalidField("v"))?,
+            })),
+            (Some(v), true) => {
+                let value = v.raw_bytes().ok_or(Error::InvalidField("v"))?;
+                let key = fixed_bytes::<32>(response, "k")?;
+                let signature = fixed_bytes::<64>(response, "sig")?;
+                let seq_node = response.get(b"seq").ok_or(Error::InvalidField("seq"))?;
+                let seq = non_negative_int(seq_node, "seq")?;
+                Ok(Some(ResponseItem::Mutable {
+                    key,
+                    signature,
+                    seq,
+                    value,
+                }))
+            }
+            (None, true) => {
+                let seq_node = response.get(b"seq").ok_or(Error::InvalidField("seq"))?;
+                let seq = non_negative_int(seq_node, "seq")?;
+                if response.get(b"k").is_some() {
+                    fixed_bytes::<32>(response, "k")?;
+                }
+                if response.get(b"sig").is_some() {
+                    fixed_bytes::<64>(response, "sig")?;
+                }
+                Ok(Some(ResponseItem::SequenceOnly { seq }))
+            }
+        }
+    }
+
     /// Canonical bencode, including unknown fields. This is not an outbound
     /// sanitizer: raw node tails/extra fields survive. No v1 identity hashing.
     pub fn encode(&self, limits: bencode::Limits) -> Result<Vec<u8>, Error> {
@@ -523,6 +655,21 @@ fn array20(node: &Node<'_>, name: &'static str) -> Result<[u8; 20], Error> {
     bytes(node, name)?
         .try_into()
         .map_err(|_| Error::InvalidField(name))
+}
+fn fixed_bytes<const N: usize>(node: &Node<'_>, name: &'static str) -> Result<[u8; N], Error> {
+    let Some(entry) = node.get(name.as_bytes()) else {
+        return Err(Error::InvalidField(name));
+    };
+    let Value::Bytes(value) = entry.value() else {
+        return Err(Error::InvalidField(name));
+    };
+    (*value).try_into().map_err(|_| Error::InvalidField(name))
+}
+fn non_negative_int(node: &Node<'_>, name: &'static str) -> Result<i64, Error> {
+    match node.value() {
+        Value::Integer(value) if *value >= 0 => Ok(*value),
+        _ => Err(Error::InvalidField(name)),
+    }
 }
 fn dictionary<'s, 'a>(node: &'s Node<'a>, name: &'static str) -> Result<&'s Node<'a>, Error> {
     let value = field(node, name)?;

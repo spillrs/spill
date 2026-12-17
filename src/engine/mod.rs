@@ -32,7 +32,9 @@ mod webseed;
 
 pub use self::profile::{AdmissionError, AdmissionLimit, Profile, parse, parse_owned};
 pub use self::selection::{FilePriority, FileSelection};
-pub use self::session::{DhtOptions, Limits, NetworkOptions, PeerEncryption, Session};
+pub use self::session::{
+    DhtOptions, DhtPutReport, Limits, NetworkOptions, PeerEncryption, Session,
+};
 pub use self::settings::TorrentSettings;
 pub use self::torrent::{
     Destination, Persistence, RecoveryState, RunPolicy, TorrentExit, TorrentHandle, TorrentOptions,

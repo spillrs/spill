@@ -1381,6 +1381,7 @@ dependencies = [
  "nix",
  "rc4",
  "reqwest",
+ "ring",
  "rusqlite",
  "rustix",
  "rustls",

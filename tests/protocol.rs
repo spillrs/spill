@@ -6,6 +6,8 @@ mod protocol {
 
 #[path = "protocol/bencode.rs"]
 mod bencode;
+#[path = "protocol/bep44.rs"]
+mod bep44;
 #[path = "protocol/codecs.rs"]
 mod codecs;
 #[path = "protocol/compact.rs"]

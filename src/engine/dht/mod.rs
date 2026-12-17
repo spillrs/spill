@@ -18,12 +18,13 @@ use crate::protocol::{
     bencode::{self, Node as BNode, Value},
     compact,
     dht::{
-        Contact, NodeId,
-        krpc::{Body, Kind, Message, NodeV4, NodeV6, Query as WireQuery, Want},
+        Contact, NodeId, OwnedReplyItem,
+        krpc::{Body, Kind, Message, NodeV4, NodeV6, Query as WireQuery, ResponseItem, Want},
+        mutable::{self, MutableItem},
     },
 };
 use routing::{K, Routing};
-use state::{Peers, Rate, Tokens};
+use state::{Items, Peers, Rate, StoreError, StoredItem, Tokens};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io,
@@ -45,6 +46,20 @@ const CODEC: bencode::Limits = bencode::Limits {
     max_nodes: 512,
     max_depth: 8,
 };
+const BEP44_CODEC: bencode::Limits = bencode::Limits {
+    max_output_len: 2048,
+    ..CODEC
+};
+const BEP44_TARGET_REPLY_BYTES: usize = 1200;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RemoteError(pub(super) i64);
+impl std::fmt::Display for RemoteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DHT remote error {}", self.0)
+    }
+}
+impl std::error::Error for RemoteError {}
 
 mod limits;
 use crate::protocol::dht::{OwnedQuery as Query, OwnedReply as Reply};
@@ -73,6 +88,12 @@ pub(in crate::engine) enum Command {
     Probe(SocketAddr),
     Closest(bool, NodeId, oneshot::Sender<Vec<Contact>>),
     Peers([u8; 20], bool, oneshot::Sender<Vec<SocketAddr>>),
+    LocalItem {
+        key: [u8; mutable::PUBLIC_KEY_LEN],
+        salt: Vec<u8>,
+        reply: oneshot::Sender<Option<MutableItem>>,
+    },
+    CacheItem(MutableItem),
     Stats(bool, oneshot::Sender<Stats>),
 }
 struct Pending {
@@ -95,13 +116,14 @@ pub(in crate::engine) struct Node {
     routing: [Routing; 2],
     tokens: Tokens,
     peers: Peers,
+    items: Items,
     rate: Rate,
     pending: HashMap<[u8; 8], Pending>,
     answered: u64,
     dropped: u64,
     routers: HashSet<SocketAddr>,
     hints: Vec<SocketAddr>,
-    bootstrapped: [bool; 2],
+    bootstrapped: watch::Sender<[bool; 2]>,
     contact_epoch: watch::Sender<u64>,
     bootstrap: Option<std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send>>>,
 }
@@ -134,6 +156,7 @@ impl Node {
             (identity[family].id, identity[family].address)
         }));
         let (contact_epoch, contact_seen) = watch::channel(0u64);
+        let (bootstrapped, bootstrapped_seen) = watch::channel([false; 2]);
         let now = Instant::now();
         let tokens = Tokens::new(now)?;
         let (sender, commands) = mpsc::channel(limits.command_queue);
@@ -144,6 +167,7 @@ impl Node {
             families: transport.families,
             identities: observed,
             contact_epoch: contact_seen,
+            bootstrapped: bootstrapped_seen,
             lookups: Arc::new(Semaphore::new(limits.max_lookups)),
             lookup_queries: limits.max_lookup_queries,
             max_peers: crate::engine::profile::MAX_QUEUED,
@@ -187,13 +211,14 @@ impl Node {
                 commands,
                 tokens,
                 peers: Peers::new(limits),
+                items: Items::new(limits),
                 rate: Rate::new(limits, now),
                 pending: HashMap::new(),
                 answered: 0,
                 dropped: 0,
                 routers: numeric_routers,
                 hints: Vec::new(),
-                bootstrapped: [false; 2],
+                bootstrapped,
                 contact_epoch,
                 bootstrap,
             },
@@ -261,6 +286,7 @@ impl Node {
                     self.expire(now);
                     if now >= maintenance {
                         self.peers.expire(now);
+                        self.items.expire(now);
                         self.rate.expire(now);
                         let stale: Vec<_> = self.routing.iter().flat_map(|r| r.questionable(now).into_iter().take(8)).collect();
                         for node in stale { self.probe(node.address).await?; }
@@ -275,7 +301,7 @@ impl Node {
                             let _ = reply.send((self.identity[family].id, targets));
                         }
                         Some(Command::BootstrapFinished(ipv6, reply)) => {
-                            self.bootstrapped[usize::from(ipv6)] = true;
+                            self.bootstrapped.send_modify(|b| b[usize::from(ipv6)] = true);
                             for address in std::mem::take(&mut self.hints) {
                                 if address.is_ipv6() == ipv6 { self.probe(address).await?; }
                                 else { self.hints.push(address); }
@@ -297,8 +323,14 @@ impl Node {
                             let _ = reply.send(routing.lookup_candidates(target, now));
                         }
                         Some(Command::Peers(hash, ipv6, reply)) => { let _ = reply.send(self.peers.get(&hash, ipv6, Instant::now())); }
+                        Some(Command::LocalItem { key, salt, reply }) => {
+                            let _ = reply.send(self.items.get_mutable(&key, &salt, Instant::now()));
+                        }
+                        Some(Command::CacheItem(item)) => {
+                            self.items.cache_mutable(item, Instant::now());
+                        }
                         Some(Command::Probe(address)) => {
-                            if self.bootstrapped[usize::from(address.is_ipv6())] { self.probe(address).await?; }
+                            if self.bootstrapped.borrow()[usize::from(address.is_ipv6())] { self.probe(address).await?; }
                             else if self.hints.len() < self.limits.command_queue && !self.hints.contains(&address) { self.hints.push(address); }
                         }
                         Some(Command::Request { address, query, reply }) => { self.start(address, query, Some(reply)).await?; }
@@ -347,10 +379,11 @@ impl Node {
         reply: Option<oneshot::Sender<io::Result<Reply>>>,
     ) -> io::Result<()> {
         let reject = if matches!(&query, Query::AnnouncePeer { port, token, .. } if *port == 0 || token.len() > 64)
+            || matches!(&query, Query::Put { token, .. } if token.len() > 64)
         {
             Some(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "invalid DHT announce",
+                "invalid DHT write query",
             ))
         } else if !crate::engine::network::peer(address, self.allow_local_network) {
             Some(io::Error::new(
@@ -386,12 +419,17 @@ impl Node {
                 ipv6: address.is_ipv6(),
             }
         };
+        let codec = if matches!(query, Query::Put { .. }) {
+            BEP44_CODEC
+        } else {
+            CODEC
+        };
         let packet = query
             .encode(
                 &transaction,
                 self.identity[usize::from(address.is_ipv6())].id,
                 Some(want),
-                CODEC,
+                codec,
                 K,
                 100,
             )
@@ -443,9 +481,53 @@ impl Node {
         {
             return Ok(());
         }
-        let Ok(message) = Message::parse(packet, CODEC, MAX_REPLY_NODES, 100) else {
+        let Ok(document) = bencode::decode(packet, CODEC) else {
             self.dropped = self.dropped.saturating_add(1);
             return Ok(());
+        };
+        let query_tx = match (
+            document.get(b"y").map(BNode::value),
+            document.get(b"t").map(BNode::value),
+        ) {
+            (Some(Value::Bytes(b"q")), Some(Value::Bytes(tx))) => Some(*tx),
+            _ => None,
+        };
+        let message = match Message::from_node(document, MAX_REPLY_NODES, 100) {
+            Ok(message) => message,
+            Err(
+                crate::protocol::dht::krpc::Error::InvalidField(_)
+                | crate::protocol::dht::krpc::Error::Missing(_),
+            ) => {
+                if let Some(tx) = query_tx {
+                    let now = Instant::now();
+                    if tx.len() <= 32
+                        && self.rate.query(address.ip(), now)
+                        && let Ok(reply) = Message::encode_reply(
+                            tx,
+                            Body::Error {
+                                code: 203,
+                                message: b"invalid arguments",
+                            },
+                            address,
+                            CODEC,
+                            K * 2,
+                            100,
+                        )
+                        && self.rate.reply(reply.len(), now)
+                    {
+                        if self.send(&reply, address).await.is_ok() {
+                            self.answered = self.answered.saturating_add(1);
+                        }
+                        return Ok(());
+                    }
+                }
+                self.dropped = self.dropped.saturating_add(1);
+                return Ok(());
+            }
+            Err(_) => {
+                self.dropped = self.dropped.saturating_add(1);
+                return Ok(());
+            }
         };
         let family = usize::from(address.is_ipv6());
         match message.kind() {
@@ -497,6 +579,14 @@ impl Node {
                 }
                 let has_nodes = self.transport.families[0] && nodes.is_some()
                     || self.transport.families[1] && nodes6.is_some();
+                let item = if matches!(pending.query, Query::Get { .. }) {
+                    match message.item() {
+                        Ok(item) => item,
+                        Err(_) => return Ok(()),
+                    }
+                } else {
+                    None
+                };
                 if nodes.is_some_and(|n| !n.remainder().is_empty())
                     || nodes6.is_some_and(|n| !n.remainder().is_empty())
                     || matches!(pending.query, Query::FindNode(_)) && !has_nodes
@@ -504,6 +594,7 @@ impl Node {
                     || matches!(pending.query, Query::GetPeers(_))
                         && !has_nodes
                         && message.peers().is_none()
+                    || matches!(pending.query, Query::Get { .. }) && !has_nodes && item.is_none()
                 {
                     return Ok(());
                 }
@@ -566,11 +657,29 @@ impl Node {
                                 && crate::engine::network::peer(*p, self.allow_local_network)
                         })
                         .collect();
+                    let owned_item = item.map(|item| match item {
+                        ResponseItem::Mutable {
+                            key,
+                            signature,
+                            seq,
+                            value,
+                        } => OwnedReplyItem::Mutable {
+                            key,
+                            signature,
+                            seq,
+                            value: value.to_vec(),
+                        },
+                        ResponseItem::Immutable { value } => OwnedReplyItem::Immutable {
+                            value: value.to_vec(),
+                        },
+                        ResponseItem::SequenceOnly { seq } => OwnedReplyItem::SequenceOnly { seq },
+                    });
                     let _ = reply.send(Ok(Reply {
                         id,
                         nodes,
                         token: token.map(<[u8]>::to_vec),
                         peers,
+                        item: owned_item,
                     }));
                 }
             }
@@ -586,8 +695,7 @@ impl Node {
                     let mut pending = self.pending.remove(&transaction).expect("matched error");
                     self.observe_address(&message, address);
                     if let Some(reply) = pending.reply.take() {
-                        let _ =
-                            reply.send(Err(io::Error::other(format!("DHT remote error {code}"))));
+                        let _ = reply.send(Err(io::Error::other(RemoteError(code))));
                     }
                 }
             }
@@ -619,13 +727,20 @@ impl Node {
             b"id".as_slice(),
             bytes(&self.identity[usize::from(source.is_ipv6())].id.0),
         )]);
-        let raw_nodes;
-        let raw_nodes6;
+        let mut raw_nodes = None;
+        let mut raw_nodes6 = None;
         let token;
         let mut raw_peers = Vec::new();
+        let mut item_value: Option<Vec<u8>> = None;
+        let mut item_mutable: Option<(
+            [u8; mutable::PUBLIC_KEY_LEN],
+            [u8; mutable::SIGNATURE_LEN],
+            i64,
+        )> = None;
         let target = match query {
             WireQuery::FindNode { target, want } => Some((target, want)),
             WireQuery::GetPeers { info_hash, want } => Some((NodeId(info_hash), want)),
+            WireQuery::Get { target, want, .. } => Some((target, want)),
             _ => None,
         };
         if let Some((target, want)) = target {
@@ -634,32 +749,34 @@ impl Node {
                 ipv6: source.is_ipv6(),
             });
             if want.ipv4 {
-                raw_nodes = self.routing[0]
-                    .closest(target, now)
-                    .iter()
-                    .flat_map(|n| {
-                        let SocketAddr::V4(address) = n.address else {
-                            unreachable!("IPv4 routing table")
-                        };
-                        NodeV4 { id: n.id, address }.encode()
-                    })
-                    .collect::<Vec<_>>();
-                fields.insert(b"nodes", bytes(&raw_nodes));
+                raw_nodes = Some(
+                    self.routing[0]
+                        .closest(target, now)
+                        .iter()
+                        .flat_map(|n| {
+                            let SocketAddr::V4(address) = n.address else {
+                                unreachable!("IPv4 routing table")
+                            };
+                            NodeV4 { id: n.id, address }.encode()
+                        })
+                        .collect::<Vec<_>>(),
+                );
             }
             if want.ipv6 {
-                raw_nodes6 = self.routing[1]
-                    .closest(target, now)
-                    .iter()
-                    .flat_map(|n| {
-                        let SocketAddr::V6(address) = n.address else {
-                            unreachable!("IPv6 routing table")
-                        };
-                        NodeV6 { id: n.id, address }
-                            .encode()
-                            .expect("unscoped IPv6 contact")
-                    })
-                    .collect::<Vec<_>>();
-                fields.insert(b"nodes6", bytes(&raw_nodes6));
+                raw_nodes6 = Some(
+                    self.routing[1]
+                        .closest(target, now)
+                        .iter()
+                        .flat_map(|n| {
+                            let SocketAddr::V6(address) = n.address else {
+                                unreachable!("IPv6 routing table")
+                            };
+                            NodeV6 { id: n.id, address }
+                                .encode()
+                                .expect("unscoped IPv6 contact")
+                        })
+                        .collect::<Vec<_>>(),
+                );
             }
         }
         let error = match query {
@@ -696,10 +813,111 @@ impl Node {
                     None
                 }
             }
+            WireQuery::Get { target, seq, .. } => {
+                token = self.tokens.issue(source.ip(), &target.0);
+                fields.insert(b"token", bytes(&token));
+                if let Some(stored) = self.items.get(&target, now) {
+                    match stored {
+                        StoredItem::Mutable { item, .. } => {
+                            if seq.is_some_and(|s| item.seq() <= s) {
+                                fields.insert(b"seq", BNode::new(Value::Integer(item.seq())));
+                            } else {
+                                item_value = Some(item.value().to_vec());
+                                item_mutable =
+                                    Some((*item.public_key(), *item.signature(), item.seq()));
+                            }
+                        }
+                        StoredItem::Immutable { value, .. } => {
+                            item_value = Some(value.clone());
+                        }
+                    }
+                }
+                None
+            }
+            WireQuery::Put {
+                token,
+                value,
+                mutable,
+            } => {
+                if value.len() > mutable::MAX_VALUE_BYTES {
+                    Some((mutable::ERR_MESSAGE_TOO_BIG, b"message too big".as_slice()))
+                } else if let Some(m) = mutable {
+                    if m.salt.len() > mutable::MAX_SALT_BYTES {
+                        Some((mutable::ERR_SALT_TOO_BIG, b"salt too big".as_slice()))
+                    } else {
+                        let target = mutable::mutable_target(&m.key, m.salt);
+                        if !self.tokens.valid(token, source.ip(), &target.0) {
+                            Some((203, b"invalid token".as_slice()))
+                        } else {
+                            match MutableItem::verify_and_new(
+                                m.key,
+                                m.salt.to_vec(),
+                                m.seq,
+                                value.to_vec(),
+                                m.sig,
+                            ) {
+                                Ok(item) => match self.items.put_mutable(item, m.cas, now) {
+                                    Ok(()) => None,
+                                    Err(StoreError::CasMismatch) => Some((
+                                        mutable::ERR_CAS_MISMATCH,
+                                        b"CAS hash mismatched, re-read value and try again"
+                                            .as_slice(),
+                                    )),
+                                    Err(StoreError::SeqTooLow) => Some((
+                                        mutable::ERR_SEQ_TOO_LOW,
+                                        b"sequence number less than current".as_slice(),
+                                    )),
+                                    Err(StoreError::Full) => {
+                                        Some((202, b"item store full".as_slice()))
+                                    }
+                                },
+                                Err(mutable::Error::InvalidSignature) => Some((
+                                    mutable::ERR_INVALID_SIGNATURE,
+                                    b"invalid signature".as_slice(),
+                                )),
+                                Err(_) => Some((203, b"value is not canonical bencode".as_slice())),
+                            }
+                        }
+                    }
+                } else {
+                    let target = mutable::immutable_target(value);
+                    if !self.tokens.valid(token, source.ip(), &target.0) {
+                        Some((203, b"invalid token".as_slice()))
+                    } else if mutable::validate_canonical_value(value).is_err() {
+                        Some((203, b"value is not canonical bencode".as_slice()))
+                    } else {
+                        match self.items.put_immutable(value.to_vec(), now) {
+                            Ok(()) => None,
+                            Err(StoreError::Full) => Some((202, b"item store full".as_slice())),
+                            Err(StoreError::CasMismatch | StoreError::SeqTooLow) => {
+                                unreachable!("immutable put")
+                            }
+                        }
+                    }
+                }
+            }
             WireQuery::Unknown { .. } => Some((204, b"unknown method".as_slice())),
         };
+        if let Some((ref key, ref sig, seq)) = item_mutable {
+            fields.insert(b"k", bytes(key));
+            fields.insert(b"sig", bytes(sig));
+            fields.insert(b"seq", BNode::new(Value::Integer(seq)));
+        }
+        let decoded_item = item_value.as_deref().map(|raw| {
+            bencode::decode(raw, mutable::BEP44_VALUE_LIMITS)
+                .expect("validated stored BEP 44 value")
+        });
         loop {
             let mut response = fields.clone();
+            if let Some(ref raw) = raw_nodes {
+                response.insert(b"nodes", bytes(raw));
+            }
+            if let Some(ref raw) = raw_nodes6 {
+                response.insert(b"nodes6", bytes(raw));
+            }
+            if let Some(ref value) = decoded_item {
+                response.insert(b"v", value.clone());
+            }
             if !raw_peers.is_empty() {
                 response.insert(
                     b"values",
@@ -711,7 +929,36 @@ impl Node {
             } else {
                 Body::Response(BNode::new(Value::Dictionary(response)))
             };
-            let encoded = Message::encode_reply(transaction, body, source, CODEC, K * 2, 100);
+            let limits = if decoded_item.is_some() && error.is_none() {
+                BEP44_CODEC
+            } else {
+                CODEC
+            };
+            let encoded = Message::encode_reply(transaction, body, source, limits, K * 2, 100);
+            if decoded_item.is_some() && error.is_none() {
+                let needs_trim = match &encoded {
+                    Ok(bytes) => bytes.len() > BEP44_TARGET_REPLY_BYTES,
+                    Err(crate::protocol::dht::krpc::Error::Bencode(err)) => {
+                        err.kind == bencode::ErrorKind::OutputLimit
+                    }
+                    Err(_) => false,
+                };
+                if needs_trim {
+                    let n4 = raw_nodes.as_ref().map_or(0, |b| b.len() / 26);
+                    let n6 = raw_nodes6.as_ref().map_or(0, |b| b.len() / 38);
+                    if n4 > 0 || n6 > 0 {
+                        if n6 > n4 || (n6 == n4 && source.is_ipv4()) {
+                            let bytes = raw_nodes6.as_mut().expect("IPv6 contacts");
+                            bytes.truncate(bytes.len() - 38);
+                        } else {
+                            let bytes = raw_nodes.as_mut().expect("IPv4 contacts");
+                            bytes.truncate(bytes.len() - 26);
+                        }
+                        continue;
+                    }
+                }
+                return encoded;
+            }
             match encoded {
                 Err(crate::protocol::dht::krpc::Error::Bencode(ref error))
                     if error.kind == bencode::ErrorKind::OutputLimit && !raw_peers.is_empty() =>

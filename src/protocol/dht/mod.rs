@@ -1,7 +1,10 @@
 //! Pure DHT message codecs only; no routing, token service or networking.
 
 pub mod krpc;
+pub mod mutable;
 mod security;
+
+pub use mutable::{MutableItem, MutableKeypair};
 
 /// A DHT node identity, distinct from a torrent's v1 info hash. All bit patterns
 /// are structurally valid; this is not proof of node ownership or reachability.
@@ -18,6 +21,14 @@ pub struct Contact {
     pub id: NodeId,
     pub address: SocketAddr,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedPutMutable {
+    pub key: [u8; mutable::PUBLIC_KEY_LEN],
+    pub sig: [u8; mutable::SIGNATURE_LEN],
+    pub seq: i64,
+    pub salt: Vec<u8>,
+    pub cas: Option<i64>,
+}
 #[derive(Clone, Debug)]
 pub enum OwnedQuery {
     Ping,
@@ -28,6 +39,30 @@ pub enum OwnedQuery {
         port: u16,
         token: Vec<u8>,
     },
+    Get {
+        target: NodeId,
+        seq: Option<i64>,
+    },
+    Put {
+        value: Vec<u8>,
+        mutable: Option<OwnedPutMutable>,
+        token: Vec<u8>,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnedReplyItem {
+    Mutable {
+        key: [u8; mutable::PUBLIC_KEY_LEN],
+        signature: [u8; mutable::SIGNATURE_LEN],
+        seq: i64,
+        value: Vec<u8>,
+    },
+    Immutable {
+        value: Vec<u8>,
+    },
+    SequenceOnly {
+        seq: i64,
+    },
 }
 #[derive(Debug)]
 pub struct OwnedReply {
@@ -35,6 +70,7 @@ pub struct OwnedReply {
     pub nodes: Vec<Contact>,
     pub token: Option<Vec<u8>>,
     pub peers: Vec<SocketAddr>,
+    pub item: Option<OwnedReplyItem>,
 }
 
 impl OwnedQuery {
@@ -48,7 +84,7 @@ impl OwnedQuery {
         max_nodes: usize,
         max_peers: usize,
     ) -> Result<Vec<u8>, krpc::Error> {
-        use crate::protocol::bencode::{Node as BNode, Value};
+        use crate::protocol::bencode::{self, Node as BNode, Value};
         use krpc::{Body, Message};
         use std::collections::BTreeMap;
         fn bytes(value: &[u8]) -> BNode<'_> {
@@ -71,9 +107,52 @@ impl OwnedQuery {
                 arguments.insert(b"token", bytes(token));
                 b"announce_peer"
             }
+            Self::Get { target, seq } => {
+                arguments.insert(b"target", bytes(&target.0));
+                if let Some(seq) = seq {
+                    if *seq < 0 {
+                        return Err(krpc::Error::InvalidField("seq"));
+                    }
+                    arguments.insert(b"seq", BNode::new(Value::Integer(*seq)));
+                }
+                b"get"
+            }
+            Self::Put {
+                value,
+                mutable,
+                token,
+            } => {
+                let value_node = bencode::decode(value, mutable::BEP44_VALUE_LIMITS)
+                    .map_err(|_| krpc::Error::InvalidField("v"))?;
+                arguments.insert(b"token", bytes(token));
+                arguments.insert(b"v", value_node);
+                if let Some(m) = mutable {
+                    if m.seq < 0 {
+                        return Err(krpc::Error::InvalidField("seq"));
+                    }
+                    if m.cas.is_some_and(|c| c < 0) {
+                        return Err(krpc::Error::InvalidField("cas"));
+                    }
+                    if m.salt.len() > mutable::MAX_SALT_BYTES {
+                        return Err(krpc::Error::InvalidField("salt"));
+                    }
+                    arguments.insert(b"k", bytes(&m.key));
+                    arguments.insert(b"sig", bytes(&m.sig));
+                    arguments.insert(b"seq", BNode::new(Value::Integer(m.seq)));
+                    if !m.salt.is_empty() {
+                        arguments.insert(b"salt", bytes(&m.salt));
+                    }
+                    if let Some(cas) = m.cas {
+                        arguments.insert(b"cas", BNode::new(Value::Integer(cas)));
+                    }
+                }
+                b"put"
+            }
         };
-        if matches!(self, Self::FindNode(_) | Self::GetPeers(_))
-            && let Some(want) = want
+        if matches!(
+            self,
+            Self::FindNode(_) | Self::GetPeers(_) | Self::Get { .. }
+        ) && let Some(want) = want
         {
             if !want.ipv4 && !want.ipv6 {
                 return Err(krpc::Error::InvalidField("want"));

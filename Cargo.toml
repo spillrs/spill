@@ -92,6 +92,8 @@ socket2 = { version = "0.6", features = ["all"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
 # Explicit TLS configuration preserves ring and bundled roots without global state.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Ed25519 sign/verify for BEP 44 mutable DHT items (already linked via rustls).
+ring = "0.17"
 webpki-roots = "1"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 # Fixed-width modular exponentiation for the MSE 768-bit DH group.

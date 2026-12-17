@@ -1,7 +1,10 @@
 //! Session-owned lazy initialization and node; both remain joinable after cancellation.
 use super::{DhtOptions, Registry, Session, udp};
 use crate::engine::dht::Node;
-use crate::protocol::dht::{Contact, NodeId};
+use crate::protocol::dht::{
+    Contact, NodeId,
+    mutable::{self, MutableItem},
+};
 use std::{
     io,
     net::SocketAddr,
@@ -14,6 +17,22 @@ use tokio::{
 
 /// Persist at most 300 contacts per address family, retaining only good nodes.
 pub const MAX_SAVED_NODES: usize = 300;
+
+/// Outcome of a BEP 44 mutable DHT `put` operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DhtPutReport {
+    /// Total nodes queried during the traversal phase.
+    pub queried: usize,
+    /// Remote nodes that acknowledged the `put` with a KRPC response.
+    pub stored: usize,
+    /// Remote nodes that rejected the `put` with BEP 44 error `301` (CAS mismatch).
+    pub cas_conflicts: usize,
+    /// Remote nodes that rejected the `put` with BEP 44 error `302` (sequence too low).
+    pub seq_conflicts: usize,
+    /// Highest-sequence Ed25519-verified conflicting item discovered during traversal,
+    /// aborting `put` writes before propagating an older or conflicting value.
+    pub verified_conflict: Option<MutableItem>,
+}
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SavedState {
     /// Stable random identity material. Live BEP 42 IDs are derived separately
@@ -29,6 +48,7 @@ pub(in crate::engine) struct Handle {
     pub(in crate::engine) families: [bool; 2],
     pub(in crate::engine) identities: watch::Receiver<[(NodeId, Option<std::net::IpAddr>); 2]>,
     pub(in crate::engine) contact_epoch: watch::Receiver<u64>,
+    pub(in crate::engine) bootstrapped: watch::Receiver<[bool; 2]>,
     pub(in crate::engine) lookups: Arc<Semaphore>,
     pub(in crate::engine) lookup_queries: usize,
     pub(in crate::engine) max_peers: usize,
@@ -281,6 +301,69 @@ impl Session {
             Some(dht) => dht.snapshot().await,
             None => Ok(None),
         }
+    }
+
+    /// Look up a BEP 44 mutable item for `(public_key, salt)` over the session's DHT.
+    ///
+    /// Only Ed25519-verified canonical values are returned; unsigned sequence-only
+    /// hints are ignored. When `min_seq` is set, only verified items with strictly
+    /// higher sequence numbers are returned. Returns `ErrorKind::Unsupported` if
+    /// `NetworkOptions::dht` is `None`.
+    pub async fn dht_get_mutable(
+        &self,
+        public_key: [u8; mutable::PUBLIC_KEY_LEN],
+        salt: &[u8],
+        min_seq: Option<i64>,
+    ) -> io::Result<Option<MutableItem>> {
+        let Some(dht) = &self.shared.dht else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "DHT is disabled for this session",
+            ));
+        };
+        if salt.len() > mutable::MAX_SALT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "BEP 44 salt exceeds 64 bytes",
+            ));
+        }
+        if min_seq.is_some_and(|s| s < 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "BEP 44 sequence number must be non-negative",
+            ));
+        }
+        let handle = dht.get().await?;
+        handle
+            .get_mutable(public_key, salt, min_seq)
+            .await
+            .map(|lookup| lookup.item)
+    }
+
+    /// Store a signed BEP 44 mutable item on the K closest DHT nodes per enabled family.
+    ///
+    /// Performs a read traversal first to collect write tokens and detect any
+    /// verified conflicting item before writing. Returns `ErrorKind::Unsupported`
+    /// if `NetworkOptions::dht` is `None`.
+    pub async fn dht_put_mutable(
+        &self,
+        item: &MutableItem,
+        cas: Option<i64>,
+    ) -> io::Result<DhtPutReport> {
+        let Some(dht) = &self.shared.dht else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "DHT is disabled for this session",
+            ));
+        };
+        if cas.is_some_and(|c| c < 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "BEP 44 CAS sequence must be non-negative",
+            ));
+        }
+        let handle = dht.get().await?;
+        handle.put_mutable(item, cas).await
     }
 }
 impl OwnedDht {

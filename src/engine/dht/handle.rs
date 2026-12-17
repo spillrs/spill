@@ -64,6 +64,28 @@ impl Handle {
             .map_err(|_| stopped())?;
         result.await.map_err(|_| stopped())
     }
+    pub(super) async fn local_mutable_item(
+        &self,
+        key: [u8; mutable::PUBLIC_KEY_LEN],
+        salt: &[u8],
+    ) -> io::Result<Option<MutableItem>> {
+        let (reply, result) = oneshot::channel();
+        self.commands
+            .send(Command::LocalItem {
+                key,
+                salt: salt.to_vec(),
+                reply,
+            })
+            .await
+            .map_err(|_| stopped())?;
+        result.await.map_err(|_| stopped())
+    }
+    pub(super) async fn cache_mutable_item(&self, item: MutableItem) -> io::Result<()> {
+        self.commands
+            .send(Command::CacheItem(item))
+            .await
+            .map_err(|_| stopped())
+    }
     pub(in crate::engine) fn local_addr(&self) -> SocketAddr {
         self.address
     }
@@ -99,10 +121,11 @@ impl Handle {
         query: Query,
     ) -> io::Result<Reply> {
         if matches!(&query, Query::AnnouncePeer { port, token, .. } if *port == 0 || token.len() > 64)
+            || matches!(&query, Query::Put { token, .. } if token.len() > 64)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "invalid DHT announce",
+                "invalid DHT write query",
             ));
         }
         let (reply, result) = oneshot::channel();

@@ -1,5 +1,9 @@
-//! Bounded BEP 5 peer storage, rotating IP/info-hash tokens and datagram admission.
+//! Bounded BEP 5 peer storage, BEP 44 item storage, rotating tokens and datagram admission.
 use super::Limits;
+use crate::protocol::dht::{
+    NodeId,
+    mutable::{self, MutableItem},
+};
 use sha1::{Digest, Sha1};
 use std::{
     collections::HashMap,
@@ -11,6 +15,7 @@ use tokio::time::Instant;
 
 const ROTATE: Duration = Duration::from_secs(300);
 const PEER_AGE: Duration = Duration::from_secs(45 * 60);
+const ITEM_AGE: Duration = Duration::from_secs(2 * 60 * 60);
 const SOURCE_AGE: Duration = Duration::from_secs(300);
 
 pub(super) struct Tokens {
@@ -125,6 +130,167 @@ impl Peers {
             self.torrents.len(),
             self.torrents.values().map(Vec::len).sum(),
         )
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum StoredItem {
+    Immutable {
+        value: Vec<u8>,
+        stored_at: Instant,
+    },
+    Mutable {
+        item: MutableItem,
+        stored_at: Instant,
+    },
+}
+impl StoredItem {
+    fn stored_at(&self) -> Instant {
+        match self {
+            Self::Immutable { stored_at, .. } | Self::Mutable { stored_at, .. } => *stored_at,
+        }
+    }
+}
+
+pub(super) enum StoreError {
+    CasMismatch,
+    SeqTooLow,
+    Full,
+}
+
+pub(super) struct Items {
+    entries: HashMap<NodeId, StoredItem>,
+    limits: Limits,
+}
+impl Items {
+    pub(in crate::engine) fn new(limits: Limits) -> Self {
+        Self {
+            entries: HashMap::new(),
+            limits,
+        }
+    }
+    pub(in crate::engine) fn expire(&mut self, now: Instant) {
+        self.entries
+            .retain(|_, item| now.duration_since(item.stored_at()) < ITEM_AGE);
+    }
+    pub(in crate::engine) fn get(&self, target: &NodeId, now: Instant) -> Option<&StoredItem> {
+        self.entries
+            .get(target)
+            .filter(|item| now.duration_since(item.stored_at()) < ITEM_AGE)
+    }
+    pub(in crate::engine) fn get_mutable(
+        &self,
+        public_key: &[u8; mutable::PUBLIC_KEY_LEN],
+        salt: &[u8],
+        now: Instant,
+    ) -> Option<MutableItem> {
+        let target = mutable::mutable_target(public_key, salt);
+        match self.get(&target, now)? {
+            StoredItem::Mutable { item, .. }
+                if item.public_key() == public_key && item.salt() == salt =>
+            {
+                Some(item.clone())
+            }
+            _ => None,
+        }
+    }
+    pub(in crate::engine) fn put_immutable(
+        &mut self,
+        value: Vec<u8>,
+        now: Instant,
+    ) -> Result<(), StoreError> {
+        let target = mutable::immutable_target(&value);
+        if self
+            .entries
+            .get(&target)
+            .is_some_and(|item| now.duration_since(item.stored_at()) >= ITEM_AGE)
+        {
+            self.entries.remove(&target);
+        }
+        if let Some(existing) = self.entries.get_mut(&target) {
+            return match existing {
+                StoredItem::Immutable { stored_at, .. } => {
+                    *stored_at = now;
+                    Ok(())
+                }
+                StoredItem::Mutable { .. } => Err(StoreError::Full),
+            };
+        }
+        if self.entries.len() >= self.limits.max_items {
+            self.expire(now);
+            if self.entries.len() >= self.limits.max_items {
+                return Err(StoreError::Full);
+            }
+        }
+        self.entries.insert(
+            target,
+            StoredItem::Immutable {
+                value,
+                stored_at: now,
+            },
+        );
+        Ok(())
+    }
+    pub(in crate::engine) fn put_mutable(
+        &mut self,
+        item: MutableItem,
+        cas: Option<i64>,
+        now: Instant,
+    ) -> Result<(), StoreError> {
+        let target = item.target();
+        if self
+            .entries
+            .get(&target)
+            .is_some_and(|entry| now.duration_since(entry.stored_at()) >= ITEM_AGE)
+        {
+            self.entries.remove(&target);
+        }
+        if let Some(existing) = self.entries.get_mut(&target) {
+            return match existing {
+                StoredItem::Mutable {
+                    item: current,
+                    stored_at,
+                } => {
+                    // BEP 44 requires checking CAS before comparing sequence numbers.
+                    if cas.is_some_and(|expected| expected != current.seq()) {
+                        return Err(StoreError::CasMismatch);
+                    }
+                    if item.seq() < current.seq() {
+                        return Err(StoreError::SeqTooLow);
+                    }
+                    if item.seq() == current.seq() {
+                        if item.value() != current.value()
+                            || item.signature() != current.signature()
+                        {
+                            return Err(StoreError::SeqTooLow);
+                        }
+                        *stored_at = now;
+                        return Ok(());
+                    }
+                    *current = item;
+                    *stored_at = now;
+                    Ok(())
+                }
+                StoredItem::Immutable { .. } => Err(StoreError::Full),
+            };
+        }
+        if self.entries.len() >= self.limits.max_items {
+            self.expire(now);
+            if self.entries.len() >= self.limits.max_items {
+                return Err(StoreError::Full);
+            }
+        }
+        self.entries.insert(
+            target,
+            StoredItem::Mutable {
+                item,
+                stored_at: now,
+            },
+        );
+        Ok(())
+    }
+    pub(in crate::engine) fn cache_mutable(&mut self, item: MutableItem, now: Instant) {
+        let _ = self.put_mutable(item, None, now);
     }
 }
 

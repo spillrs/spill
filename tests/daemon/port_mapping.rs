@@ -834,7 +834,9 @@ async fn dual_stack_nat_pmp_remapped_port_stays_ipv4_only() {
                     out.extend_from_slice(b"1:y1:re");
                     out
                 }
-                krpc::Query::Unknown { .. } => continue,
+                krpc::Query::Get { .. } | krpc::Query::Put { .. } | krpc::Query::Unknown { .. } => {
+                    continue;
+                }
             };
             dht_node_v6.send_to(&reply, source).await.unwrap();
         }

@@ -245,8 +245,28 @@ Router names are resolved separately for each enabled family. Unresponsive
 bootstrap attempts back off up to 15 minutes, independently for each family. Numeric IPv6 routers
 use bracketed addresses, for example `"[2001:db8::1]:6881"` (replace this
 example with a reachable router). Link-local and scoped DHT endpoints are not
-supported. Outgoing DHT datagrams are limited to 1024 bytes, with at most 40
-peers per reply. Query rate limits group IPv6 sources by /64.
+supported. Outgoing BEP 5 DHT datagrams and item-less BEP 44 `get` replies are
+limited to 1024 bytes, with at most 40 peers per reply. Query rate limits group
+IPv6 sources by /64.
+
+#### DHT storage (BEP 44)
+
+spill's DHT responder stores both immutable and Ed25519-signed mutable BEP 44
+items in a bounded 2048-entry in-memory store with a two-hour expiry. Values
+must be canonical bencode of at most 1000 bytes (within nested depth and node
+budgets), salts are at most 64 bytes, and sequence numbers and `cas` values must
+be non-negative. Query rate limits, size checks, and write-token verification
+run before Ed25519 signature verification; mutable updates enforce BEP 44's
+CAS-before-sequence error precedence (`301` before `302`).
+
+Outbound BEP 44 `put` requests and item-bearing `get` replies use a scoped
+2048-byte datagram ceiling instead of the 1024-byte BEP 5 ceiling. As an
+explicit BEP 32 dual-stack exception, item-bearing `get` replies trim trailing
+`nodes`/`nodes6` contacts when the combined envelope exceeds 1200 bytes to avoid
+unnecessary UDP fragmentation, retaining the item and write token within the
+2048-byte ceiling. Client lookups on `Session` expose mutable items only
+(`dht_get_mutable` and `dht_put_mutable`); immutable client lookups are not
+exposed.
 
 #### Bootstrap routers and privacy
 

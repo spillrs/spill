@@ -499,6 +499,12 @@ async fn serve(
         let listener = tokio::net::TcpListener::bind(address).await.map_err(|e| {
             io::Error::new(e.kind(), format!("cannot bind web_listen {address}: {e}"))
         })?;
+        if !address.ip().is_loopback() {
+            tracing::warn!(
+                web_listen = %address,
+                "web_ui_non_loopback_unauthenticated: web interface has no built-in authentication or TLS"
+            );
+        }
         Some(tokio::spawn(web::serve(
             listener,
             control.clone(),

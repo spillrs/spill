@@ -3,16 +3,20 @@
 ## Enabling and configuring it
 
 The web interface is enabled by default on `127.0.0.1:8080`. To change the
-loopback address or disable it, pass `--web ADDR` / `--no-web` to `spill serve`,
+bind address or disable it, pass `--web ADDR` / `--no-web` to `spill serve`,
 or set `web_listen` in your config file and restart the daemon:
 
 ```toml
-web_listen = "127.0.0.1:8080"  # set "" to disable
+web_listen = "127.0.0.1:8080"  # set "" to disable, or e.g. "0.0.0.0:8080"
 ```
 
-Only loopback addresses (`127.0.0.1`, `::1`) are accepted. To use it from
-another machine, tunnel it, for example `ssh -N -L 127.0.0.1:8081:127.0.0.1:8080 server`,
-then open <http://127.0.0.1:8081> locally. The local port need not match the remote port.
+The default loopback bind (`127.0.0.1`, `::1`) is accessible only from the local
+machine; to reach it remotely without exposing the port, tunnel it over SSH, for
+example `ssh -N -L 127.0.0.1:8081:127.0.0.1:8080 server`, then open
+<http://127.0.0.1:8081> locally. You can also bind a non-loopback address (such
+as `0.0.0.0:8080`, `[::]:8080`, or a LAN/Tailscale IP), but spill has no
+built-in authentication or TLS—protect non-loopback bindings with a firewall,
+private VPN/tailnet, or authenticating HTTPS reverse proxy.
 
 ## The page
 
@@ -76,19 +80,23 @@ restarts. Hover over a table total for its exact byte count. See
 
 ## Security model
 
-- The server only accepts loopback addresses (`127.0.0.0/8`, `[::1]`) or
-  `localhost` as the `Host` hostname, including when SSH forwards a different
-  local port. If `Origin` is present it must match the browser-facing HTTP host
-  and port. Disallowed `Host`/`Origin` requests receive HTTP `403`.
+- When bound to a loopback address (the default), the server accepts only
+  loopback addresses (`127.0.0.0/8`, `[::1]`) or `localhost` as the `Host`
+  header (including when SSH forwards a different local port) to prevent DNS
+  rebinding. When explicitly bound to a non-loopback address (for example
+  `0.0.0.0:8080` or a LAN/VPN IP), any valid `Host` header is accepted and the
+  daemon logs a startup warning.
+- If `Origin` is present it must match `http://{Host}` or `https://{Host}`.
+  Disallowed `Host`/`Origin` requests receive HTTP `403`.
 - Every API request must carry the `X-Spill-Token` header. The page embeds a
   random token generated when the daemon starts; missing or stale tokens receive
   HTTP `401` with a JSON error body.
 - Cross-origin requests are rejected.
 
-This protects against other websites in your browser. It is **not**
-authentication against other users on the same machine: anyone who can reach
-the loopback port can load the page and its token. Don't enable the web
-interface on shared machines you don't trust.
+This protects against CSRF from other websites in your browser. It is **not**
+authentication: anyone who can reach `web_listen` can load the page and read its
+token. Keep `web_listen` on loopback (or disabled) unless access is restricted
+by a firewall, private network/VPN, or authenticating reverse proxy.
 
 ## HTTP API
 

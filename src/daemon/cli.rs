@@ -197,7 +197,7 @@ pub struct ServeArgs {
     /// Example: `[::]:6881`.
     #[arg(long, value_name = "ADDR", help_heading = "Network")]
     pub listen: Option<SocketAddr>,
-    /// Loopback address for the web interface (default: 127.0.0.1:8080).
+    /// Listen address for the web interface (default: 127.0.0.1:8080).
     #[arg(
         long,
         value_name = "ADDR",

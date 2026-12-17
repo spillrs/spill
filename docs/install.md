@@ -157,7 +157,7 @@ Without `--config`, spill uses built-in defaults (common overrides also work as
 | Downloads | `~/Downloads` |
 | Control socket | Linux: `$XDG_RUNTIME_DIR/spill.sock`, otherwise `~/.local/state/spill/spill.sock`; macOS: `~/Library/Application Support/spill/spill.sock` |
 | Peer port | `[::]:6881`, TCP and UDP (dual-stack; falls back to `0.0.0.0:6881` if IPv6 is unavailable) |
-| Web interface | `http://127.0.0.1:8080` (loopback only; `--no-web` or `web_listen = ""` disables it) |
+| Web interface | `http://127.0.0.1:8080` (defaults to loopback; `--web ADDR` changes it, `--no-web` or `web_listen = ""` disables it) |
 
 Stop it with Ctrl-C, `SIGTERM` or `spill shutdown`. Shutdown waits for
 every torrent to stop cleanly and saves its progress.

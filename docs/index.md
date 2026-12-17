@@ -62,8 +62,9 @@ and are not evidence of public-swarm capacity, v2 uTP interoperability, or
 universal client compatibility; see [v2 and hybrid torrents](v2.md) and
 [Limits and performance](limits.md) for exact coverage and bounds.
 
-The daemon is single-user; its optional web interface listens only on loopback
-and has no multi-user authentication. Remote access requires an SSH tunnel.
+The daemon is single-user; its optional web interface defaults to loopback and
+has no built-in authentication or TLS. Protect non-loopback bindings with a
+firewall, VPN/tailnet, authenticating reverse proxy, or SSH tunnel.
 
 ## Documentation versions
 

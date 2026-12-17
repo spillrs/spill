@@ -383,8 +383,8 @@ their interface scope. Incoming connections are accepted from any address.
   or dual-stack binding is unavailable or conflicts with an IPv6-only listener,
   the daemon falls back to `0.0.0.0:6881` automatically. Because IPv6 peers are
   often directly reachable without NAT, verify your host IPv6 firewall rules if
-  upgrading an installation that omits `listen` (the web UI and control socket
-  remain loopback/Unix-only).
+  upgrading an installation that omits `listen` (the default web UI and control
+  socket remain loopback/Unix-only).
 - `listen = "0.0.0.0:6881"`: IPv4 only.
 - A specific IPv6 `listen` address: IPv6-only incoming peers, UDP trackers and DHT
   (IPv4 port mapping is skipped).

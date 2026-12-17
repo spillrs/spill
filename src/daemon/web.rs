@@ -1,4 +1,4 @@
-//! Loopback-only web frontend using the same dispatcher as the Unix socket.
+//! Web frontend using the same dispatcher as the Unix socket.
 use crate::control::{Control, Request, Response};
 use axum::{
     Json, Router,
@@ -38,8 +38,9 @@ static WEB: &[(&str, &str, &[u8])] = &[
 struct App {
     control: Control,
     token: String,
+    loopback_only: bool,
 }
-fn authorized_host(headers: &HeaderMap) -> bool {
+fn authorized_host(headers: &HeaderMap, loopback_only: bool) -> bool {
     let host = headers
         .get("host")
         .and_then(|h| h.to_str().ok())
@@ -65,15 +66,31 @@ fn authorized_host(headers: &HeaderMap) -> bool {
     let valid_port = port.is_none_or(|p| {
         !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()
     });
-    let valid_host = name.eq_ignore_ascii_case("localhost")
-        || name
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback() && ip.is_ipv6() == host.starts_with('['));
-    valid_host
-        && valid_port
-        && headers
-            .get("origin")
-            .is_none_or(|o| o.to_str().ok() == Some(format!("http://{host}").as_str()))
+    let valid_host = if loopback_only {
+        name.eq_ignore_ascii_case("localhost")
+            || name
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback() && ip.is_ipv6() == host.starts_with('['))
+    } else if host.starts_with('[') {
+        name.parse::<std::net::Ipv6Addr>().is_ok()
+    } else {
+        !name.is_empty()
+            && !name.contains(':')
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+    };
+    let valid_origin = headers.get("origin").is_none_or(|o| {
+        o.to_str()
+            .ok()
+            .and_then(|origin| {
+                origin
+                    .strip_prefix("http://")
+                    .or_else(|| origin.strip_prefix("https://"))
+            })
+            .is_some_and(|origin_host| origin_host.eq_ignore_ascii_case(host))
+    });
+    valid_host && valid_port && valid_origin
 }
 fn json_error(status: StatusCode, code: u8, message: &str) -> axum::response::Response {
     (
@@ -88,7 +105,7 @@ fn json_error(status: StatusCode, code: u8, message: &str) -> axum::response::Re
         .into_response()
 }
 fn reject_auth(app: &App, headers: &HeaderMap) -> Option<axum::response::Response> {
-    if !authorized_host(headers) {
+    if !authorized_host(headers, app.loopback_only) {
         return Some(json_error(
             StatusCode::FORBIDDEN,
             1,
@@ -105,7 +122,7 @@ fn reject_auth(app: &App, headers: &HeaderMap) -> Option<axum::response::Respons
     None
 }
 async fn index(State(app): State<App>, headers: HeaderMap) -> axum::response::Response {
-    if !authorized_host(&headers) {
+    if !authorized_host(&headers, app.loopback_only) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let defaults = {
@@ -132,7 +149,7 @@ async fn index(State(app): State<App>, headers: HeaderMap) -> axum::response::Re
     response
 }
 async fn asset(State(app): State<App>, headers: HeaderMap, uri: Uri) -> axum::response::Response {
-    if !authorized_host(&headers) {
+    if !authorized_host(&headers, app.loopback_only) {
         return StatusCode::FORBIDDEN.into_response();
     }
     if matches!(uri.path(), "/api" | "/api/logs" | "/api/upload") {
@@ -286,7 +303,12 @@ pub async fn serve(
     let mut entropy = [0; 32];
     getrandom::fill(&mut entropy).map_err(io::Error::other)?;
     let token = crate::encoding::hex_key(entropy);
-    let app = App { control, token };
+    let loopback_only = listener.local_addr()?.ip().is_loopback();
+    let app = App {
+        control,
+        token,
+        loopback_only,
+    };
     let routes = Router::new()
         .route("/", get(index))
         .route("/{*path}", get(asset))

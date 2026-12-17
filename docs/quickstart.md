@@ -86,8 +86,9 @@ with `spill shutdown`.
 With the daemon running, open <http://127.0.0.1:8080>. The page shows progress,
 rates, ratios, ETA, and errors, adds torrents and magnets (including multiple
 files or links at once), filters files, and edits settings and file priorities.
-To pick another loopback port or turn the web interface off, pass
-`--web 127.0.0.1:8081` or `--no-web` (or set `web_listen` in a TOML config).
+To pick another bind address or turn the web interface off, pass
+`--web 127.0.0.1:8081` (or e.g. `--web 0.0.0.0:8080` behind a firewall/VPN) or
+`--no-web`, or set `web_listen` in a TOML config.
 See [Web interface and HTTP API](web.md).
 
 ## Next steps

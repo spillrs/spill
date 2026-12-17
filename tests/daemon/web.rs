@@ -2,7 +2,35 @@ use crate::common::{Daemon, DaemonConfig, WebSeed, http, metainfo};
 use crate::payload::Temp;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use serde_json::json;
-use std::{io::Write, sync::atomic::Ordering, time::Duration};
+use std::{io::Write, net::SocketAddr, sync::atomic::Ordering, time::Duration};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+async fn http_with_headers(
+    connect: SocketAddr,
+    method: &str,
+    path: &str,
+    host: &str,
+    origin: Option<&str>,
+    token: Option<&str>,
+    body: &[u8],
+) -> String {
+    let mut stream = tokio::net::TcpStream::connect(connect).await.unwrap();
+    let origin = origin
+        .map(|o| format!("Origin: {o}\r\n"))
+        .unwrap_or_default();
+    let token = token
+        .map(|t| format!("X-Spill-Token: {t}\r\n"))
+        .unwrap_or_default();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{origin}{token}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream.write_all(body).await.unwrap();
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).await.unwrap();
+    String::from_utf8(bytes).unwrap()
+}
 
 #[tokio::test]
 async fn web_smoke_dispatches_in_process_with_csrf_protection() {
@@ -48,6 +76,17 @@ async fn web_smoke_dispatches_in_process_with_csrf_protection() {
         .split('\'')
         .next()
         .unwrap();
+    let rebind = http_with_headers(
+        address,
+        "GET",
+        "/",
+        &format!("evil.example:{}", address.port()),
+        None,
+        None,
+        b"",
+    )
+    .await;
+    assert!(rebind.starts_with("HTTP/1.1 403"), "{rebind}");
     let denied = http(address, "POST", "/api", None, b"{\"op\":\"shutdown\"}").await;
     assert!(denied.starts_with("HTTP/1.1 401"), "{denied}");
     let denied = http(address, "POST", "/api/logs", None, b"{}").await;
@@ -246,5 +285,76 @@ async fn web_add_applies_defaults_and_paused_policy_before_starting_on_ipv6() {
         .await;
     daemon.state(id, "seeding").await;
     assert_eq!(source.hits.load(Ordering::Relaxed), 1);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn web_non_loopback_bind_allows_remote_hosts_while_keeping_csrf_and_token_checks() {
+    let root = Temp::new();
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let bind: SocketAddr = format!("0.0.0.0:{port}").parse().unwrap();
+    let connect: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let mut daemon = Daemon::start(
+        &root.0,
+        DaemonConfig {
+            web_listen: Some(bind),
+            ..Default::default()
+        },
+    )
+    .await;
+    let host = format!("nas.tailnet.ts.net:{port}");
+    let index = http_with_headers(connect, "GET", "/", &host, None, None, b"").await;
+    assert!(index.starts_with("HTTP/1.1 200"), "{index}");
+    let token = index
+        .split("const token='")
+        .nth(1)
+        .unwrap()
+        .split('\'')
+        .next()
+        .unwrap();
+
+    // Missing token is still 401.
+    let no_token = http_with_headers(
+        connect,
+        "POST",
+        "/api",
+        &host,
+        Some(&format!("http://{host}")),
+        None,
+        b"{\"op\":\"health\"}",
+    )
+    .await;
+    assert!(no_token.starts_with("HTTP/1.1 401"), "{no_token}");
+
+    // Cross-origin POST is still 403 even with a valid token.
+    let cross_origin = http_with_headers(
+        connect,
+        "POST",
+        "/api",
+        &host,
+        Some("https://evil.example"),
+        Some(token),
+        b"{\"op\":\"health\"}",
+    )
+    .await;
+    assert!(cross_origin.starts_with("HTTP/1.1 403"), "{cross_origin}");
+
+    // Same-origin HTTP and HTTPS (e.g. behind a reverse proxy) succeed.
+    for scheme in ["http", "https"] {
+        let ok = http_with_headers(
+            connect,
+            "POST",
+            "/api",
+            &host,
+            Some(&format!("{scheme}://{host}")),
+            Some(token),
+            b"{\"op\":\"health\"}",
+        )
+        .await;
+        assert!(ok.starts_with("HTTP/1.1 200"), "{scheme}: {ok}");
+        assert!(ok.contains("\"code\":0"), "{scheme}: {ok}");
+    }
     daemon.stop().await;
 }

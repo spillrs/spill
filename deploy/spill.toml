@@ -9,7 +9,8 @@ port_mapping = false
 peers = 50
 active_downloads = 8
 active_seeds = 256
-# Empty string disables HTTP; set a loopback address (e.g. "127.0.0.1:8080") to enable.
+# Empty string disables HTTP; set an address (e.g. "127.0.0.1:8080") to enable.
+# The web UI has no built-in auth or TLS; restrict non-loopback binds with a firewall, VPN, or proxy.
 web_listen = ""
 
 # stderr goes to the journal; detailed logs append to state_dir/debug.log.

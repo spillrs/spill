@@ -230,12 +230,6 @@ impl Config {
                 "active_downloads (0..=64) and active_seeds (0..=100000) require a nonzero active cap",
             ));
         }
-        if self.web_listen.is_some_and(|a| !a.ip().is_loopback()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "web_listen must be a loopback address",
-            ));
-        }
         for (name, path) in [
             ("state_dir", &self.state_dir),
             ("download_dir", &self.download_dir),

@@ -910,6 +910,7 @@ impl Supervisor {
     async fn reconcile_inner(&mut self) -> io::Result<()> {
         let _ = self.sample_dirty().await?;
         let rows = self.db.rows().map_err(io_error)?;
+        let pending_retirements = self.db.pending_retirements();
         self.retry_deadlines.clear();
         let now_unix = catalog::now();
         let (running, queued): (Vec<_>, Vec<_>) = rows
@@ -943,7 +944,9 @@ impl Supervisor {
                 None => (row.checkpoint.complete, row.checkpoint.counters),
             };
             let goal = seed_goal(row, complete, &counters);
-            if row.intent == Intent::Paused || goal {
+            let superseded_download =
+                !complete && row.intent == Intent::Run && pending_retirements.contains(&row.id);
+            if row.intent == Intent::Paused || goal || superseded_download {
                 match self.stop_inner(&row.id, true).await {
                     Ok(()) => {
                         if goal && let Err(e) = self.db.intent(&row.id, Intent::Paused) {

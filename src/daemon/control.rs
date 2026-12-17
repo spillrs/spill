@@ -482,39 +482,6 @@ impl Control {
             };
             let lock = self.bep46.target_lock(&target);
             let _guard = lock.lock().await;
-            if let Request::Publish {
-                torrent_id,
-                update,
-                salt,
-                name,
-                key_file,
-                seq,
-                republish_interval_secs,
-            } = request
-            {
-                let published = self
-                    .bep46
-                    .publish(PublishParams {
-                        torrent_id,
-                        update,
-                        salt,
-                        name,
-                        key_file,
-                        seq,
-                        republish_interval_secs,
-                    })
-                    .await?;
-                return Ok(publication_view(&published));
-            }
-            if let Request::Unpublish { id, delete_key } = request {
-                let removed = self.bep46.unpublish(&id, delete_key).await?;
-                return Ok(json!({
-                    "unpublished": removed.target,
-                    "public_key": removed.pubkey,
-                    "salt": (!removed.salt.is_empty()).then(|| encoding::hex_bytes(&removed.salt)),
-                    "deleted_key": delete_key,
-                }));
-            }
             let mut supervisor = self.supervisor.lock().await;
             if *supervisor.shutdown.borrow() {
                 return Err(Error::Unavailable("daemon is shutting down".into()));

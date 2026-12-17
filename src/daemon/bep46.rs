@@ -6,9 +6,12 @@ use crate::{
     control, encoding,
     supervisor::Supervisor,
 };
-use spill::protocol::{
-    dht::mutable::{MutableItem, MutableKeypair, mutable_target},
-    magnet::{Bep46Payload, Magnet, MutableMagnet},
+use spill::{
+    engine::session::dht::DhtPutReport,
+    protocol::{
+        dht::mutable::{MutableItem, MutableKeypair, mutable_target},
+        magnet::{self, Bep46Payload, Magnet, MutableMagnet},
+    },
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -24,6 +27,7 @@ use std::{
 };
 use tokio::{
     sync::{Mutex, Notify, watch},
+    task::JoinSet,
     time::Instant,
 };
 
@@ -33,9 +37,11 @@ const REPUBLISH_RETRY_SECS: u64 = 300;
 const PENDING_RETRY_BASE_SECS: u64 = 2;
 const PENDING_RETRY_MAX_SECS: u64 = 300;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(45);
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
 const REANNOUNCE_TIMEOUT: Duration = Duration::from_secs(30);
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_IDLE_SLEEP: Duration = Duration::from_secs(30);
+const MAX_CONCURRENT_DHT_OPS: usize = 4;
 const MISSING_KEY_ERROR: &str = "missing Ed25519 key file";
 
 pub struct PublishParams {
@@ -48,6 +54,12 @@ pub struct PublishParams {
     pub republish_interval_secs: Option<u64>,
 }
 
+enum RemoteDiscovery {
+    Found(i64),
+    Empty,
+    Failed(String),
+}
+
 type WeakLockMap = std::sync::Mutex<HashMap<String, Weak<Mutex<()>>>>;
 
 #[derive(Clone)]
@@ -57,6 +69,8 @@ pub struct Coordinator {
     key_locks: Arc<WeakLockMap>,
     target_locks: Arc<WeakLockMap>,
     immediate_polls: Arc<std::sync::Mutex<HashSet<String>>>,
+    reannounce_retries: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    republish_retries: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     pending_retries: Arc<std::sync::Mutex<HashMap<String, (u64, u32)>>>,
     wake: Arc<Notify>,
     poll_wake: Arc<AtomicBool>,
@@ -71,6 +85,8 @@ impl Coordinator {
             key_locks: Arc::default(),
             target_locks: Arc::default(),
             immediate_polls: Arc::default(),
+            reannounce_retries: Arc::default(),
+            republish_retries: Arc::default(),
             pending_retries: Arc::default(),
             wake: Arc::new(Notify::new()),
             poll_wake: Arc::new(AtomicBool::new(true)),
@@ -136,8 +152,16 @@ impl Coordinator {
         if params.seq.is_some_and(|s| s < 1) {
             return Err(control::Error::Invalid("seq must be at least 1".into()));
         }
-        let parsed_salt = params.salt.as_deref().map(parse_hex_salt).transpose()?;
+        let parsed_salt = params
+            .salt
+            .as_deref()
+            .map(|s| {
+                magnet::parse_salt(s.as_bytes()).map_err(|e| control::Error::Invalid(e.to_string()))
+            })
+            .transpose()?;
 
+        let is_update = params.update.is_some();
+        let fresh_key = !is_update && params.key_file.is_none();
         let (torrent_id, info_hash, default_name, state_dir, session, mut stop, existing_meta) = {
             let supervisor = self.supervisor.lock().await;
             if *supervisor.shutdown.borrow() {
@@ -223,26 +247,31 @@ impl Coordinator {
             .map_err(|e| control::Error::Invalid(e.to_string()))?;
         let republish_interval_secs = params.republish_interval_secs.unwrap_or(default_interval);
 
-        // Preliminary remote sequence discovery runs unlocked (no key/target/supervisor lock held).
-        let verified_remote_seq = tokio::select! {
-            res = tokio::time::timeout(
-                LOOKUP_TIMEOUT,
-                session.dht_get_mutable(kp.public_key(), &salt, None),
-            ) => res.ok().and_then(Result::ok).flatten().map(|item| item.seq()),
-            _ = stop.changed() => {
-                return Err(control::Error::Unavailable(
-                    "daemon is shutting down".into(),
-                ));
+        // Lock ordering avoids stale CAS on concurrent updates while never holding Level 1 across
+        // network I/O or inverting Level 1 -> Level 2:
+        // - For --update: restore imported key (if any) under Level 1 alone, release Level 1, then
+        //   hold Level 2 target_lock across BOTH remote discovery and DHT put.
+        // - For new publications: run discovery unlocked first, then acquire Level 1 -> Level 2.
+        let (discovery, key_guard, _target_guard, install_under_lock) = if is_update {
+            if let Some(seed) = seed_to_install {
+                let _key_guard = self.key_lock(&pubkey_hex).lock_owned().await;
+                install_key_file(state_dir.clone(), pubkey_hex.clone(), seed).await?;
             }
-        };
-
-        // Strict lock hierarchy: Level 1 key_lock (only if installing key) -> Level 2 target_lock.
-        let key_guard = if seed_to_install.is_some() {
-            Some(self.key_lock(&pubkey_hex).lock_owned().await)
+            let target_guard = self.target_lock(&target).lock_owned().await;
+            let discovery =
+                discover_remote_seq(&session, kp.public_key(), &salt, &mut stop).await?;
+            (discovery, None, target_guard, None)
         } else {
-            None
+            let discovery =
+                discover_remote_seq(&session, kp.public_key(), &salt, &mut stop).await?;
+            let key_guard = seed_to_install.map(|_| self.key_lock(&pubkey_hex));
+            let key_guard = match key_guard {
+                Some(lock) => Some(lock.lock_owned().await),
+                None => None,
+            };
+            let target_guard = self.target_lock(&target).lock_owned().await;
+            (discovery, key_guard, target_guard, seed_to_install)
         };
-        let _target_guard = self.target_lock(&target).lock_owned().await;
 
         let (item, pending_pub) = {
             let supervisor = self.supervisor.lock().await;
@@ -262,16 +291,31 @@ impl Coordinator {
                 ));
             }
             let existing_pub = supervisor.db.publication(&target)?;
-            if params.update.is_some() && existing_pub.is_none() {
+            if is_update && existing_pub.is_none() {
                 return Err(control::Error::MissingPublication(target.clone()));
             }
-            if params.update.is_none() && existing_pub.is_some() {
+            if !is_update && existing_pub.is_some() {
                 return Err(control::Error::Invalid(
                     "publication already exists for this key and salt; use --update".into(),
                 ));
             }
             let local_seq = existing_pub.as_ref().map(|p| p.seq);
             let history_seq = supervisor.db.publication_max_seq(&target)?;
+            let has_local_history = local_seq.is_some() || history_seq.is_some();
+
+            let verified_remote_seq = match &discovery {
+                RemoteDiscovery::Found(seq) => Some(*seq),
+                RemoteDiscovery::Empty => None,
+                RemoteDiscovery::Failed(msg) => {
+                    if !fresh_key && !has_local_history && params.seq.is_none() {
+                        return Err(control::Error::Unavailable(format!(
+                            "cannot verify remote sequence for imported key ({msg}); retry when DHT is connected or pass --seq"
+                        )));
+                    }
+                    None
+                }
+            };
+
             let max_known = [local_seq, history_seq, verified_remote_seq]
                 .into_iter()
                 .flatten()
@@ -294,7 +338,8 @@ impl Coordinator {
                 }
                 None => max_known.map_or(1, |m| m + 1),
             };
-            let cas_seq = verified_remote_seq.or(local_seq);
+            // Never pair a freshly advanced local sequence with an older remote observation.
+            let cas_seq = [verified_remote_seq, local_seq].into_iter().flatten().max();
             let item = kp
                 .sign(&salt, next_seq, &payload_bytes)
                 .map_err(|e| control::Error::Invalid(e.to_string()))?;
@@ -323,7 +368,7 @@ impl Coordinator {
         };
 
         // Install key file outside Supervisor lock while holding Level 1 + Level 2.
-        if let Some(seed) = seed_to_install {
+        if let Some(seed) = install_under_lock {
             install_key_file(state_dir, pubkey_hex, seed).await?;
         }
         // Persist exact signed item as 'pending' BEFORE DHT put, then release Level 3 and Level 1.
@@ -338,116 +383,18 @@ impl Coordinator {
         }
         drop(key_guard);
         self.pending_retries.lock().unwrap().remove(&target);
+        self.republish_retries.lock().unwrap().remove(&target);
 
-        // Publish to DHT while holding ONLY Level 2 target_lock.
-        let put_result = tokio::select! {
-            res = tokio::time::timeout(
-                PUBLISH_TIMEOUT,
-                session.dht_put_mutable(&item, pending_pub.cas_seq),
-            ) => match res {
-                Ok(inner) => inner,
-                Err(_) => Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "DHT mutable publish timed out",
-                )),
-            },
-            _ = stop.changed() => {
-                return Err(control::Error::Unavailable(
-                    "daemon is shutting down".into(),
-                ));
-            }
-        };
-
-        let now = catalog::now();
-        match put_result {
-            Ok(report) if report.verified_conflict.is_some() => {
-                let conflict = report.verified_conflict.unwrap();
-                let message = format!(
-                    "verified conflicting publication at seq {}; run publish --update to resolve",
-                    conflict.seq()
-                );
-                let supervisor = self.supervisor.lock().await;
-                let _ = supervisor.db.record_publication_outcome(
-                    &target,
-                    pending_pub.seq,
-                    &PublicationOutcome {
-                        state: PublicationState::Conflict,
-                        cas_seq: None,
-                        published_at: None,
-                        stored_nodes: report.stored as u64,
-                        cas_conflicts: report.cas_conflicts as u64,
-                        seq_conflicts: report.seq_conflicts as u64,
-                        error: Some(&message),
-                    },
-                )?;
-                Err(control::Error::Conflict(message))
-            }
-            Ok(report) if report.stored > 0 => {
-                let updated = {
-                    let supervisor = self.supervisor.lock().await;
-                    supervisor
-                        .db
-                        .record_publication_outcome(
-                            &target,
-                            pending_pub.seq,
-                            &PublicationOutcome {
-                                state: PublicationState::Published,
-                                cas_seq: None,
-                                published_at: Some(now),
-                                stored_nodes: report.stored as u64,
-                                cas_conflicts: report.cas_conflicts as u64,
-                                seq_conflicts: report.seq_conflicts as u64,
-                                error: None,
-                            },
-                        )?
-                        .ok_or_else(|| control::Error::MissingPublication(target.clone()))?
-                };
-                self.wake_polls();
-                Ok(updated)
-            }
-            Ok(report) => {
-                let message = "no DHT nodes acknowledged publication".to_owned();
-                {
-                    let supervisor = self.supervisor.lock().await;
-                    let _ = supervisor.db.record_publication_outcome(
-                        &target,
-                        pending_pub.seq,
-                        &PublicationOutcome {
-                            state: PublicationState::Pending,
-                            cas_seq: pending_pub.cas_seq,
-                            published_at: None,
-                            stored_nodes: 0,
-                            cas_conflicts: report.cas_conflicts as u64,
-                            seq_conflicts: report.seq_conflicts as u64,
-                            error: Some(&message),
-                        },
-                    )?;
-                }
-                self.schedule_pending_retry(&target, now, 1);
-                Err(control::Error::Unavailable(message))
-            }
-            Err(error) => {
-                let message = format!("DHT unavailable: {error}");
-                {
-                    let supervisor = self.supervisor.lock().await;
-                    let _ = supervisor.db.record_publication_outcome(
-                        &target,
-                        pending_pub.seq,
-                        &PublicationOutcome {
-                            state: PublicationState::Pending,
-                            cas_seq: pending_pub.cas_seq,
-                            published_at: None,
-                            stored_nodes: 0,
-                            cas_conflicts: 0,
-                            seq_conflicts: 0,
-                            error: Some(&message),
-                        },
-                    )?;
-                }
-                self.schedule_pending_retry(&target, now, 1);
-                Err(control::Error::Unavailable(message))
-            }
+        let put_result =
+            dht_put_with_timeout(&session, &item, pending_pub.cas_seq, &mut stop).await;
+        if *stop.borrow() {
+            return Err(control::Error::Unavailable(
+                "daemon is shutting down".into(),
+            ));
         }
+        self.record_put_result(&pending_pub, pending_pub.cas_seq, put_result, true)
+            .await
+            .map(|opt| opt.expect("interactive publish returns updated publication"))
     }
 
     pub async fn unpublish(
@@ -498,6 +445,7 @@ impl Coordinator {
                 })?
         };
         self.pending_retries.lock().unwrap().remove(&target);
+        self.republish_retries.lock().unwrap().remove(&target);
         if delete_key {
             delete_key_file(state_dir, pubkey).await?;
         }
@@ -505,20 +453,171 @@ impl Coordinator {
         Ok(removed)
     }
 
-    fn schedule_pending_retry(&self, target: &str, now: u64, attempt: u32) {
-        let delay = PENDING_RETRY_BASE_SECS
-            .saturating_mul(1u64 << attempt.saturating_sub(1).min(8))
-            .min(PENDING_RETRY_MAX_SECS);
-        self.pending_retries
-            .lock()
-            .unwrap()
-            .insert(target.to_owned(), (now.saturating_add(delay), attempt));
-        self.wake_polls();
+    async fn record_put_result(
+        &self,
+        pub_row: &Publication,
+        cas: Option<i64>,
+        put_result: io::Result<DhtPutReport>,
+        interactive: bool,
+    ) -> Result<Option<Publication>, control::Error> {
+        let target = &pub_row.target;
+        let now = catalog::now();
+        let (
+            outcome_state,
+            next_cas,
+            published_at,
+            stored,
+            cas_c,
+            seq_c,
+            observed_seq,
+            error_msg,
+            interactive_err,
+        ) = match put_result {
+            Ok(report) if report.verified_conflict.is_some() => {
+                let conflict = report.verified_conflict.unwrap();
+                let msg = format!(
+                    "verified conflicting publication at seq {}; run publish --update to resolve",
+                    conflict.seq()
+                );
+                (
+                    PublicationState::Conflict,
+                    None,
+                    None,
+                    report.stored as u64,
+                    report.cas_conflicts as u64,
+                    report.seq_conflicts as u64,
+                    Some(conflict.seq()),
+                    Some(msg.clone()),
+                    Some(control::Error::Conflict(msg)),
+                )
+            }
+            Ok(report) if report.stored > 0 => (
+                PublicationState::Published,
+                None,
+                Some(now),
+                report.stored as u64,
+                report.cas_conflicts as u64,
+                report.seq_conflicts as u64,
+                None,
+                None,
+                None,
+            ),
+            Ok(report) => {
+                let msg = "no DHT nodes acknowledged publication".to_owned();
+                (
+                    pub_row.state,
+                    cas,
+                    None,
+                    0,
+                    report.cas_conflicts as u64,
+                    report.seq_conflicts as u64,
+                    None,
+                    Some(msg.clone()),
+                    Some(control::Error::Unavailable(msg)),
+                )
+            }
+            Err(error) => {
+                let msg = format!("DHT unavailable: {error}");
+                (
+                    pub_row.state,
+                    cas,
+                    None,
+                    0,
+                    0,
+                    0,
+                    None,
+                    Some(msg.clone()),
+                    Some(control::Error::Unavailable(msg)),
+                )
+            }
+        };
+
+        let db_result = {
+            let supervisor = self.supervisor.lock().await;
+            supervisor.db.record_publication_outcome(
+                target,
+                pub_row.seq,
+                &PublicationOutcome {
+                    state: outcome_state,
+                    cas_seq: next_cas,
+                    published_at,
+                    stored_nodes: stored,
+                    cas_conflicts: cas_c,
+                    seq_conflicts: seq_c,
+                    observed_seq,
+                    error: error_msg.as_deref(),
+                },
+            )
+        };
+
+        match db_result {
+            Ok(updated) => {
+                if interactive_err.is_none() || outcome_state == PublicationState::Conflict {
+                    self.pending_retries.lock().unwrap().remove(target);
+                    self.republish_retries.lock().unwrap().remove(target);
+                    if interactive && interactive_err.is_none() {
+                        self.wake_polls();
+                    }
+                } else {
+                    self.schedule_publication_retry(target, pub_row.state, now, interactive);
+                }
+                if let Some(err) = interactive_err {
+                    if interactive {
+                        return Err(err);
+                    }
+                    return Ok(None);
+                }
+                if interactive {
+                    let updated = updated
+                        .ok_or_else(|| control::Error::MissingPublication(target.clone()))?;
+                    Ok(Some(updated))
+                } else {
+                    Ok(updated)
+                }
+            }
+            Err(db_err) => {
+                tracing::warn!(
+                    target = %target,
+                    seq = pub_row.seq,
+                    error = %db_err,
+                    "bep46_publication_outcome_persist_failed"
+                );
+                self.schedule_publication_retry(target, pub_row.state, now, interactive);
+                if interactive {
+                    Err(control::Error::Catalog(db_err))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    fn schedule_publication_retry(
+        &self,
+        target: &str,
+        state: PublicationState,
+        now: u64,
+        wake: bool,
+    ) {
+        if state == PublicationState::Pending {
+            let mut map = self.pending_retries.lock().unwrap();
+            let next_attempt = map.get(target).map_or(1, |&(_, a)| a.saturating_add(1));
+            let delay = PENDING_RETRY_BASE_SECS
+                .saturating_mul(1u64 << next_attempt.saturating_sub(1).min(8))
+                .min(PENDING_RETRY_MAX_SECS);
+            map.insert(target.to_owned(), (now.saturating_add(delay), next_attempt));
+        } else {
+            self.republish_retries
+                .lock()
+                .unwrap()
+                .insert(target.to_owned(), now.saturating_add(REPUBLISH_RETRY_SECS));
+        }
+        if wake {
+            self.wake_polls();
+        }
     }
 
     pub async fn run(self, mut stop: watch::Receiver<bool>) {
-        let mut reannounce_retry: HashMap<String, u64> = HashMap::new();
-        let mut republish_retry: HashMap<String, u64> = HashMap::new();
         let mut next_schedule: Option<Instant> = Some(Instant::now());
         loop {
             if *stop.borrow() {
@@ -531,9 +630,7 @@ impl Coordinator {
             let due = self.poll_wake.swap(false, Ordering::AcqRel)
                 || next_schedule.is_some_and(|at| Instant::now() >= at);
             if due {
-                next_schedule = self
-                    .run_schedule_pass(&mut reannounce_retry, &mut republish_retry, &mut stop)
-                    .await;
+                next_schedule = self.run_schedule_pass(&mut stop).await;
             }
             if *stop.borrow() {
                 break;
@@ -572,15 +669,34 @@ impl Coordinator {
         Some((subs, pubs))
     }
 
-    async fn run_schedule_pass(
-        &self,
-        reannounce_retry: &mut HashMap<String, u64>,
-        republish_retry: &mut HashMap<String, u64>,
-        stop: &mut watch::Receiver<bool>,
-    ) -> Option<Instant> {
+    async fn run_schedule_pass(&self, stop: &mut watch::Receiver<bool>) -> Option<Instant> {
         let Some((mut subs, mut pubs)) = self.load_state().await else {
             return Some(Instant::now() + MAX_IDLE_SLEEP);
         };
+
+        // Prioritize pending publication retries first so unresponsive subscriptions cannot delay them.
+        let now = catalog::now();
+        let due_pending: Vec<String> = {
+            let pending_map = self.pending_retries.lock().unwrap();
+            pubs.iter()
+                .filter(|p| {
+                    p.state == PublicationState::Pending
+                        && pending_map
+                            .get(&p.target)
+                            .is_none_or(|&(retry_at, _)| now >= retry_at)
+                })
+                .map(|p| p.target.clone())
+                .collect()
+        };
+        run_bounded(due_pending, stop, |target, mut stop| {
+            let coord = self.clone();
+            async move { coord.republish_publication(&target, &mut stop).await }
+        })
+        .await;
+        if *stop.borrow() {
+            return None;
+        }
+
         let immediate: HashSet<String> = {
             let mut pending = self.immediate_polls.lock().unwrap();
             std::mem::take(&mut *pending)
@@ -596,18 +712,20 @@ impl Coordinator {
             })
             .map(|s| s.target.clone())
             .collect();
-        for target in &due_polls {
-            if *stop.borrow() {
-                return None;
+        let had_polls = !due_polls.is_empty();
+        run_bounded(due_polls, stop, |target, mut stop| {
+            let coord = self.clone();
+            async move {
+                if let Err(error) = coord.poll_subscription(&target, false, &mut stop).await {
+                    tracing::debug!(target = %target, %error, "bep46_background_poll_failed");
+                }
             }
-            if let Err(error) = self.poll_subscription(target, false, stop).await {
-                tracing::debug!(target = %target, %error, "bep46_background_poll_failed");
-            }
+        })
+        .await;
+        if *stop.borrow() {
+            return None;
         }
-        if !due_polls.is_empty() {
-            if *stop.borrow() {
-                return None;
-            }
+        if had_polls {
             if self.has_pending_retirements.load(Ordering::Acquire) {
                 self.process_retirements().await;
             }
@@ -619,56 +737,65 @@ impl Coordinator {
         }
 
         let now = catalog::now();
-        let due_reannounces: Vec<String> = subs
-            .iter()
-            .filter(|s| {
-                !s.paused
-                    && has_signed_item(s)
-                    && s.last_reannounced_at
-                        .is_none_or(|t| now >= t.saturating_add(REANNOUNCE_INTERVAL_SECS))
-                    && reannounce_retry
-                        .get(&s.target)
-                        .is_none_or(|&retry_at| now >= retry_at)
-            })
-            .map(|s| s.target.clone())
-            .collect();
-        for target in &due_reannounces {
-            if *stop.borrow() {
-                return None;
-            }
-            self.reannounce_subscription(target, reannounce_retry, stop)
-                .await;
-        }
-
-        let now = catalog::now();
-        let due_pubs: Vec<String> = {
-            let pending_map = self.pending_retries.lock().unwrap();
+        let due_reannounces: Vec<String> = {
+            let retries = self.reannounce_retries.lock().unwrap();
+            subs.iter()
+                .filter(|s| {
+                    !s.paused
+                        && has_signed_item(s)
+                        && s.last_reannounced_at
+                            .is_none_or(|t| now >= t.saturating_add(REANNOUNCE_INTERVAL_SECS))
+                        && retries
+                            .get(&s.target)
+                            .is_none_or(|&retry_at| now >= retry_at)
+                })
+                .map(|s| s.target.clone())
+                .collect()
+        };
+        let due_published: Vec<String> = {
+            let retries = self.republish_retries.lock().unwrap();
             pubs.iter()
-                .filter(|p| match p.state {
-                    PublicationState::Pending => pending_map
-                        .get(&p.target)
-                        .is_none_or(|&(retry_at, _)| now >= retry_at),
-                    PublicationState::Published => {
-                        p.last_published_at
+                .filter(|p| {
+                    p.state == PublicationState::Published
+                        && p.last_published_at
                             .is_none_or(|t| now >= t.saturating_add(p.republish_interval_secs))
-                            && republish_retry
-                                .get(&p.target)
-                                .is_none_or(|&retry_at| now >= retry_at)
-                    }
-                    PublicationState::Conflict => false,
+                        && retries
+                            .get(&p.target)
+                            .is_none_or(|&retry_at| now >= retry_at)
                 })
                 .map(|p| p.target.clone())
                 .collect()
         };
-        for target in &due_pubs {
-            if *stop.borrow() {
-                return None;
+
+        let had_refresh = !due_reannounces.is_empty() || !due_published.is_empty();
+        enum RefreshWork {
+            Reannounce(String),
+            Republish(String),
+        }
+        let work: Vec<RefreshWork> = due_published
+            .into_iter()
+            .map(RefreshWork::Republish)
+            .chain(due_reannounces.into_iter().map(RefreshWork::Reannounce))
+            .collect();
+        run_bounded(work, stop, |item, mut stop| {
+            let coord = self.clone();
+            async move {
+                match item {
+                    RefreshWork::Reannounce(target) => {
+                        coord.reannounce_subscription(&target, &mut stop).await;
+                    }
+                    RefreshWork::Republish(target) => {
+                        coord.republish_publication(&target, &mut stop).await;
+                    }
+                }
             }
-            self.republish_publication(target, republish_retry, stop)
-                .await;
+        })
+        .await;
+        if *stop.borrow() {
+            return None;
         }
 
-        if !due_reannounces.is_empty() || !due_pubs.is_empty() {
+        if had_refresh || !pubs.is_empty() {
             let Some((refreshed_subs, refreshed_pubs)) = self.load_state().await else {
                 return Some(Instant::now() + MAX_IDLE_SLEEP);
             };
@@ -676,22 +803,22 @@ impl Coordinator {
             pubs = refreshed_pubs;
         }
 
+        let mut reannounce_retry = self.reannounce_retries.lock().unwrap();
+        let mut republish_retry = self.republish_retries.lock().unwrap();
+        let mut pending_map = self.pending_retries.lock().unwrap();
         reannounce_retry.retain(|target, _| subs.iter().any(|s| &s.target == target));
         republish_retry.retain(|target, _| pubs.iter().any(|p| &p.target == target));
-        {
-            let mut pending_map = self.pending_retries.lock().unwrap();
-            pending_map.retain(|target, _| {
-                pubs.iter()
-                    .any(|p| &p.target == target && p.state == PublicationState::Pending)
-            });
-            next_deadline(
-                &subs,
-                &pubs,
-                reannounce_retry,
-                republish_retry,
-                &pending_map,
-            )
-        }
+        pending_map.retain(|target, _| {
+            pubs.iter()
+                .any(|p| &p.target == target && p.state == PublicationState::Pending)
+        });
+        next_deadline(
+            &subs,
+            &pubs,
+            &reannounce_retry,
+            &republish_retry,
+            &pending_map,
+        )
     }
 
     async fn process_retirements(&self) {
@@ -809,13 +936,15 @@ impl Coordinator {
                 let message = error.to_string();
                 {
                     let supervisor = self.supervisor.lock().await;
-                    if !*supervisor.shutdown.borrow() {
-                        let _ = supervisor.db.record_subscription_check(
+                    if !*supervisor.shutdown.borrow()
+                        && let Err(db_err) = supervisor.db.record_subscription_check(
                             target,
                             interactive,
                             now,
                             Some(&message),
-                        );
+                        )
+                    {
+                        tracing::warn!(target = %target, error = %db_err, "bep46_subscription_check_persist_failed");
                     }
                 }
                 if interactive {
@@ -893,12 +1022,7 @@ impl Coordinator {
         Ok(Some(update.subscription))
     }
 
-    async fn reannounce_subscription(
-        &self,
-        target: &str,
-        reannounce_retry: &mut HashMap<String, u64>,
-        stop: &mut watch::Receiver<bool>,
-    ) {
+    async fn reannounce_subscription(&self, target: &str, stop: &mut watch::Receiver<bool>) {
         let lock = self.target_lock(target);
         let _guard = lock.lock().await;
 
@@ -935,23 +1059,28 @@ impl Coordinator {
         let now = catalog::now();
         match result {
             Ok(Ok(report)) if report.stored > 0 => {
-                reannounce_retry.remove(target);
                 let supervisor = self.supervisor.lock().await;
-                let _ = supervisor.db.record_subscription_reannounce(target, now);
+                if let Err(error) = supervisor.db.record_subscription_reannounce(target, now) {
+                    tracing::warn!(target = %target, %error, "bep46_reannounce_persist_failed");
+                    self.reannounce_retries
+                        .lock()
+                        .unwrap()
+                        .insert(target.to_owned(), now + REANNOUNCE_RETRY_SECS);
+                } else {
+                    self.reannounce_retries.lock().unwrap().remove(target);
+                }
             }
             _ => {
                 // Best-effort reannouncement never overwrites last_error.
-                reannounce_retry.insert(target.to_owned(), now + REANNOUNCE_RETRY_SECS);
+                self.reannounce_retries
+                    .lock()
+                    .unwrap()
+                    .insert(target.to_owned(), now + REANNOUNCE_RETRY_SECS);
             }
         }
     }
 
-    async fn republish_publication(
-        &self,
-        target: &str,
-        republish_retry: &mut HashMap<String, u64>,
-        stop: &mut watch::Receiver<bool>,
-    ) {
+    async fn republish_publication(&self, target: &str, stop: &mut watch::Receiver<bool>) {
         let lock = self.target_lock(target);
         let _guard = lock.lock().await;
 
@@ -973,24 +1102,27 @@ impl Coordinator {
             )
         };
 
-        // Check key presence before republishing so missing keys after restore-catalog surface cleanly.
+        // Check key file before republishing, preserving distinct missing/corrupt/permission errors.
         match load_stored_key(state_dir, pub_row.pubkey.clone()).await {
             Ok(Some(_)) => {}
-            Ok(None) | Err(_) => {
+            other => {
+                let message = match other {
+                    Ok(None) => MISSING_KEY_ERROR.to_owned(),
+                    Err(err) => err.to_string(),
+                    Ok(Some(_)) => unreachable!(),
+                };
                 let now = catalog::now();
                 {
                     let supervisor = self.supervisor.lock().await;
-                    let _ = supervisor.db.record_publication_error(
-                        target,
-                        pub_row.seq,
-                        MISSING_KEY_ERROR,
-                    );
+                    if let Err(error) =
+                        supervisor
+                            .db
+                            .record_publication_error(target, pub_row.seq, &message)
+                    {
+                        tracing::warn!(target = %target, %error, "bep46_publication_error_persist_failed");
+                    }
                 }
-                if pub_row.state == PublicationState::Pending {
-                    self.record_pending_backoff(target, now);
-                } else {
-                    republish_retry.insert(target.to_owned(), now + REPUBLISH_RETRY_SECS);
-                }
+                self.schedule_publication_retry(target, pub_row.state, now, false);
                 return;
             }
         }
@@ -1010,118 +1142,80 @@ impl Coordinator {
         let cas = (pub_row.state == PublicationState::Pending)
             .then_some(pub_row.cas_seq)
             .flatten();
-        let result = tokio::select! {
-            res = tokio::time::timeout(PUBLISH_TIMEOUT, session.dht_put_mutable(&item, cas)) => match res {
-                Ok(inner) => inner,
-                Err(_) => Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "DHT mutable republish timed out",
-                )),
-            },
-            _ = stop.changed() => return,
-        };
+        let put_result = dht_put_with_timeout(&session, &item, cas, stop).await;
+        if *stop.borrow() {
+            return;
+        }
+        let _ = self
+            .record_put_result(&pub_row, cas, put_result, false)
+            .await;
+    }
+}
 
-        let now = catalog::now();
-        match result {
-            Ok(report) if report.verified_conflict.is_some() => {
-                let conflict = report.verified_conflict.unwrap();
-                let message = format!(
-                    "verified conflicting publication at seq {}; run publish --update to resolve",
-                    conflict.seq()
-                );
-                self.pending_retries.lock().unwrap().remove(target);
-                republish_retry.remove(target);
-                let supervisor = self.supervisor.lock().await;
-                let _ = supervisor.db.record_publication_outcome(
-                    target,
-                    pub_row.seq,
-                    &PublicationOutcome {
-                        state: PublicationState::Conflict,
-                        cas_seq: None,
-                        published_at: None,
-                        stored_nodes: report.stored as u64,
-                        cas_conflicts: report.cas_conflicts as u64,
-                        seq_conflicts: report.seq_conflicts as u64,
-                        error: Some(&message),
-                    },
-                );
-            }
-            Ok(report) if report.stored > 0 => {
-                self.pending_retries.lock().unwrap().remove(target);
-                republish_retry.remove(target);
-                let supervisor = self.supervisor.lock().await;
-                let _ = supervisor.db.record_publication_outcome(
-                    target,
-                    pub_row.seq,
-                    &PublicationOutcome {
-                        state: PublicationState::Published,
-                        cas_seq: None,
-                        published_at: Some(now),
-                        stored_nodes: report.stored as u64,
-                        cas_conflicts: report.cas_conflicts as u64,
-                        seq_conflicts: report.seq_conflicts as u64,
-                        error: None,
-                    },
-                );
-            }
-            Ok(report) => {
-                let message = "no DHT nodes acknowledged publication";
-                {
-                    let supervisor = self.supervisor.lock().await;
-                    let _ = supervisor.db.record_publication_outcome(
-                        target,
-                        pub_row.seq,
-                        &PublicationOutcome {
-                            state: pub_row.state,
-                            cas_seq: cas,
-                            published_at: None,
-                            stored_nodes: 0,
-                            cas_conflicts: report.cas_conflicts as u64,
-                            seq_conflicts: report.seq_conflicts as u64,
-                            error: Some(message),
-                        },
-                    );
-                }
-                if pub_row.state == PublicationState::Pending {
-                    self.record_pending_backoff(target, now);
-                } else {
-                    republish_retry.insert(target.to_owned(), now + REPUBLISH_RETRY_SECS);
-                }
-            }
-            Err(error) => {
-                let message = format!("DHT unavailable: {error}");
-                {
-                    let supervisor = self.supervisor.lock().await;
-                    let _ = supervisor.db.record_publication_outcome(
-                        target,
-                        pub_row.seq,
-                        &PublicationOutcome {
-                            state: pub_row.state,
-                            cas_seq: cas,
-                            published_at: None,
-                            stored_nodes: 0,
-                            cas_conflicts: 0,
-                            seq_conflicts: 0,
-                            error: Some(&message),
-                        },
-                    );
-                }
-                if pub_row.state == PublicationState::Pending {
-                    self.record_pending_backoff(target, now);
-                } else {
-                    republish_retry.insert(target.to_owned(), now + REPUBLISH_RETRY_SECS);
-                }
-            }
+async fn run_bounded<T, F, Fut>(items: Vec<T>, stop: &mut watch::Receiver<bool>, mut f: F)
+where
+    T: Send + 'static,
+    F: FnMut(T, watch::Receiver<bool>) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut set = JoinSet::new();
+    let mut iter = items.into_iter();
+    loop {
+        while set.len() < MAX_CONCURRENT_DHT_OPS && !*stop.borrow() {
+            let Some(item) = iter.next() else {
+                break;
+            };
+            set.spawn(f(item, stop.clone()));
+        }
+        if set.is_empty() {
+            break;
+        }
+        if let Some(Err(error)) = set.join_next().await {
+            tracing::warn!(%error, "bep46_background_task_failed");
         }
     }
+}
 
-    fn record_pending_backoff(&self, target: &str, now: u64) {
-        let mut map = self.pending_retries.lock().unwrap();
-        let next_attempt = map.get(target).map_or(1, |&(_, a)| a.saturating_add(1));
-        let delay = PENDING_RETRY_BASE_SECS
-            .saturating_mul(1u64 << next_attempt.saturating_sub(1).min(8))
-            .min(PENDING_RETRY_MAX_SECS);
-        map.insert(target.to_owned(), (now.saturating_add(delay), next_attempt));
+async fn discover_remote_seq(
+    session: &spill::engine::Session,
+    pubkey: [u8; 32],
+    salt: &[u8],
+    stop: &mut watch::Receiver<bool>,
+) -> Result<RemoteDiscovery, control::Error> {
+    tokio::select! {
+        res = tokio::time::timeout(
+            DISCOVERY_TIMEOUT,
+            session.dht_get_mutable(pubkey, salt, None),
+        ) => match res {
+            Ok(Ok(Some(item))) => Ok(RemoteDiscovery::Found(item.seq())),
+            Ok(Ok(None)) => Ok(RemoteDiscovery::Empty),
+            Ok(Err(error)) => Ok(RemoteDiscovery::Failed(error.to_string())),
+            Err(_) => Ok(RemoteDiscovery::Failed("DHT mutable lookup timed out".into())),
+        },
+        _ = stop.changed() => Err(control::Error::Unavailable(
+            "daemon is shutting down".into(),
+        )),
+    }
+}
+
+async fn dht_put_with_timeout(
+    session: &spill::engine::Session,
+    item: &MutableItem,
+    cas: Option<i64>,
+    stop: &mut watch::Receiver<bool>,
+) -> io::Result<DhtPutReport> {
+    tokio::select! {
+        res = tokio::time::timeout(PUBLISH_TIMEOUT, session.dht_put_mutable(item, cas)) => match res {
+            Ok(inner) => inner,
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "DHT mutable publish timed out",
+            )),
+        },
+        _ = stop.changed() => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "daemon is shutting down",
+        )),
     }
 }
 
@@ -1154,33 +1248,6 @@ fn validate_publishable_torrent(
         )
     })?;
     Ok((info_hash, String::from_utf8_lossy(meta.name()).into_owned()))
-}
-
-fn parse_hex_salt(input: &str) -> Result<Vec<u8>, control::Error> {
-    let bytes = input.as_bytes();
-    if !bytes.len().is_multiple_of(2) || bytes.len() > 128 {
-        return Err(control::Error::Invalid(
-            "salt must be even-length hex of at most 64 bytes".into(),
-        ));
-    }
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.as_chunks::<2>().0 {
-        let hi = hex_nibble(pair[0])?;
-        let lo = hex_nibble(pair[1])?;
-        out.push((hi << 4) | lo);
-    }
-    Ok(out)
-}
-
-fn hex_nibble(byte: u8) -> Result<u8, control::Error> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(control::Error::Invalid(
-            "salt must be valid hexadecimal".into(),
-        )),
-    }
 }
 
 fn key_path(state_dir: &Path, pubkey_hex: &str) -> PathBuf {

@@ -933,8 +933,11 @@ async fn subscription_retirements_rollback_manual_readd_cancellation_and_chainin
         .to_path_buf();
         assert!(v1_dir.join("data.bin").exists());
 
-        // 1. Update to unseeded seed2 (schedules retirement of seed1 gated on seed2 completion),
-        //    then rollback to seed1 (seq 3): cancels pending retirement, preserving ownership!
+        // 1. Manually pause seed1, update to unseeded seed2 (schedules retirement of seed1),
+        //    then roll back to seed1 (seq 3): cancels pending retirement, preserves ownership AND manual pause!
+        daemon
+            .call(json!({"op":"pause","id":seed1.info_hash.to_string()}))
+            .await;
         dht.publish(sign_bep46(&kp, b"", 2, seed2.info_hash, Some("v2")));
         daemon
             .call(json!({"op":"refresh_subscription","id":target}))
@@ -953,14 +956,17 @@ async fn subscription_retirements_rollback_manual_readd_cancellation_and_chainin
         assert_eq!(rolled["current_torrent_id"], seed1.info_hash.to_string());
         assert_eq!(rolled["current_torrent_owned"], true);
 
-        // Rolling back to already-complete seed1 automatically retires superseded unseeded seed2.
+        // Rolling back to already-complete seed1 automatically retires superseded unseeded seed2,
+        // while preserving seed1's manual paused intent!
         wait_torrent_removed(&daemon, &seed2.info_hash.to_string()).await;
-        assert_eq!(
-            daemon
-                .raw(json!({"op":"get","id":seed1.info_hash.to_string()}))
-                .await["code"],
-            0
-        );
+        let seed1_row = daemon
+            .call(json!({"op":"get","id":seed1.info_hash.to_string()}))
+            .await;
+        assert_eq!(seed1_row["intent"], "paused");
+        daemon
+            .call(json!({"op":"resume","id":seed1.info_hash.to_string()}))
+            .await;
+        daemon.state(&seed1.info_hash.to_string(), "seeding").await;
 
         // 2. Deleting a replacement torrent cancels pending retirement rather than falsely firing it!
         dht.publish(sign_bep46(&kp, b"", 4, seed2.info_hash, Some("v2-again")));
@@ -1491,11 +1497,36 @@ async fn publish_crash_recovery_and_pending_retry_on_offline_dht() {
         assert!(recovered["last_error"].is_null());
         assert_eq!(dht.last_cas(&item6.target().0), Some(None));
 
+        // Concurrent updates to the same target must serialize remote discovery + CAS so neither
+        // submits a stale CAS value (producing clean seq=7 and seq=8 with zero 301 conflicts).
+        let (u1, u2) = tokio::join!(
+            daemon.call(json!({
+                "op": "publish",
+                "torrent_id": id1,
+                "update": target,
+                "name": "concurrent-a",
+            })),
+            daemon.call(json!({
+                "op": "publish",
+                "torrent_id": id2,
+                "update": target,
+                "name": "concurrent-b",
+            })),
+        );
+        assert_eq!(u1["state"], "published");
+        assert_eq!(u2["state"], "published");
+        assert_eq!(u1["last_cas_conflicts"], 0);
+        assert_eq!(u2["last_cas_conflicts"], 0);
+        let mut seqs = [u1["seq"].as_i64().unwrap(), u2["seq"].as_i64().unwrap()];
+        seqs.sort_unstable();
+        assert_eq!(seqs, [7, 8]);
+
         daemon.stop().await;
 
-        // 2. Pending retry on NotConnected: fresh daemon with zero DHT contacts returns code 4,
-        //    preserves 'pending' with 3600s republish interval, and retries promptly once a DHT
-        //    contact arrives (without waiting an hour!).
+        // 2. Offline DHT discovery policy & pending retry on NotConnected:
+        //    - Imported key without local history or explicit --seq is refused without creating a publication.
+        //    - Fresh generated key AND imported key with explicit --seq persist 'pending' (with 3600s
+        //      republish interval) and retry promptly once a DHT contact arrives.
         let offline_root = Temp::new();
         let mut offline_daemon = Daemon::start(
             &offline_root.0,
@@ -1509,22 +1540,60 @@ async fn publish_crash_recovery_and_pending_retry_on_offline_dht() {
         .await;
         let off_id = offline_daemon.add(&t2, Some(&files_dir.0)).await;
         offline_daemon.state(&off_id, "seeding").await;
+
+        let refused_import = offline_daemon
+            .raw(json!({
+                "op": "publish",
+                "torrent_id": off_id,
+                "key_file": key_path,
+                "salt": hex(b"offline-refused"),
+            }))
+            .await;
+        assert_eq!(refused_import["code"], 4, "{refused_import}");
+        assert!(
+            offline_daemon.call(json!({"op":"publications"})).await["publications"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "refused offline key import must not create a pending publication"
+        );
+        assert!(!offline_root.0.join("state/keys").exists());
+
+        // Fresh key succeeds offline into 'pending' at seq=1.
+        let fresh_reply = offline_daemon
+            .raw(json!({
+                "op": "publish",
+                "torrent_id": off_id,
+                "republish_interval_secs": 3600,
+            }))
+            .await;
+        assert_eq!(fresh_reply["code"], 4, "{fresh_reply}");
+
+        // Imported key with explicit recovery --seq=42 also persists 'pending'.
         let offline_salt = hex(b"offline-retry");
-        let reply = offline_daemon
+        let explicit_reply = offline_daemon
             .raw(json!({
                 "op": "publish",
                 "torrent_id": off_id,
                 "key_file": key_path,
                 "salt": offline_salt,
+                "seq": 42,
                 "republish_interval_secs": 3600,
             }))
             .await;
-        assert_eq!(reply["code"], 4, "{reply}");
+        assert_eq!(explicit_reply["code"], 4, "{explicit_reply}");
 
-        let offline_target = hex(&mutable_target(&kp.public_key(), b"offline-retry").0);
-        let pending =
-            wait_publication(&offline_daemon, &offline_target, |p| p["state"] == "pending").await;
-        assert!(pending["last_error"].is_string());
+        let pubs = offline_daemon.call(json!({"op":"publications"})).await;
+        let pubs_arr = pubs["publications"].as_array().unwrap();
+        assert_eq!(pubs_arr.len(), 2, "{pubs}");
+        let fresh_target = pubs_arr
+            .iter()
+            .find(|p| p["seq"] == 1)
+            .unwrap()["target"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let explicit_target = hex(&mutable_target(&kp.public_key(), b"offline-retry").0);
 
         let udp_listen: SocketAddr = offline_daemon.call(json!({"op":"health"})).await["network"]
             ["udp_listen"]
@@ -1533,11 +1602,16 @@ async fn publish_crash_recovery_and_pending_retry_on_offline_dht() {
             .parse()
             .unwrap();
         dht.introduce_to(udp_listen).await;
-        let online = wait_publication(&offline_daemon, &offline_target, |p| {
+        let fresh_online = wait_publication(&offline_daemon, &fresh_target, |p| {
             p["state"] == "published" && p["last_stored_nodes"].as_u64().unwrap_or(0) >= 1
         })
         .await;
-        assert!(online["last_error"].is_null());
+        assert!(fresh_online["last_error"].is_null());
+        let explicit_online = wait_publication(&offline_daemon, &explicit_target, |p| {
+            p["state"] == "published" && p["seq"] == 42
+        })
+        .await;
+        assert!(explicit_online["last_error"].is_null());
 
         offline_daemon.stop().await;
     })
@@ -1676,6 +1750,9 @@ async fn publish_conflicts_history_keys_recovery_and_http_guardrails() {
             puts_after_conflict
         );
 
+        // Clear the remote DHT so seq=10 is no longer reachable remotely: the daemon must STILL
+        // remember seq=10 in publication_seq_history and advance to seq=11!
+        dht.clear_items();
         let resolved = daemon
             .call(json!({
                 "op": "publish",
@@ -1802,7 +1879,23 @@ async fn publish_conflicts_history_keys_recovery_and_http_guardrails() {
         .await;
         assert_eq!(missing["state"], "published");
 
-        // Recover missing key via publish --update --key-file!
+        // A mismatched/corrupt key file must report an actionable mismatch error rather than "missing".
+        restored.stop().await;
+        std::fs::create_dir_all(restore_state.join("keys")).unwrap();
+        let rec_pubkey = hex(&rec_kp.public_key());
+        let bad_key_path = restore_state.join(format!("keys/{rec_pubkey}.key"));
+        std::fs::write(&bad_key_path, [0x01u8; 32]).unwrap();
+        let mut restored = Daemon::start_config(&restore_root.0).await;
+        let mismatch = wait_publication(&restored, &rec_target, |p| {
+            p["last_error"]
+                .as_str()
+                .is_some_and(|e| e.contains("does not match its public key filename"))
+        })
+        .await;
+        assert_eq!(mismatch["state"], "published");
+
+        // Remove the bad key file and recover cleanly via publish --update --key-file!
+        std::fs::remove_file(&bad_key_path).unwrap();
         let fixed = restored
             .call(json!({
                 "op": "publish",

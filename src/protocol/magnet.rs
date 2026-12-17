@@ -444,7 +444,8 @@ fn parse_pubkey(input: &[u8]) -> Result<[u8; mutable::PUBLIC_KEY_LEN], Error> {
     Ok(out)
 }
 
-fn parse_salt(input: &[u8]) -> Result<Vec<u8>, Error> {
+/// Decode a hex-encoded BEP 44/46 salt (even length, at most 64 bytes).
+pub fn parse_salt(input: &[u8]) -> Result<Vec<u8>, Error> {
     if !input.len().is_multiple_of(2) || input.len() / 2 > mutable::MAX_SALT_BYTES {
         return Err(Error::InvalidSalt);
     }

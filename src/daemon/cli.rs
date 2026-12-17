@@ -553,7 +553,11 @@ pub async fn query(path: &Path, request: &Request) -> Result<Response, Error> {
     let mut bytes = Vec::new();
     use tokio::io::AsyncReadExt;
     let mut read = BufReader::new(stream).take(64 * 1024 * 1024);
-    tokio::time::timeout(Duration::from_secs(60), read.read_until(b'\n', &mut bytes))
+    let timeout = match request {
+        Request::Publish { .. } | Request::RefreshSubscription { .. } => Duration::from_secs(120),
+        _ => Duration::from_secs(60),
+    };
+    tokio::time::timeout(timeout, read.read_until(b'\n', &mut bytes))
         .await
         .map_err(|_| {
             Error::Transport(

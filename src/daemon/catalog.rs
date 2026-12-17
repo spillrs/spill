@@ -15,7 +15,7 @@ use spill::{
     protocol::identity::{InfoHashV1, InfoHashV2, TorrentIdentity},
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -45,6 +45,7 @@ struct State {
     next_seq: u64,
     by_id: HashMap<String, u64>,
     by_hash: HashMap<String, u64>,
+    pending_retirements: HashSet<String>,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Checkpoint {
@@ -329,12 +330,14 @@ impl Catalog {
             }
             rows.insert(seq, Arc::new(row));
         }
+        let pending_retirements = load_pending_retirements(&c)?;
         Ok(Self(Arc::new(Mutex::new(State {
             connection: c,
             rows,
             next_seq,
             by_id,
             by_hash,
+            pending_retirements,
         }))))
     }
     pub fn remote_commit(
@@ -912,7 +915,9 @@ impl Catalog {
             [id],
         )?;
         tx.execute("DELETE FROM torrents WHERE id=?1", [id])?;
+        let pending_retirements = load_pending_retirements(&tx)?;
         tx.commit()?;
+        state.pending_retirements = pending_retirements;
         if let Some(seq) = state.by_id.remove(id)
             && let Some(row) = state.rows.remove(&seq)
         {
@@ -1020,6 +1025,14 @@ pub(super) fn update_intent_sql(c: &Connection, id: &str, intent: &Intent) -> Re
         params![id, intent],
     )?;
     Ok(())
+}
+
+pub(super) fn load_pending_retirements(c: &Connection) -> Result<HashSet<String>> {
+    let mut stmt = c.prepare("SELECT torrent_id FROM subscription_retirements")?;
+    let ids = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    Ok(ids)
 }
 
 fn remote_verified_bits(c: &Connection, id: &str, remote: bool) -> Result<Option<Vec<u8>>> {

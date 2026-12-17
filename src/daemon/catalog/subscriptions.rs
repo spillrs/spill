@@ -1,6 +1,6 @@
 use super::{
     Catalog, Checkpoint, Error, Intent, ProgressSummary, Result, Row, State, insert_row_sql,
-    update_intent_sql,
+    load_pending_retirements, update_intent_sql,
 };
 use crate::{encoding, settings::Settings};
 use rusqlite::{
@@ -284,7 +284,7 @@ impl Catalog {
         let new_identity = TorrentIdentity::V1(payload.info_hash);
         let v1_hex = new_identity.to_string();
 
-        let (updated, inserted_row, intent_updates, retirement_scheduled) = {
+        let (updated, inserted_row, retirements_changed, retirement_scheduled, pending_retirements) = {
             let State {
                 connection,
                 rows,
@@ -333,7 +333,7 @@ impl Catalog {
                 .as_deref()
                 .is_some_and(|cur| cur == v1_hex || existing_torrent_id.as_deref() == Some(cur));
             let mut inserted_row: Option<Row> = None;
-            let mut intent_updates: Vec<(String, Intent)> = Vec::new();
+            let mut retirements_changed = false;
             let mut retirement_scheduled = false;
 
             if same_torrent {
@@ -351,17 +351,14 @@ impl Catalog {
             } else {
                 let (actual_new_id, new_owned) = if let Some(existing_id) = existing_torrent_id {
                     // Case 2: rollback to a torrent pending retirement for this subscription.
+                    // User intent is never overwritten on supersession, so cancelling the
+                    // pending retirement restores normal scheduling while preserving manual pause.
                     let cancelled = tx.execute(
                         "DELETE FROM subscription_retirements WHERE torrent_id=?1 AND subscription_target=?2",
                         params![existing_id, &target],
                     )?;
-                    if cancelled > 0
-                        && by_id
-                            .get(&existing_id)
-                            .is_some_and(|seq| rows[seq].intent == Intent::Paused)
-                    {
-                        update_intent_sql(&tx, &existing_id, &Intent::Run)?;
-                        intent_updates.push((existing_id.clone(), Intent::Run));
+                    if cancelled > 0 {
+                        retirements_changed = true;
                     }
                     // Case 3: otherwise link existing torrent unowned, leaving its settings/intent untouched.
                     (existing_id, cancelled > 0)
@@ -428,33 +425,35 @@ impl Catalog {
                                 "INSERT OR REPLACE INTO subscription_retirements(torrent_id,subscription_target,replacement_torrent_id,action,created_at) VALUES(?1,?2,?3,?4,?5)",
                                 params![old_id, &target, actual_new_id, sub.retention, now_ts],
                             )?;
+                            retirements_changed = true;
                             retirement_scheduled = true;
-                            // Release download slots held by superseded incomplete versions so their
-                            // replacement cannot starve under tight active_downloads caps.
-                            if by_id.get(old_id).is_some_and(|seq| {
-                                let row = &rows[seq];
-                                row.intent == Intent::Run && !row.checkpoint.complete
-                            }) {
-                                update_intent_sql(&tx, old_id, &Intent::Paused)?;
-                                intent_updates.push((old_id.clone(), Intent::Paused));
-                            }
                         }
                     }
                 }
             }
 
             let updated = read_subscription(&tx, &target)?.expect("updated subscription");
+            let pending_retirements = if retirements_changed {
+                Some(load_pending_retirements(&tx)?)
+            } else {
+                None
+            };
             tx.commit()?;
-            (updated, inserted_row, intent_updates, retirement_scheduled)
+            (
+                updated,
+                inserted_row,
+                retirements_changed,
+                retirement_scheduled,
+                pending_retirements,
+            )
         };
 
-        let mut need_reconcile = false;
+        let mut need_reconcile = retirements_changed;
+        if let Some(pending) = pending_retirements {
+            state.pending_retirements = pending;
+        }
         if let Some(row) = inserted_row {
             State::cache_insert(&mut state, row);
-            need_reconcile = true;
-        }
-        for (id, intent) in intent_updates {
-            State::cache_intent(&mut state, &id, intent);
             need_reconcile = true;
         }
         Ok(Some(SubscriptionUpdate {
@@ -462,6 +461,10 @@ impl Catalog {
             need_reconcile,
             retirement_scheduled,
         }))
+    }
+
+    pub fn pending_retirements(&self) -> std::collections::HashSet<String> {
+        self.0.lock().unwrap().pending_retirements.clone()
     }
 
     pub fn owned_subscription_version_parent(&self, torrent_id: &str) -> Result<Option<PathBuf>> {
@@ -534,6 +537,7 @@ impl Catalog {
                     [torrent_id],
                 )?;
                 tx.commit()?;
+                state.pending_retirements.remove(torrent_id);
                 return Ok(None);
             }
             let intent = match action {
@@ -554,6 +558,7 @@ impl Catalog {
                 version_parent,
             }
         };
+        state.pending_retirements.remove(torrent_id);
         State::cache_intent(&mut state, torrent_id, executed.intent.clone());
         Ok(Some(executed))
     }
@@ -565,7 +570,7 @@ impl Catalog {
         delete_payload: bool,
     ) -> std::result::Result<(Subscription, Option<(String, Intent)>), UnsubscribeError> {
         let mut state = self.0.lock().unwrap();
-        let (sub, torrent_action) = {
+        let (sub, torrent_action, pending_retirements) = {
             let State {
                 connection,
                 rows,
@@ -608,9 +613,11 @@ impl Catalog {
             if let Some((ref torrent_id, ref intent)) = torrent_action {
                 update_intent_sql(&tx, torrent_id, intent)?;
             }
+            let pending_retirements = load_pending_retirements(&tx)?;
             tx.commit()?;
-            (sub, torrent_action)
+            (sub, torrent_action, pending_retirements)
         };
+        state.pending_retirements = pending_retirements;
         if let Some((ref torrent_id, ref intent)) = torrent_action {
             State::cache_intent(&mut state, torrent_id, intent.clone());
         }

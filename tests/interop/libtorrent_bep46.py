@@ -2,7 +2,8 @@
 """Dev-machine tier 2 BEP 44/46 interoperability checks against libtorrent 2.1+.
 
 Only this machine's LAN address is used. No public DHT bootstrap, tracker, LPD,
-uTP, encryption or port mapping. Requires libtorrent 2.1+; installs nothing.
+uTP, encryption or port mapping. Requires libtorrent 2.1+ Python bindings and
+libtorrent-rasterbar C++ headers (pkg-config + c++); installs nothing.
 """
 import argparse
 import base64
@@ -10,16 +11,25 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import socket
-import struct
 import subprocess
-import sys
-import threading
 import time
 
 import libtorrent_v2 as wire
 from libtorrent_discovery import Daemon, DhtRelay
 from transmission_smoke import control
+
+
+def compile_put_helper(source, output):
+    if output.exists() and output.stat().st_mtime >= source.stat().st_mtime:
+        return output
+    flags = subprocess.check_output(
+        ["pkg-config", "--cflags", "--libs", "libtorrent-rasterbar"], text=True
+    )
+    cmd = ["c++", "-std=c++17", "-O2", str(source), "-o", str(output), *shlex.split(flags)]
+    subprocess.run(cmd, check=True)
+    return output
 
 
 def make_v1_torrent(lt, source_file, out_torrent):
@@ -63,52 +73,54 @@ def probe_node_id(lt, host, target):
         return reply[b"r"][b"id"]
 
 
-def wait_lt_mutable_item(lt, session, pubkey, salt, expected_seq, timeout):
+def wait_lt_mutable_item(lt, reader_session, pubkey, salt, expected_seq, timeout):
+    """Query an independent libtorrent session over the DHT wire and verify its alert."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        session.dht_get_item(pubkey, salt)
+        reader_session.dht_get_mutable_item(pubkey, salt)
         step_end = time.monotonic() + 2.0
         while time.monotonic() < step_end:
-            session.wait_for_alert(200)
-            for alert in session.pop_alerts():
+            reader_session.wait_for_alert(200)
+            for alert in reader_session.pop_alerts():
                 if isinstance(alert, lt.dht_mutable_item_alert):
                     if (
-                        alert.key == pubkey
+                        alert.authoritative
+                        and alert.key == pubkey
                         and alert.salt == salt
                         and alert.seq >= expected_seq
                         and isinstance(alert.item, dict)
                         and b"ih" in alert.item
                     ):
                         return alert
-    raise TimeoutError(f"timed out waiting for libtorrent dht_mutable_item_alert seq>={expected_seq}")
+    raise TimeoutError(
+        f"timed out waiting for authoritative libtorrent dht_mutable_item_alert seq>={expected_seq}"
+    )
 
 
-def lt_put_mutable(lt, session, pubkey, privkey, salt, seq, ih_bytes, name):
-    def cb(item, buf, _salt):
-        item.clear()
-        item[b"ih"] = ih_bytes
-        item[b"n"] = name.encode()
-        encoded = lt.bencode(item)
-        sig = lt.ed25519_sign(
-            lt.bencode(
-                {b"seq": seq, b"v": item}
-                if not salt
-                else {b"salt": salt, b"seq": seq, b"v": item}
-            )[1:-1],
-            pubkey,
-            privkey,
-        )
-        return (encoded, sig, seq)
-
-    # libtorrent Python bindings expose dht_put_item(pubkey, privkey, data, salt) in 2.1+;
-    # fall back to callback form if signature differs across builds.
-    try:
-        session.dht_put_item(pubkey, privkey, {b"ih": ih_bytes, b"n": name.encode()}, salt)
-    except TypeError:
-        session.dht_put_item(pubkey, cb, salt)
+def lt_cpp_put_mutable(helper, host, store_addr, seed_hex, salt, seq, ih_bytes, name, timeout):
+    proc = subprocess.run(
+        [
+            str(helper),
+            host,
+            store_addr[0],
+            str(store_addr[1]),
+            seed_hex,
+            salt.hex(),
+            str(seq),
+            ih_bytes.hex(),
+            name,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=True,
+    )
+    info = json.loads(proc.stdout)
+    assert info["num_success"] >= 1 and info["seq"] == seq, info
+    return bytes.fromhex(info["pubkey"])
 
 
-def run_lt_to_spill(lt, args, binary, root, salt):
+def run_lt_to_spill(lt, args, binary, helper, root, salt):
     label = f"lt_to_spill_{salt.decode() or 'unsalted'}"
     case_dir = root / label
     case_dir.mkdir()
@@ -122,22 +134,26 @@ def run_lt_to_spill(lt, args, binary, root, salt):
     ih2 = make_v1_torrent(lt, p2, case_dir / "v2.torrent")
 
     lt_store, store_addr = start_lt_node(lt, args.host)
-    lt_pub, pub_addr = start_lt_node(lt, args.host)
-    lt_pub.add_dht_node(store_addr)
-    lt_store.add_dht_node(pub_addr)
+    lt_reader, _ = start_lt_node(lt, args.host)
+    lt_reader.add_dht_node(store_addr)
 
     for torrent_path in (case_dir / "v1.torrent", case_dir / "v2.torrent"):
-        h = lt_store.add_torrent({"ti": lt.torrent_info(str(torrent_path)), "save_path": str(seed_dir)})
+        h = lt_store.add_torrent(
+            {"ti": lt.torrent_info(str(torrent_path)), "save_path": str(seed_dir)}
+        )
         wire.wait_for("lt seed", lambda h=h: h.status().is_seeding, args.timeout)
 
     store_id = probe_node_id(lt, args.host, store_addr)
     relay = DhtRelay(lt, args.host, store_addr, store_id)
     daemon = None
     try:
-        seed = lt.ed25519_create_seed()
-        pubkey, privkey = lt.ed25519_create_keypair(seed)
-        lt_put_mutable(lt, lt_pub, pubkey, privkey, salt, 1, ih1, "release-v1")
-        wait_lt_mutable_item(lt, lt_store, pubkey, salt, 1, args.timeout)
+        seed_hex = os.urandom(32).hex()
+        pubkey = lt_cpp_put_mutable(
+            helper, args.host, store_addr, seed_hex, salt, 1, ih1, "release-v1", args.timeout
+        )
+        # Confirm an independent libtorrent session retrieves seq=1 over the DHT wire.
+        alert1 = wait_lt_mutable_item(lt, lt_reader, pubkey, salt, 1, args.timeout)
+        assert alert1.item[b"ih"] == ih1, alert1.item
 
         uri = f"magnet:?xs=urn:btpk:{pubkey.hex()}"
         if salt:
@@ -182,16 +198,22 @@ def run_lt_to_spill(lt, args, binary, root, salt):
         wire.wait_for(
             "spill subscribe seq 1",
             lambda: next(
-                (s for s in control(daemon.socket, "subscriptions")["subscriptions"]
-                 if s["target"] == target and s["seq"] == 1),
+                (
+                    s
+                    for s in control(daemon.socket, "subscriptions")["subscriptions"]
+                    if s["target"] == target and s["seq"] == 1
+                ),
                 None,
             ),
             args.timeout,
         )
         daemon.wait(ih1.hex(), lambda r: r["state"] == "seeding", args.timeout)
 
-        lt_put_mutable(lt, lt_pub, pubkey, privkey, salt, 2, ih2, "release-v2")
-        wait_lt_mutable_item(lt, lt_store, pubkey, salt, 2, args.timeout)
+        lt_cpp_put_mutable(
+            helper, args.host, store_addr, seed_hex, salt, 2, ih2, "release-v2", args.timeout
+        )
+        alert2 = wait_lt_mutable_item(lt, lt_reader, pubkey, salt, 2, args.timeout)
+        assert alert2.item[b"ih"] == ih2, alert2.item
         refreshed = control(daemon.socket, "refresh_subscription", id=target)
         assert refreshed["seq"] == 2 and refreshed["current_torrent_id"] == ih2.hex(), refreshed
         daemon.wait(ih2.hex(), lambda r: r["state"] == "seeding", args.timeout)
@@ -215,9 +237,14 @@ def run_spill_to_lt(lt, args, binary, root, salt):
     ih1 = make_v1_torrent(lt, p1, case_dir / "v1.torrent")
     ih2 = make_v1_torrent(lt, p2, case_dir / "v2.torrent")
 
-    lt_node, node_addr = start_lt_node(lt, args.host)
-    node_id = probe_node_id(lt, args.host, node_addr)
-    relay = DhtRelay(lt, args.host, node_addr, node_id)
+    # Separate DHT storage node and independent reader session so libtorrent must fetch
+    # and verify spill's signed items over the UDP DHT wire rather than from local storage.
+    lt_store, store_addr = start_lt_node(lt, args.host)
+    lt_reader, _ = start_lt_node(lt, args.host)
+    lt_reader.add_dht_node(store_addr)
+
+    store_id = probe_node_id(lt, args.host, store_addr)
+    relay = DhtRelay(lt, args.host, store_addr, store_id)
     daemon = None
     try:
         daemon = Daemon(
@@ -250,7 +277,7 @@ def run_spill_to_lt(lt, args, binary, root, salt):
         assert pub1["state"] == "published" and pub1["seq"] == 1, pub1
         pubkey = bytes.fromhex(pub1["public_key"])
 
-        alert1 = wait_lt_mutable_item(lt, lt_node, pubkey, salt, 1, args.timeout)
+        alert1 = wait_lt_mutable_item(lt, lt_reader, pubkey, salt, 1, args.timeout)
         assert alert1.seq == 1 and alert1.item[b"ih"] == ih1, (alert1.seq, alert1.item)
 
         pub2 = control(
@@ -261,7 +288,7 @@ def run_spill_to_lt(lt, args, binary, root, salt):
             name="spill-v2",
         )
         assert pub2["state"] == "published" and pub2["seq"] == 2, pub2
-        alert2 = wait_lt_mutable_item(lt, lt_node, pubkey, salt, 2, args.timeout)
+        alert2 = wait_lt_mutable_item(lt, lt_reader, pubkey, salt, 2, args.timeout)
         assert alert2.seq == 2 and alert2.item[b"ih"] == ih2, (alert2.seq, alert2.item)
         return {"case": label, "target": pub1["target"], "seq1_ih": ih1.hex(), "seq2_ih": ih2.hex()}
     finally:
@@ -272,8 +299,12 @@ def run_spill_to_lt(lt, args, binary, root, salt):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--allow-network", action="store_true", required=True,
-                        help="Acknowledge local LAN network sockets for tier 2 interop.")
+    parser.add_argument(
+        "--allow-network",
+        action="store_true",
+        required=True,
+        help="Acknowledge local LAN network sockets for tier 2 interop.",
+    )
     parser.add_argument("--host", required=True, help="Local LAN IPv4 address.")
     parser.add_argument("--release", action="store_true", help="Use target/release/spill.")
     parser.add_argument("--timeout", type=float, default=60.0)
@@ -289,13 +320,19 @@ def main():
 
     root = args.artifacts or (repo / "target" / "interop" / f"libtorrent-bep46-{int(time.time())}")
     root.mkdir(parents=True, exist_ok=True)
+    helper = compile_put_helper(
+        Path(__file__).resolve().with_name("libtorrent_bep46_put.cpp"),
+        root / "lt_bep46_put",
+    )
 
     results = []
     for salt in (b"", b"channel"):
-        results.append(run_lt_to_spill(lt, args, binary, root, salt))
+        results.append(run_lt_to_spill(lt, args, binary, helper, root, salt))
         results.append(run_spill_to_lt(lt, args, binary, root, salt))
 
-    (root / "result.json").write_text(json.dumps({"libtorrent": lt.__version__, "checks": results}, indent=2))
+    (root / "result.json").write_text(
+        json.dumps({"libtorrent": lt.__version__, "checks": results}, indent=2)
+    )
     print(f"OK ({len(results)} BEP 46 interop checks) -> {root / 'result.json'}")
 
 

@@ -215,10 +215,13 @@ python3 tests/interop/libtorrent_bep46.py --allow-network --host LAN_IP --releas
 ```
 
 Verifies BEP 44 signed mutable DHT items and BEP 46 mutable torrent feeds in
-both directions against libtorrent 2.1+ (unsalted and salted): libtorrent
-`dht_put_item` (`seq=1` → `seq=2`) resolved by standalone `spill download` and
-daemon `subscribe`/`refresh-subscription`, and daemon `publish` /
-`publish --update` verified by libtorrent `dht_get_item` (`dht_mutable_item_alert`).
+both directions against libtorrent 2.1+ (unsalted and salted): libtorrent's C++
+`dht_put_item` helper (`libtorrent_bep46_put.cpp`, compiled on demand via
+`pkg-config libtorrent-rasterbar` and `c++`) publishes dictionary-valued items
+(`seq=1` → `seq=2`) resolved by standalone `spill download` and daemon
+`subscribe`/`refresh-subscription`, and daemon `publish` / `publish --update`
+is retrieved and verified over the DHT wire by a separate libtorrent session via
+`dht_get_mutable_item` (`dht_mutable_item_alert`).
 Artifacts are written under `target/interop/libtorrent-bep46-*` or `--artifacts PATH`.
 
 ## Tier 2: local service discovery

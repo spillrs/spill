@@ -67,6 +67,7 @@ pub struct PublicationOutcome<'a> {
     pub stored_nodes: u64,
     pub cas_conflicts: u64,
     pub seq_conflicts: u64,
+    pub observed_seq: Option<i64>,
     pub error: Option<&'a str>,
 }
 
@@ -231,6 +232,12 @@ impl Catalog {
         )?;
         if updated == 0 {
             return Ok(None);
+        }
+        if let Some(observed_seq) = outcome.observed_seq {
+            tx.execute(
+                "INSERT INTO publication_seq_history(target,pubkey,salt,last_seq) SELECT target,pubkey,salt,?2 FROM publications WHERE target=?1 ON CONFLICT(target) DO UPDATE SET last_seq=MAX(last_seq, excluded.last_seq)",
+                params![target, observed_seq],
+            )?;
         }
         let row = read_publication(&tx, target)?;
         tx.commit()?;

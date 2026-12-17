@@ -596,12 +596,17 @@ impl Announcer {
                 }
                 result => result,
             };
+            let swarm_key = std::fmt::from_fn(|f| {
+                self.hash
+                    .iter()
+                    .try_for_each(|byte| write!(f, "{byte:02x}"))
+            });
             let tracker = &mut self.trackers[index];
             tracker.status.exchanges = tracker.status.exchanges.saturating_add(1);
             match result {
                 Ok(reply) => {
                     if tracker.fails != 0 {
-                        tracing::debug!(swarm=?self.hash,tier=tracker.status.tier,slot=tracker.status.slot,"tracker_recovered");
+                        tracing::debug!(%swarm_key,tier=tracker.status.tier,slot=tracker.status.slot,"tracker_recovered");
                     }
                     tracker.registered = true;
                     tracker.restart = false;
@@ -648,7 +653,7 @@ impl Announcer {
                         .max(retry_interval);
                     tracker.next_announce = Instant::now() + delay;
                     if changed {
-                        tracing::debug!(swarm=?self.hash,tier=tracker.status.tier,slot=tracker.status.slot,kind=?error.kind(),%error,retry_secs=delay.as_secs(),disabled=tracker.disabled,"tracker_failed");
+                        tracing::debug!(%swarm_key,tier=tracker.status.tier,slot=tracker.status.slot,kind=?error.kind(),%error,retry_secs=delay.as_secs(),disabled=tracker.disabled,"tracker_failed");
                     }
                     if self.private {
                         let replacement = (1..self.trackers.len())

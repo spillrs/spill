@@ -474,6 +474,40 @@ pub enum Operation {
         #[arg(long)]
         delete_payload: bool,
     },
+    /// Publish a public v1 or hybrid torrent as a BEP 46 mutable feed on the DHT.
+    #[command(display_order = 36)]
+    Publish {
+        torrent_id: String,
+        /// Update an existing publication (target, unique public key, or prefix).
+        #[arg(long, value_name = "ID")]
+        update: Option<String>,
+        /// Optional hex-encoded BEP 44 salt (at most 64 bytes; incompatible with --update).
+        #[arg(long, value_name = "HEX", conflicts_with = "update")]
+        salt: Option<String>,
+        /// Optional display name stored in the BEP 46 DHT payload.
+        #[arg(long)]
+        name: Option<String>,
+        /// Path to a 32-byte raw Ed25519 seed file (local CLI only).
+        #[arg(long, value_name = "PATH")]
+        key_file: Option<PathBuf>,
+        /// Explicit sequence number (must exceed all known local and remote sequences).
+        #[arg(long, value_name = "N")]
+        seq: Option<i64>,
+        /// Periodic republish interval in seconds or human duration (minimum 60s, default 1h).
+        #[arg(long, value_name = "DURATION", value_parser = parse_poll_interval)]
+        republish_interval: Option<u64>,
+    },
+    /// List BEP 46 mutable feed publications.
+    #[command(display_order = 37)]
+    Publications,
+    /// Stop republishing a BEP 46 feed (retaining sequence history and key by default).
+    #[command(display_order = 38)]
+    Unpublish {
+        id: String,
+        /// Also delete the stored Ed25519 key file (local CLI only; rejected if shared).
+        #[arg(long)]
+        delete_key: bool,
+    },
 }
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -867,6 +901,63 @@ fn subscriptions_text(subs: &[Value], paint: Paint) {
             paint.dim(salt_tag),
         );
         if let Some(error) = sub["last_error"].as_str() {
+            println!("  {} {}", paint.bold_red("Error:"), clean(error));
+        }
+    }
+}
+
+fn publications_text(pubs: &[Value], paint: Paint) {
+    println!(
+        "{}  {}  {}  {}  {}  {}",
+        paint.bold_green(format!("{:<12}", "TARGET")),
+        paint.bold_green(format!("{:<9}", "STATE")),
+        paint.bold_green(format!("{:>5}", "SEQ")),
+        paint.bold_green(format!("{:>5}", "NODES")),
+        paint.bold_green(format!("{:<12}", "TORRENT")),
+        paint.bold_green("NAME / KEY"),
+    );
+    if pubs.is_empty() && io::stdout().is_terminal() {
+        println!(
+            "{}",
+            paint.dim("(no publications — run 'spill publish <torrent-id>')")
+        );
+        return;
+    }
+    for pub_row in pubs {
+        let target = pub_row["target"].as_str().unwrap_or("");
+        let short_target = &target[..target.len().min(12)];
+        let state = match pub_row["state"].as_str().unwrap_or("?") {
+            "published" => paint.green("published"),
+            "pending" => paint.yellow("pending"),
+            "conflict" => paint.bold_red("conflict"),
+            other => Styled(None, other),
+        };
+        let seq = pub_row["seq"]
+            .as_i64()
+            .map_or_else(|| "-".to_owned(), |s| s.to_string());
+        let nodes = pub_row["last_stored_nodes"].as_u64().unwrap_or(0);
+        let torrent = pub_row["torrent_id"]
+            .as_str()
+            .map(|id| &id[..id.len().min(12)])
+            .unwrap_or("-");
+        let label = pub_row["name"].as_str().map(clean).unwrap_or_else(|| {
+            let pk = pub_row["public_key"].as_str().unwrap_or("");
+            pk[..pk.len().min(16)].to_owned()
+        });
+        let salt_tag = pub_row["salt"]
+            .as_str()
+            .map(|s| format!(" [salt:{}]", &s[..s.len().min(8)]))
+            .unwrap_or_default();
+        println!(
+            "{:<12}  {:<9}  {:>5}  {:>5}  {:<12}  {label}{}",
+            paint.cyan(short_target),
+            state,
+            seq,
+            nodes,
+            paint.cyan(torrent),
+            paint.dim(salt_tag),
+        );
+        if let Some(error) = pub_row["last_error"].as_str() {
             println!("  {} {}", paint.bold_red("Error:"), clean(error));
         }
     }
@@ -1816,6 +1907,9 @@ pub async fn run(
         Operation::ResumeSubscription { .. } => "resume-subscription",
         Operation::RefreshSubscription { .. } => "refresh-subscription",
         Operation::Unsubscribe { .. } => "unsubscribe",
+        Operation::Publish { .. } => "publish",
+        Operation::Publications => "publications",
+        Operation::Unpublish { .. } => "unpublish",
         Operation::Shutdown => "shutdown",
         _ => unreachable!("batch/streaming ops handled above"),
     };
@@ -1871,6 +1965,31 @@ pub async fn run(
             remove_torrent,
             delete_payload,
         },
+        Operation::Publish {
+            torrent_id,
+            update,
+            salt,
+            name,
+            key_file,
+            seq,
+            republish_interval,
+        } => {
+            let key_file = key_file
+                .map(|path| crate::resolve_path(&path))
+                .transpose()
+                .map_err(|e| Error::Usage(e.to_string()))?;
+            Request::Publish {
+                torrent_id,
+                update,
+                salt,
+                name,
+                key_file,
+                seq,
+                republish_interval_secs: republish_interval,
+            }
+        }
+        Operation::Publications => Request::Publications,
+        Operation::Unpublish { id, delete_key } => Request::Unpublish { id, delete_key },
         Operation::Shutdown => Request::Shutdown,
         _ => unreachable!("batch/streaming ops handled above"),
     };
@@ -1993,6 +2112,35 @@ pub async fn run(
                         }
                     } else {
                         println!("{} {target}", paint.yellow("unsubscribed"));
+                    }
+                }
+                "publish" => {
+                    let uri = response.data["uri"].as_str().unwrap_or("");
+                    let seq = response.data["seq"].as_i64().unwrap_or(0);
+                    let nodes = response.data["last_stored_nodes"].as_u64().unwrap_or(0);
+                    println!(
+                        "{} {} {}",
+                        paint.bold_green("published"),
+                        paint.cyan(uri),
+                        paint.dim(format!("(seq {seq}, {nodes} node(s))"))
+                    );
+                }
+                "publications" => publications_text(
+                    response.data["publications"]
+                        .as_array()
+                        .map_or(&[], Vec::as_slice),
+                    paint,
+                ),
+                "unpublish" => {
+                    let target = paint.cyan(response.data["unpublished"].as_str().unwrap_or(""));
+                    if response.data["deleted_key"] == true {
+                        println!(
+                            "{} {target} {}",
+                            paint.yellow("unpublished"),
+                            paint.dim("(key deleted)")
+                        );
+                    } else {
+                        println!("{} {target}", paint.yellow("unpublished"));
                     }
                 }
                 "shutdown" => println!("{}", paint.yellow("daemon stopping")),

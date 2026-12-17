@@ -14,7 +14,7 @@ use spill::{
         dht::{
             NodeId,
             krpc::{self, NodeV4},
-            mutable::{BEP44_VALUE_LIMITS, MutableItem, MutableKeypair},
+            mutable::{BEP44_VALUE_LIMITS, MutableItem, MutableKeypair, mutable_target},
         },
         identity::InfoHashV1,
         magnet::Bep46Payload,
@@ -59,17 +59,31 @@ fn krpc_reply(tx: &[u8], fields: &[(&[u8], Node<'_>)]) -> Vec<u8> {
     .unwrap()
 }
 
+fn krpc_error(tx: &[u8], code: i64, msg: &[u8]) -> Vec<u8> {
+    bencode::encode(
+        &bdict(&[
+            (b"e", Node::new(BValue::List(vec![bint(code), bbytes(msg)]))),
+            (b"t", bbytes(tx)),
+            (b"y", bbytes(b"e")),
+        ]),
+        Default::default(),
+    )
+    .unwrap()
+}
+
 #[derive(Default)]
 struct MockDhtState {
     items: HashMap<[u8; 20], MutableItem>,
     peers: HashMap<[u8; 20], Vec<SocketAddrV4>>,
     puts: HashMap<[u8; 20], usize>,
+    last_cas: HashMap<[u8; 20], Option<i64>>,
 }
 
-/// In-process 2-node mock DHT (bootstrap router + BEP 44/BEP 5 storage node) for fast,
-/// deterministic BEP 46 daemon end-to-end tests without rate-limit waits.
+/// In-process mock DHT (bootstrap router + BEP 44/BEP 5 storage node, plus optional stale replica)
+/// for fast, deterministic BEP 46 daemon end-to-end tests without rate-limit waits.
 struct MockDht {
     router_addr: SocketAddr,
+    store_sock: Arc<UdpSocket>,
     state: Arc<Mutex<MockDhtState>>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -84,7 +98,15 @@ impl Drop for MockDht {
 
 impl MockDht {
     async fn start() -> Self {
-        let store_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        Self::start_inner(false).await
+    }
+
+    async fn start_with_stale_replica() -> Self {
+        Self::start_inner(true).await
+    }
+
+    async fn start_inner(with_stale_replica: bool) -> Self {
+        let store_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let store_addr = store_sock.local_addr().unwrap();
         let store_v4 = match store_addr {
             SocketAddr::V4(v4) => v4,
@@ -97,14 +119,63 @@ impl MockDht {
         let router_id = NodeId([0x43; 20]);
 
         let state = Arc::new(Mutex::new(MockDhtState::default()));
+        let mut tasks = Vec::new();
 
-        let referral = NodeV4 {
+        let mut referral = NodeV4 {
             id: store_id,
             address: store_v4,
         }
         .encode()
         .to_vec();
-        let router_task = tokio::spawn(async move {
+
+        if with_stale_replica {
+            let stale_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let SocketAddr::V4(stale_v4) = stale_sock.local_addr().unwrap() else {
+                unreachable!();
+            };
+            let stale_id = NodeId([0x45; 20]);
+            referral.extend_from_slice(
+                &NodeV4 {
+                    id: stale_id,
+                    address: stale_v4,
+                }
+                .encode(),
+            );
+            tasks.push(tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    let (len, from) = stale_sock.recv_from(&mut buf).await.unwrap();
+                    let Ok(msg) = krpc::Message::parse(&buf[..len], Default::default(), 64, 100)
+                    else {
+                        continue;
+                    };
+                    let krpc::Kind::Query { query, .. } = msg.kind() else {
+                        continue;
+                    };
+                    let wire = match query {
+                        krpc::Query::Ping | krpc::Query::FindNode { .. } => krpc_reply(
+                            msg.transaction_id(),
+                            &[(b"id", bbytes(&stale_id.0)), (b"nodes", bbytes(b""))],
+                        ),
+                        krpc::Query::Get { .. } => krpc_reply(
+                            msg.transaction_id(),
+                            &[
+                                (b"id", bbytes(&stale_id.0)),
+                                (b"nodes", bbytes(b"")),
+                                (b"token", bbytes(b"tok-stale")),
+                            ],
+                        ),
+                        krpc::Query::Put { .. } => {
+                            krpc_error(msg.transaction_id(), 301, b"CAS hash mismatched")
+                        }
+                        _ => continue,
+                    };
+                    let _ = stale_sock.send_to(&wire, from).await;
+                }
+            }));
+        }
+
+        tasks.push(tokio::spawn(async move {
             let mut buf = [0u8; 4096];
             loop {
                 let (len, from) = router_sock.recv_from(&mut buf).await.unwrap();
@@ -119,13 +190,14 @@ impl MockDht {
                     let _ = router_sock.send_to(&wire, from).await;
                 }
             }
-        });
+        }));
 
         let store_state = state.clone();
-        let store_task = tokio::spawn(async move {
+        let store_task_sock = store_sock.clone();
+        tasks.push(tokio::spawn(async move {
             let mut buf = [0u8; 4096];
             loop {
-                let (len, from) = store_sock.recv_from(&mut buf).await.unwrap();
+                let (len, from) = store_task_sock.recv_from(&mut buf).await.unwrap();
                 let Ok(msg) = krpc::Message::parse(&buf[..len], Default::default(), 64, 100) else {
                     continue;
                 };
@@ -205,36 +277,78 @@ impl MockDht {
                         mutable: Some(m),
                         ..
                     } => {
-                        if let Ok(item) = MutableItem::verify_and_new(
+                        let Ok(item) = MutableItem::verify_and_new(
                             m.key,
                             m.salt.to_vec(),
                             m.seq,
                             value.to_vec(),
                             m.sig,
-                        ) {
-                            let target = item.target().0;
+                        ) else {
+                            let _ = store_task_sock
+                                .send_to(
+                                    &krpc_error(msg.transaction_id(), 206, b"invalid signature"),
+                                    from,
+                                )
+                                .await;
+                            continue;
+                        };
+                        let target = item.target().0;
+                        {
                             let mut s = store_state.lock().unwrap();
                             *s.puts.entry(target).or_default() += 1;
-                            if s.items
-                                .get(&target)
-                                .is_none_or(|cur| item.seq() >= cur.seq())
+                            s.last_cas.insert(target, m.cas);
+                            if let Some(cur) = s.items.get(&target)
+                                && item.seq() < cur.seq()
                             {
+                                krpc_error(
+                                    msg.transaction_id(),
+                                    302,
+                                    b"sequence number less than current",
+                                )
+                            } else if let Some(cur) = s.items.get(&target)
+                                && m.cas.is_some_and(|cas| cas != cur.seq())
+                            {
+                                krpc_error(msg.transaction_id(), 301, b"CAS hash mismatched")
+                            } else {
                                 s.items.insert(target, item);
+                                krpc_reply(msg.transaction_id(), &[(b"id", bbytes(&store_id.0))])
                             }
                         }
-                        krpc_reply(msg.transaction_id(), &[(b"id", bbytes(&store_id.0))])
                     }
                     _ => continue,
                 };
-                let _ = store_sock.send_to(&wire, from).await;
+                let _ = store_task_sock.send_to(&wire, from).await;
             }
-        });
+        }));
 
         Self {
             router_addr,
+            store_sock,
             state,
-            tasks: vec![router_task, store_task],
+            tasks,
         }
+    }
+
+    async fn introduce_to(&self, target_udp: SocketAddr) {
+        let ping = bencode::encode(
+            &bdict(&[
+                (b"a", bdict(&[(b"id", bbytes(&[0x44; 20]))])),
+                (b"q", bbytes(b"ping")),
+                (b"t", bbytes(b"hi")),
+                (b"y", bbytes(b"q")),
+            ]),
+            Default::default(),
+        )
+        .unwrap();
+        let _ = self.store_sock.send_to(&ping, target_udp).await;
+    }
+
+    fn clear_items(&self) {
+        self.state.lock().unwrap().items.clear();
+    }
+
+    fn last_cas(&self, target: &[u8; 20]) -> Option<Option<i64>> {
+        self.state.lock().unwrap().last_cas.get(target).copied()
     }
 
     fn publish(&self, item: MutableItem) {
@@ -1033,4 +1147,676 @@ async fn subscription_reports_not_connected_on_offline_dht() {
     assert!(entry["last_error"].is_string(), "{entry}");
 
     daemon.stop().await;
+}
+
+async fn wait_publication(
+    daemon: &Daemon,
+    target: &str,
+    predicate: impl Fn(&Value) -> bool,
+) -> Value {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let pubs = daemon.call(json!({"op":"publications"})).await;
+            if let Some(entry) = pubs["publications"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["target"] == target)
+                && predicate(entry)
+            {
+                return entry.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("publication condition")
+}
+
+fn create_torrent_bytes(
+    dir: &Path,
+    name: &str,
+    data: &[u8],
+    format: spill::engine::create::Format,
+    private: bool,
+) -> Vec<u8> {
+    let file = dir.join(name);
+    std::fs::write(&file, data).unwrap();
+    let opts = spill::engine::create::Options {
+        format,
+        private,
+        piece_length: 32768,
+        creation_date: None,
+        ..Default::default()
+    };
+    spill::engine::create::create(&file, &opts, &mut |_, _| Ok(()))
+        .unwrap()
+        .metainfo
+}
+
+#[tokio::test]
+async fn publish_policy_v1_hybrid_salted_external_resolve_and_subscriber_update() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let dht = MockDht::start().await;
+        let files_dir = Temp::new();
+        let v1_bytes = create_torrent_bytes(
+            &files_dir.0,
+            "v1.bin",
+            b"v1-published-payload",
+            spill::engine::create::Format::V1,
+            false,
+        );
+        let hybrid_bytes = create_torrent_bytes(
+            &files_dir.0,
+            "hybrid.bin",
+            b"hybrid-published-payload",
+            spill::engine::create::Format::Hybrid,
+            false,
+        );
+        let priv_bytes = create_torrent_bytes(
+            &files_dir.0,
+            "priv.bin",
+            b"private-payload",
+            spill::engine::create::Format::V1,
+            true,
+        );
+        let v2_bytes = create_torrent_bytes(
+            &files_dir.0,
+            "v2only.bin",
+            b"pure-v2-payload",
+            spill::engine::create::Format::V2,
+            false,
+        );
+
+        let pub_root = Temp::new();
+        let mut publisher = Daemon::start(
+            &pub_root.0,
+            DaemonConfig {
+                dht: true,
+                dht_bootstrap: vec![dht.router_addr.to_string()],
+                active_downloads: 4,
+                active_seeds: 4,
+                ..DaemonConfig::default()
+            },
+        )
+        .await;
+
+        let v1_id = publisher.add(&v1_bytes, Some(&files_dir.0)).await;
+        let hybrid_id = publisher.add(&hybrid_bytes, Some(&files_dir.0)).await;
+        let priv_id = publisher.add(&priv_bytes, Some(&files_dir.0)).await;
+        let v2_id = publisher.add(&v2_bytes, Some(&files_dir.0)).await;
+        let unresolved_magnet = "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let magnet_id = publisher
+            .call(json!({"op":"add","magnet":unresolved_magnet}))
+            .await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        publisher.state(&v1_id, "seeding").await;
+        publisher.state(&hybrid_id, "seeding").await;
+        let pub_addr: SocketAddr = publisher.call(json!({"op":"health"})).await["listen"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let v1_ih: InfoHashV1 = v1_id.parse().unwrap();
+        let hybrid_ih: InfoHashV1 = hybrid_id.parse().unwrap();
+        dht.register_peer(v1_ih, pub_addr);
+        dht.register_peer(hybrid_ih, pub_addr);
+
+        // Policy rejections: unresolved magnet, private torrent, pure v2 torrent.
+        for bad_id in [&magnet_id, &priv_id, &v2_id] {
+            let reply = publisher
+                .raw(json!({"op":"publish","torrent_id":bad_id}))
+                .await;
+            assert_eq!(reply["code"], 2, "expected rejection for {bad_id}: {reply}");
+        }
+
+        // Publish v1 unsalted + hybrid salted sharing one imported Ed25519 key file.
+        let key_dir = Temp::new();
+        let key_path = key_dir.0.join("shared.key");
+        let seed = [0x77u8; 32];
+        std::fs::write(&key_path, seed).unwrap();
+        let kp = MutableKeypair::from_seed(seed);
+        let pk_hex = hex(&kp.public_key());
+
+        let pub1 = publisher
+            .call(json!({
+                "op": "publish",
+                "torrent_id": v1_id,
+                "key_file": key_path,
+                "name": "Unsalted Feed",
+            }))
+            .await;
+        assert_eq!(pub1["public_key"], pk_hex);
+        assert_eq!(pub1["seq"], 1);
+        assert_eq!(pub1["state"], "published");
+        assert_eq!(pub1["info_hash"], v1_id);
+        assert_eq!(pub1["last_stored_nodes"], 1);
+
+        // Verify stored key permissions (0o700 dir, 0o600 file).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let keys_dir = pub_root.0.join("state/keys");
+            let stored_key = keys_dir.join(format!("{pk_hex}.key"));
+            assert_eq!(
+                std::fs::metadata(&keys_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(&stored_key).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let salt = b"nightly";
+        let salt_hex = hex(salt);
+        let pub_salted = publisher
+            .call(json!({
+                "op": "publish",
+                "torrent_id": v1_id,
+                "key_file": key_path,
+                "salt": salt_hex,
+                "name": "Nightly v1",
+            }))
+            .await;
+        assert_eq!(pub_salted["public_key"], pk_hex);
+        assert_eq!(pub_salted["salt"], salt_hex);
+        assert_eq!(pub_salted["seq"], 1);
+        let salted_target = pub_salted["target"].as_str().unwrap().to_owned();
+        let salted_uri = pub_salted["uri"].as_str().unwrap().to_owned();
+
+        // External library Session resolves the salted btpk item via DHT.
+        let ext = Session::bind(
+            NetworkOptions {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                allow_local_network: true,
+                utp: false,
+                dht: Some(spill::engine::DhtOptions {
+                    saved: None,
+                    routers: vec![dht.router_addr.to_string()],
+                }),
+                ..Default::default()
+            },
+            Limits::default(),
+        )
+        .await
+        .unwrap();
+        let resolved = ext
+            .dht_get_mutable(kp.public_key(), salt, None)
+            .await
+            .unwrap()
+            .expect("external session resolves salted publication");
+        assert_eq!(resolved.seq(), 1);
+        let payload = Bep46Payload::decode(resolved.value()).unwrap();
+        assert_eq!(payload.info_hash, v1_ih);
+        ext.shutdown().await.unwrap();
+
+        // Subscriber daemon subscribes to the salted URI, downloads v1, then picks up hybrid v2 after --update!
+        let sub_root = Temp::new();
+        let mut subscriber = Daemon::start(
+            &sub_root.0,
+            DaemonConfig {
+                dht: true,
+                dht_bootstrap: vec![dht.router_addr.to_string()],
+                active_downloads: 4,
+                active_seeds: 4,
+                ..DaemonConfig::default()
+            },
+        )
+        .await;
+        subscriber
+            .call(json!({"op":"subscribe","uri":salted_uri}))
+            .await;
+        wait_subscription(&subscriber, &salted_target, |s| s["seq"] == 1).await;
+        subscriber.state(&v1_id, "seeding").await;
+
+        let pub_updated = publisher
+            .call(json!({
+                "op": "publish",
+                "torrent_id": hybrid_id,
+                "update": salted_target,
+                "name": "Nightly v2",
+            }))
+            .await;
+        assert_eq!(pub_updated["seq"], 2);
+        assert_eq!(pub_updated["state"], "published");
+        assert_eq!(pub_updated["info_hash"], hybrid_id);
+        let target_bytes = resolved.target().0;
+        assert_eq!(dht.last_cas(&target_bytes), Some(Some(1)));
+
+        subscriber
+            .call(json!({"op":"refresh_subscription","id":salted_target}))
+            .await;
+        wait_subscription(&subscriber, &salted_target, |s| s["seq"] == 2).await;
+        subscriber.state(&hybrid_id, "seeding").await;
+
+        subscriber.stop().await;
+        publisher.stop().await;
+    })
+    .await
+    .expect("publish policy, v1/hybrid/salted, external resolve, and subscriber update");
+}
+
+#[tokio::test]
+async fn publish_crash_recovery_and_pending_retry_on_offline_dht() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let dht = MockDht::start().await;
+        let files_dir = Temp::new();
+        let t1 = create_torrent_bytes(
+            &files_dir.0,
+            "a.bin",
+            b"payload-a",
+            spill::engine::create::Format::V1,
+            false,
+        );
+        let t2 = create_torrent_bytes(
+            &files_dir.0,
+            "b.bin",
+            b"payload-b",
+            spill::engine::create::Format::V1,
+            false,
+        );
+
+        let root = Temp::new();
+        let mut daemon = Daemon::start(
+            &root.0,
+            DaemonConfig {
+                dht: true,
+                dht_bootstrap: vec![dht.router_addr.to_string()],
+                active_seeds: 4,
+                ..DaemonConfig::default()
+            },
+        )
+        .await;
+        let id1 = daemon.add(&t1, Some(&files_dir.0)).await;
+        let id2 = daemon.add(&t2, Some(&files_dir.0)).await;
+        daemon.state(&id1, "seeding").await;
+        daemon.state(&id2, "seeding").await;
+
+        // 1. Idempotent crash recovery: publish seq=5, then simulate crash after DHT stored seq=6
+        //    (from cas=5) before local acknowledgement committed.
+        let key_dir = Temp::new();
+        let key_path = key_dir.0.join("crash.key");
+        let seed = [0x88u8; 32];
+        std::fs::write(&key_path, seed).unwrap();
+        let kp = MutableKeypair::from_seed(seed);
+
+        let pub5 = daemon
+            .call(json!({
+                "op": "publish",
+                "torrent_id": id1,
+                "key_file": key_path,
+                "seq": 5,
+            }))
+            .await;
+        assert_eq!(pub5["seq"], 5);
+        assert_eq!(pub5["state"], "published");
+        let target = pub5["target"].as_str().unwrap().to_owned();
+        daemon.stop().await;
+
+        // Remote DHT already accepted seq=6; local SQLite still has seq=6, cas_seq=5, state='pending'.
+        let ih2: InfoHashV1 = id2.parse().unwrap();
+        let item6 = sign_bep46(&kp, b"", 6, ih2, Some("b.bin"));
+        dht.publish(item6.clone());
+        {
+            let db = rusqlite::Connection::open(root.0.join("state/catalog.sqlite")).unwrap();
+            db.execute(
+                "UPDATE publications SET torrent_id=?2,info_hash=?3,seq=6,signed_value=?4,signature=?5,cas_seq=5,state='pending',last_error=NULL WHERE target=?1",
+                rusqlite::params![
+                    target,
+                    id2,
+                    id2,
+                    item6.value(),
+                    item6.signature().as_slice(),
+                ],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE publication_seq_history SET last_seq=6 WHERE target=?1",
+                [&target],
+            )
+            .unwrap();
+        }
+
+        // Restart daemon: coordinator retries 'pending' immediately, refreshes identical seq=6 without
+        // stale cas=5, and recovers cleanly to 'published' (NOT 'conflict')!
+        let mut daemon = Daemon::start_config(&root.0).await;
+        let recovered =
+            wait_publication(&daemon, &target, |p| p["state"] == "published" && p["seq"] == 6)
+                .await;
+        assert_eq!(recovered["last_cas_conflicts"], 0);
+        assert!(recovered["last_error"].is_null());
+        assert_eq!(dht.last_cas(&item6.target().0), Some(None));
+
+        daemon.stop().await;
+
+        // 2. Pending retry on NotConnected: fresh daemon with zero DHT contacts returns code 4,
+        //    preserves 'pending' with 3600s republish interval, and retries promptly once a DHT
+        //    contact arrives (without waiting an hour!).
+        let offline_root = Temp::new();
+        let mut offline_daemon = Daemon::start(
+            &offline_root.0,
+            DaemonConfig {
+                dht: true,
+                dht_bootstrap: Vec::new(),
+                active_seeds: 4,
+                ..DaemonConfig::default()
+            },
+        )
+        .await;
+        let off_id = offline_daemon.add(&t2, Some(&files_dir.0)).await;
+        offline_daemon.state(&off_id, "seeding").await;
+        let offline_salt = hex(b"offline-retry");
+        let reply = offline_daemon
+            .raw(json!({
+                "op": "publish",
+                "torrent_id": off_id,
+                "key_file": key_path,
+                "salt": offline_salt,
+                "republish_interval_secs": 3600,
+            }))
+            .await;
+        assert_eq!(reply["code"], 4, "{reply}");
+
+        let offline_target = hex(&mutable_target(&kp.public_key(), b"offline-retry").0);
+        let pending =
+            wait_publication(&offline_daemon, &offline_target, |p| p["state"] == "pending").await;
+        assert!(pending["last_error"].is_string());
+
+        let udp_listen: SocketAddr = offline_daemon.call(json!({"op":"health"})).await["network"]
+            ["udp_listen"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        dht.introduce_to(udp_listen).await;
+        let online = wait_publication(&offline_daemon, &offline_target, |p| {
+            p["state"] == "published" && p["last_stored_nodes"].as_u64().unwrap_or(0) >= 1
+        })
+        .await;
+        assert!(online["last_error"].is_null());
+
+        offline_daemon.stop().await;
+    })
+    .await
+    .expect("publish crash recovery and pending retry");
+}
+
+#[tokio::test]
+async fn publish_conflicts_history_keys_recovery_and_http_guardrails() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let dht = MockDht::start_with_stale_replica().await;
+        let files_dir = Temp::new();
+        let t1 = create_torrent_bytes(
+            &files_dir.0,
+            "one.bin",
+            b"one-data",
+            spill::engine::create::Format::V1,
+            false,
+        );
+        let t2 = create_torrent_bytes(
+            &files_dir.0,
+            "two.bin",
+            b"two-data",
+            spill::engine::create::Format::V1,
+            false,
+        );
+
+        let web_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web_addr = web_listener.local_addr().unwrap();
+        drop(web_listener);
+
+        let root = Temp::new();
+        let mut daemon = Daemon::start(
+            &root.0,
+            DaemonConfig {
+                dht: true,
+                dht_bootstrap: vec![dht.router_addr.to_string()],
+                web_listen: Some(web_addr),
+                active_seeds: 4,
+                ..DaemonConfig::default()
+            },
+        )
+        .await;
+        let id1 = daemon.add(&t1, Some(&files_dir.0)).await;
+        let id2 = daemon.add(&t2, Some(&files_dir.0)).await;
+        daemon.state(&id1, "seeding").await;
+        daemon.state(&id2, "seeding").await;
+
+        let key_dir = Temp::new();
+        let key_path = key_dir.0.join("k.key");
+        let seed = [0x91u8; 32];
+        std::fs::write(&key_path, seed).unwrap();
+        let kp = MutableKeypair::from_seed(seed);
+
+        // 1. Partial replica disagreement: primary accepts, stale replica returns 301.
+        //    Publication stays 'published' with both last_stored_nodes and last_cas_conflicts recorded!
+        let pub1 = daemon
+            .call(json!({
+                "op": "publish",
+                "torrent_id": id1,
+                "key_file": key_path,
+                "republish_interval_secs": 60,
+            }))
+            .await;
+        assert_eq!(pub1["state"], "published");
+        assert_eq!(pub1["last_stored_nodes"], 1);
+        assert!(pub1["last_cas_conflicts"].as_u64().unwrap() >= 1);
+        let target = pub1["target"].as_str().unwrap().to_owned();
+
+        // 2. HTTP /api rejects Publish { key_file: Some(_) } and Unpublish { delete_key: true } with 403.
+        let page = http(web_addr, "GET", "/", None, b"").await;
+        let token = page
+            .split("const token='")
+            .nth(1)
+            .unwrap()
+            .split('\'')
+            .next()
+            .unwrap()
+            .to_owned();
+        let resp_key = http(
+            web_addr,
+            "POST",
+            "/api",
+            Some(&token),
+            &serde_json::to_vec(&json!({
+                "op": "publish",
+                "torrent_id": id1,
+                "key_file": key_path,
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(resp_key.starts_with("HTTP/1.1 403"), "{resp_key}");
+        let resp_del = http(
+            web_addr,
+            "POST",
+            "/api",
+            Some(&token),
+            &serde_json::to_vec(&json!({
+                "op": "unpublish",
+                "id": target,
+                "delete_key": true,
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert!(resp_del.starts_with("HTTP/1.1 403"), "{resp_del}");
+
+        // 3. Verified higher-seq conflict transitions to 'conflict' and suspends periodic republishing
+        //    until resolved via publish --update.
+        let ih2: InfoHashV1 = id2.parse().unwrap();
+        let remote_conflict = sign_bep46(&kp, b"", 10, ih2, Some("remote-seq-10"));
+        dht.publish(remote_conflict.clone());
+        daemon.stop().await;
+        {
+            let db = rusqlite::Connection::open(root.0.join("state/catalog.sqlite")).unwrap();
+            db.execute(
+                "UPDATE publications SET last_published_at=0 WHERE target=?1",
+                [&target],
+            )
+            .unwrap();
+        }
+        let mut daemon = Daemon::start_config(&root.0).await;
+        let conflicted = wait_publication(&daemon, &target, |p| p["state"] == "conflict").await;
+        assert!(
+            conflicted["last_error"]
+                .as_str()
+                .unwrap()
+                .contains("seq 10"),
+            "{conflicted}"
+        );
+        let puts_after_conflict = dht.put_count(&remote_conflict.target().0);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            dht.put_count(&remote_conflict.target().0),
+            puts_after_conflict
+        );
+
+        let resolved = daemon
+            .call(json!({
+                "op": "publish",
+                "torrent_id": id2,
+                "update": target,
+            }))
+            .await;
+        assert_eq!(resolved["state"], "published");
+        assert_eq!(resolved["seq"], 11);
+
+        // 4. Shared-key protection & sequence history preservation after unpublish.
+        let salted_pub = daemon
+            .call(json!({
+                "op": "publish",
+                "torrent_id": id1,
+                "key_file": key_path,
+                "salt": hex(b"second"),
+            }))
+            .await;
+        let salted_target = salted_pub["target"].as_str().unwrap().to_owned();
+
+        // Refuses --delete-key while another active publication shares the key.
+        let shared_refuse = daemon
+            .raw(json!({"op":"unpublish","id":target,"delete_key":true}))
+            .await;
+        assert_eq!(shared_refuse["code"], 2, "{shared_refuse}");
+
+        // Unpublish without --delete-key preserves key and sequence history even after DHT expiry!
+        daemon
+            .call(json!({"op":"unpublish","id":target,"delete_key":false}))
+            .await;
+        dht.clear_items();
+        let republished = daemon
+            .call(json!({
+                "op": "publish",
+                "torrent_id": id1,
+                "key_file": key_path,
+            }))
+            .await;
+        assert_eq!(republished["seq"], 12);
+
+        // Unpublish both, deleting key on the last one.
+        daemon
+            .call(json!({"op":"unpublish","id":salted_target}))
+            .await;
+        daemon
+            .call(json!({"op":"unpublish","id":target,"delete_key":true}))
+            .await;
+        assert!(
+            !root
+                .0
+                .join(format!("state/keys/{}.key", hex(&kp.public_key())))
+                .exists()
+        );
+
+        // 5. --key-file recovery advances to remote_seq + 1, and i64::MAX exhaustion is rejected.
+        let rec_seed = [0x92u8; 32];
+        let rec_key = key_dir.0.join("rec.key");
+        std::fs::write(&rec_key, rec_seed).unwrap();
+        let rec_kp = MutableKeypair::from_seed(rec_seed);
+        dht.publish(sign_bep46(&rec_kp, b"", 7, ih2, Some("remote-7")));
+        let recovered_pub = daemon
+            .call(json!({
+                "op": "publish",
+                "torrent_id": id1,
+                "key_file": rec_key,
+            }))
+            .await;
+        assert_eq!(recovered_pub["seq"], 8);
+
+        let max_seed = [0x93u8; 32];
+        let max_key = key_dir.0.join("max.key");
+        std::fs::write(&max_key, max_seed).unwrap();
+        let max_kp = MutableKeypair::from_seed(max_seed);
+        dht.publish(sign_bep46(&max_kp, b"", i64::MAX, ih2, Some("exhausted")));
+        let exhausted = daemon
+            .raw(json!({
+                "op": "publish",
+                "torrent_id": id1,
+                "key_file": max_key,
+            }))
+            .await;
+        assert_eq!(exhausted["code"], 2, "{exhausted}");
+
+        // 6. Missing-key resilience after restore-catalog (never panics; records missing key error;
+        //    recovers via publish --update --key-file).
+        let snap_path = root.0.join("catalog-v7.sqlite");
+        daemon
+            .call(json!({"op":"export_catalog","path":snap_path}))
+            .await;
+        daemon.stop().await;
+
+        let restore_root = Temp::new();
+        let restore_state = restore_root.0.join("state");
+        let (code, _, stderr) = run_cli(&[
+            "restore-catalog",
+            snap_path.to_str().unwrap(),
+            "--state-dir",
+            restore_state.to_str().unwrap(),
+        ])
+        .await;
+        assert_eq!(code, 0, "{stderr}");
+        let rec_target = recovered_pub["target"].as_str().unwrap().to_owned();
+        {
+            let db = rusqlite::Connection::open(restore_state.join("catalog.sqlite")).unwrap();
+            db.execute(
+                "UPDATE publications SET last_published_at=0 WHERE target=?1",
+                [&rec_target],
+            )
+            .unwrap();
+        }
+        let mut restored = Daemon::start(
+            &restore_root.0,
+            DaemonConfig {
+                dht: true,
+                dht_bootstrap: vec![dht.router_addr.to_string()],
+                ..DaemonConfig::default()
+            },
+        )
+        .await;
+        let missing = wait_publication(&restored, &rec_target, |p| {
+            p["last_error"].as_str() == Some("missing Ed25519 key file")
+        })
+        .await;
+        assert_eq!(missing["state"], "published");
+
+        // Recover missing key via publish --update --key-file!
+        let fixed = restored
+            .call(json!({
+                "op": "publish",
+                "torrent_id": id1,
+                "update": rec_target,
+                "key_file": rec_key,
+            }))
+            .await;
+        assert_eq!(fixed["state"], "published");
+        assert_eq!(fixed["seq"], 9);
+        assert!(fixed["last_error"].is_null());
+
+        restored.stop().await;
+    })
+    .await
+    .expect("publish conflicts, history, keys, recovery, and HTTP guardrails");
 }

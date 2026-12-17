@@ -54,8 +54,9 @@ then open <http://127.0.0.1:8081> locally. The local port need not match the rem
   - **Sources:** Editable discovery toggles (`trackers`, `dht`, `pex`, `web_seeds`)
     plus tracker, DHT, and web-seed tables.
 - **Remote storage badge & API boundary:** Remote torrents show an **S3** badge
-  in the torrent table. `export_catalog` is rejected with HTTP `403` on `/api`
-  and is available only over the local Unix control socket.
+  in the torrent table. `export_catalog`, `publish` with `key_file`, and
+  `unpublish` with `delete_key: true` are rejected with HTTP `403` on `/api`
+  and are available only over the local Unix control socket.
 - **Session limits & Torrent limits:** Edit daemon-wide caps (**Session limits**,
   reset on daemon restart) or per-torrent caps (**Torrent limits**, saved across
   restarts) in MiB/s without restarting transfers. Active non-zero session caps
@@ -124,8 +125,10 @@ Operations: `add` (magnets, torrent URLs, or base64 metainfo), `get`, `set`,
 `list`, `status`, `files`, `export`, `pause`, `resume`, `recheck`, `reannounce`,
 `add_peers`, `remove`, `health`, `logs`, `set_bandwidth`, `subscribe`,
 `subscriptions`, `pause_subscription`, `resume_subscription`,
-`refresh_subscription`, `unsubscribe`, `shutdown`. `subscribe` enforces the same
-`output_dir`/`remote` validation as `add`. `list` and
+`refresh_subscription`, `unsubscribe`, `publish`, `publications`, `unpublish`,
+`shutdown`. `subscribe` enforces the same
+`output_dir`/`remote` validation as `add`; `publish` with `key_file` and
+`unpublish` with `delete_key: true` return HTTP `403`. `list` and
 `status` accept optional `"summary": true`
 to omit per-peer, tracker, DHT, web-seed, and storage arrays (the web UI polls
 `status` with `"summary": true` and fetches `get` for the focused torrent).

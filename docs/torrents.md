@@ -253,3 +253,19 @@ and an optional display name (`n`) at a strictly increasing sequence number.
 - **Subscriber reannouncement:** While unpaused, a subscription holding a
   verified signed item reannounces it to the DHT roughly every hour on a
   best-effort basis to help keep the feed alive.
+- **Publishing feeds:** `spill publish TORRENT_ID` publishes a resolved, public
+  v1 or hybrid torrent to the DHT (unresolved magnets, private torrents, and
+  pure v2 torrents are rejected). Ed25519 keys are stored as 32-byte raw seeds
+  under `<state_dir>/keys/<64-hex-pubkey>.key` (`0o700` directory, `0o600`
+  file), outside `catalog.sqlite` so catalog backups never include private keys.
+  Multiple salted feeds can share one key via `--key-file` and `--salt`.
+  Each update persists the exact signed item as `pending` before writing to the
+  DHT, retries `pending` items on a short exponential backoff (2 seconds up to
+  5 minutes) if the DHT is temporarily unavailable, and republishes `published`
+  items every hour (configurable via `--republish-interval`). If a verified
+  conflicting item at a higher sequence number is observed on the DHT, the
+  publication transitions to `conflict` and pauses periodic republishing until
+  resolved with `spill publish TORRENT_ID --update ID`. `unpublish` retains
+  sequence history and the key file by default so sequence numbers are never
+  reused after DHT expiration; pass `--delete-key` over the local CLI to delete
+  an unshared key file.

@@ -18,6 +18,7 @@ spill supports torrents with the `private` flag (BEP 27). Add them from a
   replace a working fallback. Different URLs are treated as different trackers,
   even if they share a hostname.
 - **Private metadata is not served** through `ut_metadata`.
+- **Private torrents cannot be published** as BEP 46 mutable feeds on the DHT.
 - Rate limits, file selection and seeding goals work the same as for public
   torrents.
 

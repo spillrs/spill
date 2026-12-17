@@ -222,12 +222,33 @@ async fn api(State(app): State<App>, headers: HeaderMap, body: Bytes) -> axum::r
             );
         }
     };
-    if matches!(request, Request::ExportCatalog { .. }) {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            1,
-            "catalog export is only available over the local CLI",
-        );
+    match &request {
+        Request::ExportCatalog { .. } => {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                1,
+                "catalog export is only available over the local CLI",
+            );
+        }
+        Request::Publish {
+            key_file: Some(_), ..
+        } => {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                1,
+                "importing key files is only available over the local CLI",
+            );
+        }
+        Request::Unpublish {
+            delete_key: true, ..
+        } => {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                1,
+                "deleting Ed25519 key files is only available over the local CLI",
+            );
+        }
+        _ => {}
     }
     (
         [("cache-control", "no-store")],

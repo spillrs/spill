@@ -92,7 +92,7 @@ IDs; `list` text mode displays a 12-character prefix for compact columns.
 
 ### Mutable feeds (BEP 46)
 
-Subscription IDs accept the 40-character DHT target, an unambiguous 64-character public key (when only one feed uses that key), or a unique prefix of either. See [Mutable feeds (BEP 46)](torrents.md#mutable-feeds-bep-46).
+Subscription and publication IDs accept the 40-character DHT target, an unambiguous 64-character public key (when only one feed uses that key), or a unique prefix of either. See [Mutable feeds (BEP 46)](torrents.md#mutable-feeds-bep-46).
 
 | Command | What it does |
 |---|---|
@@ -102,6 +102,9 @@ Subscription IDs accept the 40-character DHT target, an unambiguous 64-character
 | `resume-subscription ID` | Resume automatic polling and subscriber reannouncement for a paused subscription and trigger an immediate poll. |
 | `refresh-subscription ID` | Poll the DHT immediately for a subscription, bypassing its poll interval and paused state. |
 | `unsubscribe ID [--remove-torrent] [--delete-payload]` | Remove a subscription. `--remove-torrent` or `--delete-payload` also removes the current torrent only when it is owned by this subscription and not referenced by another subscription. |
+| `publish TORRENT_ID [--update ID] [--salt HEX] [--name NAME] [--key-file PATH] [--seq N] [--republish-interval DURATION]` | Publish a resolved public v1 or hybrid torrent as a BEP 46 mutable feed on the DHT (private and pure v2 torrents are rejected). Generates or imports a 32-byte Ed25519 seed in `<state_dir>/keys/<pubkey>.key` (`--key-file` is local CLI only), persists the signed item before DHT `put`, uses conditional CAS on `--update`, and republishes periodically (`--republish-interval`, minimum `60s`, default `1h`). Prints the `magnet:?xs=urn:btpk:...` URI. |
+| `publications` | List BEP 46 publications with target, state (`pending`, `published`, `conflict`), sequence number, stored node count, conflict counters, torrent ID, and last error. |
+| `unpublish ID [--delete-key]` | Stop republishing a BEP 46 feed while retaining sequence history and the Ed25519 key by default. `--delete-key` (local CLI only) also deletes the key file when no other active publication shares that public key. |
 
 ### Daemon
 
@@ -187,7 +190,7 @@ spill set ID 'file_priorities=[]'      # back to all files
 | 0 | Success |
 | 1 | The operation failed |
 | 2 | Invalid input (bad arguments, invalid config, bad values, ambiguous ID, invalid torrent) |
-| 3 | No torrent or subscription matches the ID |
+| 3 | No torrent, subscription, or publication matches the ID |
 | 4 | Cannot reach the daemon (not running, shutting down, wrong socket, permission denied) |
 | 130 | Interrupted with Ctrl-C (`list --watch`, `wait`, `logs -f`, `download`, `extract`) |
 
@@ -512,11 +515,12 @@ Supported `op` values: `add`, `get`, `set`, `list`, `status`, `files`, `export`,
 `pause`, `resume`, `recheck`, `reannounce`, `add_peers`, `remove`, `health`,
 `set_bandwidth`, `export_catalog`, `subscribe`, `subscriptions`,
 `pause_subscription`, `resume_subscription`, `refresh_subscription`,
-`unsubscribe`, `logs`, and `shutdown`.
+`unsubscribe`, `publish`, `publications`, `unpublish`, `logs`, and `shutdown`.
 
 Requests use `op` plus the same fields as the commands (`id`, `values`,
 `delete_payload`, `magnet`, `url`, `uri`, `output_dir`, `remote`, `adopt_partial`,
-`retention`, `poll_interval_secs`, `remove_torrent`,
+`retention`, `poll_interval_secs`, `remove_torrent`, `torrent_id`, `update`,
+`salt`, `name`, `key_file`, `seq`, `republish_interval_secs`, `delete_key`,
 `paused`, `settings`, `peers` for `add_peers`, `summary` on `list`/`status`, or
 `download_limit`/`upload_limit` for `set_bandwidth`). Setting `"summary": true`
 on `list` or `status` omits `settings.file_priorities` and per-peer, tracker,

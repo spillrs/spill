@@ -1,7 +1,9 @@
 //! Single-user catalog with transactional startup migrations.
+mod publications;
 mod snapshot;
 mod subscriptions;
 use crate::{encoding, settings::Settings};
+pub use publications::{Publication, PublicationOutcome, PublicationState, UnpublishError};
 use rusqlite::{
     Connection, OptionalExtension, ToSql, params,
     types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
@@ -209,6 +211,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/004.sql"),
     include_str!("migrations/005.sql"),
     include_str!("migrations/006.sql"),
+    include_str!("migrations/007.sql"),
 ];
 
 fn migrate(c: &mut Connection) -> Result<()> {

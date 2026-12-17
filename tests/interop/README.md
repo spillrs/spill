@@ -208,6 +208,19 @@ restrictions in libtorrent are relaxed for the isolated same-machine network.
 Artifacts are under `target/interop/lt-discovery-*` or `--artifacts PATH`.
 `result.json` and per-case `case.json` retain provenance and partial results.
 
+## Tier 2: BEP 44/46 mutable torrents
+
+```sh
+python3 tests/interop/libtorrent_bep46.py --allow-network --host LAN_IP --release
+```
+
+Verifies BEP 44 signed mutable DHT items and BEP 46 mutable torrent feeds in
+both directions against libtorrent 2.1+ (unsalted and salted): libtorrent
+`dht_put_item` (`seq=1` → `seq=2`) resolved by standalone `spill download` and
+daemon `subscribe`/`refresh-subscription`, and daemon `publish` /
+`publish --update` verified by libtorrent `dht_get_item` (`dht_mutable_item_alert`).
+Artifacts are written under `target/interop/libtorrent-bep46-*` or `--artifacts PATH`.
+
 ## Tier 2: local service discovery
 
 ```sh

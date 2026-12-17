@@ -1,8 +1,10 @@
 //! One in-process dispatcher shared by Unix control and HTTP.
 use crate::settings::Settings;
 use crate::{
-    bep46::Coordinator,
-    catalog::{Catalog, Checkpoint, Intent, Retention, Row, Subscription, UnsubscribeError},
+    bep46::{Coordinator, PublishParams},
+    catalog::{
+        Catalog, Checkpoint, Intent, Publication, Retention, Row, Subscription, UnsubscribeError,
+    },
     encoding,
     supervisor::Supervisor,
 };
@@ -140,6 +142,27 @@ pub enum Request {
         #[serde(default)]
         delete_payload: bool,
     },
+    Publish {
+        torrent_id: String,
+        #[serde(default)]
+        update: Option<String>,
+        #[serde(default)]
+        salt: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        key_file: Option<PathBuf>,
+        #[serde(default)]
+        seq: Option<i64>,
+        #[serde(default)]
+        republish_interval_secs: Option<u64>,
+    },
+    Publications,
+    Unpublish {
+        id: String,
+        #[serde(default)]
+        delete_key: bool,
+    },
     Logs,
     Shutdown,
 }
@@ -157,6 +180,10 @@ pub enum Error {
     Missing(String),
     #[error("subscription not found: {0}")]
     MissingSubscription(String),
+    #[error("publication not found: {0}")]
+    MissingPublication(String),
+    #[error("{0}")]
+    Conflict(String),
     #[error("{0}")]
     Unavailable(String),
     #[error(transparent)]
@@ -176,7 +203,9 @@ impl Response {
             },
             Err(e) => Self {
                 code: match e {
-                    Error::Missing(_) | Error::MissingSubscription(_) => 3,
+                    Error::Missing(_)
+                    | Error::MissingSubscription(_)
+                    | Error::MissingPublication(_) => 3,
                     Error::Unavailable(_) => 4,
                     Error::Invalid(_)
                     | Error::Json(_)
@@ -207,37 +236,53 @@ impl Control {
         Self { supervisor, bep46 }
     }
 }
-fn find_subscription(db: &Catalog, id: &str) -> Result<Subscription, Error> {
+fn find_feed<T>(
+    kind: &str,
+    items: Vec<T>,
+    id: &str,
+    keys: impl Fn(&T) -> (&str, &str),
+    missing: fn(String) -> Error,
+) -> Result<T, Error> {
     let query = id.to_ascii_lowercase();
     if query.is_empty() {
-        return Err(Error::Invalid("empty subscription ID".into()));
+        return Err(Error::Invalid(format!("empty {kind} ID")));
     }
-    let subs = db.subscriptions()?;
-    if let Some(sub) = subs.iter().find(|s| s.target == query) {
-        return Ok(sub.clone());
+    if let Some(pos) = items.iter().position(|item| keys(item).0 == query) {
+        return Ok(items.into_iter().nth(pos).unwrap());
     }
-    let exact_pubkey: Vec<_> = subs.iter().filter(|s| s.pubkey == query).cloned().collect();
+    let exact_pubkey: Vec<_> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| keys(item).1 == query)
+        .map(|(i, _)| i)
+        .collect();
     match exact_pubkey.len() {
-        1 => return Ok(exact_pubkey.into_iter().next().unwrap()),
+        1 => return Ok(items.into_iter().nth(exact_pubkey[0]).unwrap()),
         count if count > 1 => {
             return Err(Error::Invalid(format!(
-                "ambiguous subscription ID '{query}' (multiple salted feeds share this public key; specify the DHT target)"
+                "ambiguous {kind} ID '{query}' (multiple salted feeds share this public key; specify the DHT target)"
             )));
         }
         _ => {}
     }
-    let matches: Vec<_> = subs
+    let matches: Vec<_> = items
         .into_iter()
-        .filter(|s| s.target.starts_with(&query) || s.pubkey.starts_with(&query))
+        .filter(|item| {
+            let (target, pubkey) = keys(item);
+            target.starts_with(&query) || pubkey.starts_with(&query)
+        })
         .collect();
     match matches.len() {
-        0 => Err(Error::MissingSubscription(query)),
+        0 => Err(missing(query)),
         1 => Ok(matches.into_iter().next().unwrap()),
         count => {
             let preview: Vec<_> = matches
                 .iter()
                 .take(5)
-                .map(|s| &s.target[..s.target.len().min(12)])
+                .map(|item| {
+                    let target = keys(item).0;
+                    &target[..target.len().min(12)]
+                })
                 .collect();
             let suffix = if count > 5 {
                 format!(", … ({count} total)")
@@ -245,11 +290,56 @@ fn find_subscription(db: &Catalog, id: &str) -> Result<Subscription, Error> {
                 String::new()
             };
             Err(Error::Invalid(format!(
-                "ambiguous subscription ID '{query}' (matches {}{suffix})",
+                "ambiguous {kind} ID '{query}' (matches {}{suffix})",
                 preview.join(", ")
             )))
         }
     }
+}
+fn find_subscription(db: &Catalog, id: &str) -> Result<Subscription, Error> {
+    find_feed(
+        "subscription",
+        db.subscriptions()?,
+        id,
+        |s| (&s.target, &s.pubkey),
+        Error::MissingSubscription,
+    )
+}
+pub(crate) fn find_publication(db: &Catalog, id: &str) -> Result<Publication, Error> {
+    find_feed(
+        "publication",
+        db.publications()?,
+        id,
+        |p| (&p.target, &p.pubkey),
+        Error::MissingPublication,
+    )
+}
+fn publication_view(p: &Publication) -> Value {
+    let salt_hex = (!p.salt.is_empty()).then(|| encoding::hex_bytes(&p.salt));
+    let mut uri = format!("magnet:?xs=urn:btpk:{}", p.pubkey);
+    if let Some(ref salt) = salt_hex {
+        uri.push_str("&s=");
+        uri.push_str(salt);
+    }
+    json!({
+        "target": p.target,
+        "public_key": p.pubkey,
+        "salt": salt_hex,
+        "uri": uri,
+        "torrent_id": p.torrent_id,
+        "info_hash": p.info_hash,
+        "name": p.name,
+        "seq": p.seq,
+        "cas_seq": p.cas_seq,
+        "state": p.state,
+        "republish_interval_secs": p.republish_interval_secs,
+        "created_at": p.created_at,
+        "last_published_at": p.last_published_at,
+        "last_stored_nodes": p.last_stored_nodes,
+        "last_cas_conflicts": p.last_cas_conflicts,
+        "last_seq_conflicts": p.last_seq_conflicts,
+        "last_error": p.last_error,
+    })
 }
 fn subscription_view(sub: &Subscription) -> Value {
     json!({
@@ -274,7 +364,7 @@ fn subscription_view(sub: &Subscription) -> Value {
         "last_error": sub.last_error,
     })
 }
-fn find(db: &Catalog, id: &str) -> Result<Arc<Row>, Error> {
+pub(crate) fn find(db: &Catalog, id: &str) -> Result<Arc<Row>, Error> {
     let id = id.to_ascii_lowercase();
     if id.is_empty() {
         return Err(Error::Invalid("empty ID".into()));
@@ -392,6 +482,39 @@ impl Control {
             };
             let lock = self.bep46.target_lock(&target);
             let _guard = lock.lock().await;
+            if let Request::Publish {
+                torrent_id,
+                update,
+                salt,
+                name,
+                key_file,
+                seq,
+                republish_interval_secs,
+            } = request
+            {
+                let published = self
+                    .bep46
+                    .publish(PublishParams {
+                        torrent_id,
+                        update,
+                        salt,
+                        name,
+                        key_file,
+                        seq,
+                        republish_interval_secs,
+                    })
+                    .await?;
+                return Ok(publication_view(&published));
+            }
+            if let Request::Unpublish { id, delete_key } = request {
+                let removed = self.bep46.unpublish(&id, delete_key).await?;
+                return Ok(json!({
+                    "unpublished": removed.target,
+                    "public_key": removed.pubkey,
+                    "salt": (!removed.salt.is_empty()).then(|| encoding::hex_bytes(&removed.salt)),
+                    "deleted_key": delete_key,
+                }));
+            }
             let mut supervisor = self.supervisor.lock().await;
             if *supervisor.shutdown.borrow() {
                 return Err(Error::Unavailable("daemon is shutting down".into()));
@@ -434,6 +557,39 @@ impl Control {
                 "salt": (!sub.salt.is_empty()).then(|| encoding::hex_bytes(&sub.salt)),
                 "removed_torrent": removed_torrent,
                 "deleted_payload": deleted_payload,
+            }));
+        }
+        if let Request::Publish {
+            torrent_id,
+            update,
+            salt,
+            name,
+            key_file,
+            seq,
+            republish_interval_secs,
+        } = request
+        {
+            let published = self
+                .bep46
+                .publish(PublishParams {
+                    torrent_id,
+                    update,
+                    salt,
+                    name,
+                    key_file,
+                    seq,
+                    republish_interval_secs,
+                })
+                .await?;
+            return Ok(publication_view(&published));
+        }
+        if let Request::Unpublish { id, delete_key } = request {
+            let removed = self.bep46.unpublish(&id, delete_key).await?;
+            return Ok(json!({
+                "unpublished": removed.target,
+                "public_key": removed.pubkey,
+                "salt": (!removed.salt.is_empty()).then(|| encoding::hex_bytes(&removed.salt)),
+                "deleted_key": delete_key,
             }));
         }
         let mut supervisor = self.supervisor.lock().await;
@@ -886,7 +1042,16 @@ impl Control {
                 self.bep46.request_poll(&updated.target);
                 Ok(subscription_view(&updated))
             }
-            Request::RefreshSubscription { .. } | Request::Unsubscribe { .. } => {
+            Request::Publications => {
+                let pubs = supervisor.db.publications()?;
+                Ok(json!({
+                    "publications": pubs.iter().map(publication_view).collect::<Vec<_>>(),
+                }))
+            }
+            Request::RefreshSubscription { .. }
+            | Request::Unsubscribe { .. }
+            | Request::Publish { .. }
+            | Request::Unpublish { .. } => {
                 unreachable!("handled before acquiring supervisor lock")
             }
             Request::Remove { id, delete_payload } => {

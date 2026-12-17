@@ -428,6 +428,52 @@ pub enum Operation {
     /// Export a consistent catalog snapshot to a new absolute path.
     #[command(display_order = 27)]
     ExportCatalog { path: PathBuf },
+    /// Subscribe to a BEP 46 mutable magnet feed (xs=urn:btpk:...).
+    #[command(display_order = 30)]
+    Subscribe {
+        uri: String,
+        /// Output directory for per-version downloads (defaults to download_dir).
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Store resolved torrents in the configured S3 bucket instead of local files.
+        #[arg(long, conflicts_with = "output")]
+        remote: bool,
+        /// Retention policy for previous owned versions after an update settles.
+        #[arg(long, value_enum, default_value_t = crate::catalog::Retention::Keep)]
+        retention: crate::catalog::Retention,
+        /// Polling interval in seconds or human duration (minimum 60s, default 30m).
+        #[arg(long, value_name = "DURATION", value_parser = parse_poll_interval)]
+        poll_interval: Option<u64>,
+        /// Save subscription paused without an initial poll.
+        #[arg(long)]
+        paused: bool,
+        /// Initial per-torrent setting as KEY=VALUE (may be repeated).
+        #[arg(long = "set", value_name = "KEY=VALUE")]
+        settings: Vec<String>,
+    },
+    /// List BEP 46 mutable magnet subscriptions.
+    #[command(display_order = 31)]
+    Subscriptions,
+    /// Pause automatic polling and reannouncement for a BEP 46 subscription.
+    #[command(display_order = 32)]
+    PauseSubscription { id: String },
+    /// Resume automatic polling and reannouncement for a BEP 46 subscription.
+    #[command(display_order = 33)]
+    ResumeSubscription { id: String },
+    /// Immediately poll the DHT for a BEP 46 subscription (bypasses paused state).
+    #[command(display_order = 34)]
+    RefreshSubscription { id: String },
+    /// Remove a BEP 46 subscription, optionally removing its current owned torrent.
+    #[command(display_order = 35)]
+    Unsubscribe {
+        id: String,
+        /// Also remove the subscription's current owned torrent (keeping files).
+        #[arg(long)]
+        remove_torrent: bool,
+        /// Also remove the subscription's current owned torrent and delete its payload.
+        #[arg(long)]
+        delete_payload: bool,
+    },
 }
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -569,6 +615,16 @@ fn parse_duration_secs(raw: &str) -> Result<u64, String> {
         return Err(format!("duration out of range: '{raw}'"));
     }
     Ok(seconds as u64)
+}
+
+fn parse_poll_interval(raw: &str) -> Result<u64, String> {
+    let secs = parse_duration_secs(raw)?;
+    if secs < 60 {
+        return Err(format!(
+            "poll interval must be at least 60 seconds, got {secs}s"
+        ));
+    }
+    Ok(secs)
 }
 
 fn parse_values(settings: Vec<String>) -> Result<Map<String, Value>, Error> {
@@ -760,6 +816,62 @@ fn list_text(rows: &[Value], paint: Paint) {
         }
     }
 }
+fn subscriptions_text(subs: &[Value], paint: Paint) {
+    println!(
+        "{}  {}  {}  {}  {}  {}",
+        paint.bold_green(format!("{:<12}", "TARGET")),
+        paint.bold_green(format!("{:<7}", "STATE")),
+        paint.bold_green(format!("{:>5}", "SEQ")),
+        paint.bold_green(format!("{:<14}", "RETENTION")),
+        paint.bold_green(format!("{:<12}", "TORRENT")),
+        paint.bold_green("NAME / KEY"),
+    );
+    if subs.is_empty() && io::stdout().is_terminal() {
+        println!(
+            "{}",
+            paint.dim("(no subscriptions — run 'spill subscribe <mutable-magnet>')")
+        );
+        return;
+    }
+    for sub in subs {
+        let target = sub["target"].as_str().unwrap_or("");
+        let short_target = &target[..target.len().min(12)];
+        let state = if sub["paused"] == true {
+            paint.dim("paused")
+        } else {
+            paint.green("active")
+        };
+        let seq = sub["seq"]
+            .as_i64()
+            .map_or_else(|| "-".to_owned(), |s| s.to_string());
+        let retention = sub["retention"].as_str().unwrap_or("keep");
+        let torrent = sub["current_torrent_id"]
+            .as_str()
+            .map(|id| &id[..id.len().min(12)])
+            .unwrap_or("-");
+        let label = sub["name"].as_str().map(clean).unwrap_or_else(|| {
+            let pk = sub["public_key"].as_str().unwrap_or("");
+            pk[..pk.len().min(16)].to_owned()
+        });
+        let salt_tag = sub["salt"]
+            .as_str()
+            .map(|s| format!(" [salt:{}]", &s[..s.len().min(8)]))
+            .unwrap_or_default();
+        println!(
+            "{:<12}  {:<7}  {:>5}  {:<14}  {:<12}  {label}{}",
+            paint.cyan(short_target),
+            state,
+            seq,
+            retention,
+            paint.cyan(torrent),
+            paint.dim(salt_tag),
+        );
+        if let Some(error) = sub["last_error"].as_str() {
+            println!("  {} {}", paint.bold_red("Error:"), clean(error));
+        }
+    }
+}
+
 fn files_text(files: &[Value], paint: Paint) {
     println!(
         "{}  {}  {}  {}  {}",
@@ -1698,6 +1810,12 @@ pub async fn run(
         Operation::Health => "health",
         Operation::SetBandwidth { .. } => "set-bandwidth",
         Operation::ExportCatalog { .. } => "export-catalog",
+        Operation::Subscribe { .. } => "subscribe",
+        Operation::Subscriptions => "subscriptions",
+        Operation::PauseSubscription { .. } => "pause-subscription",
+        Operation::ResumeSubscription { .. } => "resume-subscription",
+        Operation::RefreshSubscription { .. } => "refresh-subscription",
+        Operation::Unsubscribe { .. } => "unsubscribe",
         Operation::Shutdown => "shutdown",
         _ => unreachable!("batch/streaming ops handled above"),
     };
@@ -1717,6 +1835,42 @@ pub async fn run(
             upload_limit: upload,
         },
         Operation::ExportCatalog { path } => Request::ExportCatalog { path },
+        Operation::Subscribe {
+            uri,
+            output,
+            remote,
+            retention,
+            poll_interval,
+            paused,
+            settings,
+        } => {
+            let output_dir = output
+                .map(|dir| crate::resolve_path(&dir))
+                .transpose()
+                .map_err(|e| Error::Usage(e.to_string()))?;
+            Request::Subscribe {
+                uri,
+                output_dir,
+                remote,
+                retention: Some(retention),
+                poll_interval_secs: poll_interval,
+                paused,
+                settings: parse_values(settings)?,
+            }
+        }
+        Operation::Subscriptions => Request::Subscriptions,
+        Operation::PauseSubscription { id } => Request::PauseSubscription { id },
+        Operation::ResumeSubscription { id } => Request::ResumeSubscription { id },
+        Operation::RefreshSubscription { id } => Request::RefreshSubscription { id },
+        Operation::Unsubscribe {
+            id,
+            remove_torrent,
+            delete_payload,
+        } => Request::Unsubscribe {
+            id,
+            remove_torrent,
+            delete_payload,
+        },
         Operation::Shutdown => Request::Shutdown,
         _ => unreachable!("batch/streaming ops handled above"),
     };
@@ -1781,6 +1935,65 @@ pub async fn run(
                         paint.bold_green("exported catalog to"),
                         paint.cyan(response.data["path"].as_str().unwrap_or(""))
                     );
+                }
+                "subscribe" => {
+                    println!(
+                        "{} {}",
+                        paint.bold_green("subscribed"),
+                        paint.cyan(response.data["target"].as_str().unwrap_or(""))
+                    );
+                }
+                "subscriptions" => subscriptions_text(
+                    response.data["subscriptions"]
+                        .as_array()
+                        .map_or(&[], Vec::as_slice),
+                    paint,
+                ),
+                "pause-subscription" => {
+                    println!(
+                        "{} {}",
+                        paint.yellow("paused subscription"),
+                        paint.cyan(response.data["target"].as_str().unwrap_or(""))
+                    );
+                }
+                "resume-subscription" => {
+                    println!(
+                        "{} {}",
+                        paint.green("resumed subscription"),
+                        paint.cyan(response.data["target"].as_str().unwrap_or(""))
+                    );
+                }
+                "refresh-subscription" => {
+                    let target = paint.cyan(response.data["target"].as_str().unwrap_or(""));
+                    if let Some(seq) = response.data["seq"].as_i64() {
+                        println!(
+                            "{} {target} {}",
+                            paint.green("refreshed subscription"),
+                            paint.dim(format!("(seq {seq})"))
+                        );
+                    } else {
+                        println!("{} {target}", paint.green("refreshed subscription"));
+                    }
+                }
+                "unsubscribe" => {
+                    let target = paint.cyan(response.data["unsubscribed"].as_str().unwrap_or(""));
+                    if response.data["removed_torrent"].is_string() {
+                        if response.data["deleted_payload"] == true {
+                            println!(
+                                "{} {target} {}",
+                                paint.yellow("unsubscribed"),
+                                paint.dim("(torrent and payload deleted)")
+                            );
+                        } else {
+                            println!(
+                                "{} {target} {}",
+                                paint.yellow("unsubscribed"),
+                                paint.dim("(torrent removed)")
+                            );
+                        }
+                    } else {
+                        println!("{} {target}", paint.yellow("unsubscribed"));
+                    }
                 }
                 "shutdown" => println!("{}", paint.yellow("daemon stopping")),
                 _ => println!("{}", serde_json::to_string_pretty(&response.data).unwrap()),

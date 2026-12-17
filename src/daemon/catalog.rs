@@ -1,5 +1,6 @@
 //! Single-user catalog with transactional startup migrations.
 mod snapshot;
+mod subscriptions;
 use crate::{encoding, settings::Settings};
 use rusqlite::{
     Connection, OptionalExtension, ToSql, params,
@@ -16,6 +17,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+pub use subscriptions::{Retention, Subscription, UnsubscribeError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -206,6 +208,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/003.sql"),
     include_str!("migrations/004.sql"),
     include_str!("migrations/005.sql"),
+    include_str!("migrations/006.sql"),
 ];
 
 fn migrate(c: &mut Connection) -> Result<()> {
@@ -563,22 +566,8 @@ impl Catalog {
     }
     pub fn insert(&self, row: &Row) -> Result<()> {
         let mut state = self.0.lock().unwrap();
-        let metainfo = row.parsed.as_deref().map(|meta| meta.source_bytes());
-        state.connection.execute("INSERT INTO torrents(id,metainfo,magnet,output_dir,intent,settings,resume,uploaded,seed_seconds,complete,completed_announces,downloaded,added_at,completed_at,last_download_at,last_upload_at,hash_failed_bytes,hash_failed_pieces,v1,v2,remote,adopt_partial) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
-            params![row.id,metainfo,row.magnet,row.output_dir.to_string_lossy(),row.intent,
-                serde_json::to_string(&row.settings)?,&*row.checkpoint.resume,row.checkpoint.counters.uploaded,
-                row.checkpoint.counters.seed_seconds,row.checkpoint.complete,encoding::encode_records(&row.checkpoint.completed_announces)?,
-                row.checkpoint.counters.downloaded,row.added_at,row.checkpoint.completed_at,
-                row.checkpoint.counters.last_download_at,row.checkpoint.counters.last_upload_at,
-                row.checkpoint.counters.hash_failed_bytes,row.checkpoint.counters.hash_failed_pieces,
-                row.identity.v1().map(|hash| hash.to_string()),row.identity.v2().map(|hash| hash.to_string()),row.remote,row.adopt_partial])?;
-        let seq = state.next_seq;
-        state.next_seq += 1;
-        state.by_id.insert(row.id.clone(), seq);
-        for hash in row.hashes() {
-            state.by_hash.insert(hash, seq);
-        }
-        state.rows.insert(seq, Arc::new(row.clone()));
+        insert_row_sql(&state.connection, row)?;
+        State::cache_insert(&mut state, row.clone());
         Ok(())
     }
     // Mutate a copy and publish only after the SQL write succeeds. All catalog
@@ -606,8 +595,7 @@ impl Catalog {
     }
     pub fn intent(&self, id: &str, intent: Intent) -> Result<()> {
         self.update(id, |c, row| {
-            c.execute("UPDATE torrents SET intent=?2,last_error=NULL,retry_count=0,retry_at=0 WHERE id=?1",
-                params![id, intent])?;
+            update_intent_sql(c, id, &intent)?;
             row.intent = intent;
             row.last_error = None;
             row.retry_count = 0;
@@ -913,9 +901,15 @@ impl Catalog {
     }
     pub fn delete(&self, id: &str) -> Result<()> {
         let mut state = self.0.lock().unwrap();
-        state
+        let tx = state
             .connection
-            .execute("DELETE FROM torrents WHERE id=?1", [id])?;
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE subscriptions SET current_torrent_id=NULL,current_torrent_owned=0 WHERE current_torrent_id=?1",
+            [id],
+        )?;
+        tx.execute("DELETE FROM torrents WHERE id=?1", [id])?;
+        tx.commit()?;
         if let Some(seq) = state.by_id.remove(id)
             && let Some(row) = state.rows.remove(&seq)
         {
@@ -962,6 +956,69 @@ impl Catalog {
         Ok(())
     }
 }
+impl State {
+    pub(super) fn cache_insert(&mut self, row: Row) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.by_id.insert(row.id.clone(), seq);
+        for hash in row.hashes() {
+            self.by_hash.insert(hash, seq);
+        }
+        self.rows.insert(seq, Arc::new(row));
+    }
+
+    pub(super) fn cache_intent(&mut self, id: &str, intent: Intent) {
+        if let Some(&seq) = self.by_id.get(id) {
+            let mut row = self.rows[&seq].as_ref().clone();
+            row.intent = intent;
+            row.last_error = None;
+            row.retry_count = 0;
+            row.retry_at = 0;
+            self.rows.insert(seq, Arc::new(row));
+        }
+    }
+}
+
+pub(super) fn insert_row_sql(c: &Connection, row: &Row) -> Result<()> {
+    let metainfo = row.parsed.as_deref().map(|meta| meta.source_bytes());
+    c.execute(
+        "INSERT INTO torrents(id,metainfo,magnet,output_dir,intent,settings,resume,uploaded,seed_seconds,complete,completed_announces,downloaded,added_at,completed_at,last_download_at,last_upload_at,hash_failed_bytes,hash_failed_pieces,v1,v2,remote,adopt_partial) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+        params![
+            row.id,
+            metainfo,
+            row.magnet,
+            row.output_dir.to_string_lossy(),
+            row.intent,
+            serde_json::to_string(&row.settings)?,
+            &*row.checkpoint.resume,
+            row.checkpoint.counters.uploaded,
+            row.checkpoint.counters.seed_seconds,
+            row.checkpoint.complete,
+            encoding::encode_records(&row.checkpoint.completed_announces)?,
+            row.checkpoint.counters.downloaded,
+            row.added_at,
+            row.checkpoint.completed_at,
+            row.checkpoint.counters.last_download_at,
+            row.checkpoint.counters.last_upload_at,
+            row.checkpoint.counters.hash_failed_bytes,
+            row.checkpoint.counters.hash_failed_pieces,
+            row.identity.v1().map(|hash| hash.to_string()),
+            row.identity.v2().map(|hash| hash.to_string()),
+            row.remote,
+            row.adopt_partial,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(super) fn update_intent_sql(c: &Connection, id: &str, intent: &Intent) -> Result<()> {
+    c.execute(
+        "UPDATE torrents SET intent=?2,last_error=NULL,retry_count=0,retry_at=0 WHERE id=?1",
+        params![id, intent],
+    )?;
+    Ok(())
+}
+
 fn remote_verified_bits(c: &Connection, id: &str, remote: bool) -> Result<Option<Vec<u8>>> {
     if !remote {
         return Ok(None);

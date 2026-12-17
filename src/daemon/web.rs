@@ -109,7 +109,7 @@ async fn index(State(app): State<App>, headers: HeaderMap) -> axum::response::Re
         return StatusCode::FORBIDDEN.into_response();
     }
     let defaults = {
-        let supervisor = app.control.0.lock().await;
+        let supervisor = app.control.supervisor.lock().await;
         serde_json::json!({
             "settings": supervisor.config.defaults,
             "download_dir": supervisor.config.download_dir,
@@ -240,7 +240,7 @@ async fn logs(State(app): State<App>, headers: HeaderMap) -> axum::response::Res
         return response;
     }
     let (enabled, path) = {
-        let supervisor = app.control.0.lock().await;
+        let supervisor = app.control.supervisor.lock().await;
         (
             supervisor.config.logging.file_enabled,
             supervisor.config.state_dir.join("debug.log"),

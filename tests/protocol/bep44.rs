@@ -559,3 +559,159 @@ fn packet_budgeting_separates_bep5_and_bep44_put() {
         Err(Error::Bencode(err)) if err.kind == bencode::ErrorKind::OutputLimit
     ));
 }
+
+#[test]
+fn bep46_mutable_magnet_and_payload_roundtrip_and_validation() {
+    use spill::protocol::{
+        identity::InfoHashV1,
+        magnet::{self, Bep46Payload, Magnet, MutableMagnet},
+    };
+
+    let pubkey_hex = "77ff84905a91936367c01360803104f92432fcd904a43511876df5cdf3e7e548";
+    let pubkey = hex::<32>(pubkey_hex);
+    let limits = magnet::Limits::default();
+
+    // Unsalted mutable magnet.
+    let unsalted_uri = format!(
+        "magnet:?xs=urn:btpk:{pubkey_hex}&dn=Example+Feed&tr=https%3A%2F%2Ftracker.example%2Fannounce&so=0,2-3&x.custom=1"
+    );
+    let m = MutableMagnet::parse(&unsalted_uri, limits).unwrap();
+    assert_eq!(m.public_key(), &pubkey);
+    assert!(m.salt().is_empty());
+    assert_eq!(m.target(), mutable::mutable_target(&pubkey, b""));
+    assert_eq!(m.display_name(), Some(b"Example Feed".as_slice()));
+    assert_eq!(
+        m.trackers().collect::<Vec<_>>(),
+        vec![b"https://tracker.example/announce".as_slice()]
+    );
+    assert_eq!(m.select_only(), Some(&[0..=0, 2..=3][..]));
+    assert_eq!(MutableMagnet::parse(&m.to_uri(), limits).unwrap(), m);
+
+    // Salted mutable magnet (hex "666f6f626172" == "foobar", BEP 44 vector target).
+    let salted_uri = format!("magnet:?xs=urn:btpk:{pubkey_hex}&s=666F6f626172");
+    let salted = MutableMagnet::parse(&salted_uri, limits).unwrap();
+    assert_eq!(salted.salt(), b"foobar");
+    assert_eq!(
+        salted.target(),
+        NodeId(hex::<20>("411eba73b6f087ca51a3795d9c8c938d365e32c1"))
+    );
+    let reparsed_salted = MutableMagnet::parse(&salted.to_uri(), limits).unwrap();
+    assert_eq!(reparsed_salted.public_key(), salted.public_key());
+    assert_eq!(reparsed_salted.salt(), salted.salt());
+    assert_eq!(reparsed_salted.target(), salted.target());
+    assert_eq!(reparsed_salted.to_uri(), salted.to_uri());
+
+    // Empty salt and identical repeated xs/s are accepted.
+    let empty_salt =
+        MutableMagnet::parse(&format!("magnet:?xs=urn:btpk:{pubkey_hex}&s="), limits).unwrap();
+    assert!(empty_salt.salt().is_empty());
+    assert!(
+        MutableMagnet::parse(
+            &format!("magnet:?xs.0=urn:btpk:{pubkey_hex}&xs.1=urn:btpk:{pubkey_hex}&s=aa&s=AA"),
+            limits,
+        )
+        .is_ok()
+    );
+
+    // Combined xt + xs=urn:btpk: parses cleanly with BOTH Magnet and MutableMagnet.
+    let combined = format!(
+        "magnet:?xt=urn:btih:0123456789012345678901234567890123456789&xs=urn:btpk:{pubkey_hex}&s=666f6f626172"
+    );
+    assert!(Magnet::parse(&combined, limits).is_ok());
+    let cm = MutableMagnet::parse(&combined, limits).unwrap();
+    assert_eq!(cm.public_key(), &pubkey);
+    assert_eq!(cm.salt(), b"foobar");
+
+    // Reject invalid/conflicting pubkeys and salts.
+    assert_eq!(
+        MutableMagnet::parse("magnet:?dn=no-key", limits).unwrap_err(),
+        magnet::Error::MissingPublicKey
+    );
+    assert_eq!(
+        MutableMagnet::parse("magnet:?xs=urn:btpk:abcd", limits).unwrap_err(),
+        magnet::Error::InvalidPublicKey
+    );
+    assert_eq!(
+        MutableMagnet::parse(
+            &format!(
+                "magnet:?xs=urn:btpk:{pubkey_hex}&xs=urn:btpk:{}",
+                "11".repeat(32)
+            ),
+            limits
+        )
+        .unwrap_err(),
+        magnet::Error::ConflictingPublicKeys
+    );
+    assert_eq!(
+        MutableMagnet::parse(&format!("magnet:?xs=urn:btpk:{pubkey_hex}&s=abc"), limits)
+            .unwrap_err(),
+        magnet::Error::InvalidSalt
+    );
+    assert_eq!(
+        MutableMagnet::parse(
+            &format!("magnet:?xs=urn:btpk:{pubkey_hex}&s={}", "aa".repeat(65)),
+            limits
+        )
+        .unwrap_err(),
+        magnet::Error::InvalidSalt
+    );
+    assert_eq!(
+        MutableMagnet::parse(
+            &format!("magnet:?xs=urn:btpk:{pubkey_hex}&s=aa&s=bb"),
+            limits
+        )
+        .unwrap_err(),
+        magnet::Error::ConflictingSalts
+    );
+
+    // BEP 46 payload encode/decode round-trip, unknown keys ignored, and resolve_uri.
+    let ih = InfoHashV1::from_bytes([0xab; 20]);
+    let payload = Bep46Payload {
+        info_hash: ih,
+        name: Some(b"Release v2".to_vec()),
+    };
+    let encoded = payload.encode().unwrap();
+    assert_eq!(Bep46Payload::decode(&encoded).unwrap(), payload);
+
+    let extra_keys = bencode::encode(
+        &dict(&[
+            (b"extra", integer(42)),
+            (b"ih", bytes(ih.as_bytes())),
+            (b"n", bytes(b"Release v2")),
+        ]),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(Bep46Payload::decode(&extra_keys).unwrap(), payload);
+
+    let resolved = Magnet::parse(&m.resolve_uri(&payload), limits).unwrap();
+    assert_eq!(resolved.info_hash().v1(), Some(ih));
+    assert_eq!(resolved.display_name(), Some(b"Release v2".as_slice()));
+    assert_eq!(
+        resolved.trackers().collect::<Vec<_>>(),
+        vec![b"https://tracker.example/announce".as_slice()]
+    );
+    assert_eq!(resolved.select_only(), Some(&[0..=0, 2..=3][..]));
+
+    // Invalid payloads rejected.
+    for bad in [
+        b"i1e".as_slice(),
+        b"de",
+        b"d2:ih5:shorte",
+        b"d2:ih20:012345678901234567891:ni1ee",
+    ] {
+        assert_eq!(
+            Bep46Payload::decode(bad).unwrap_err(),
+            magnet::Error::InvalidPayload
+        );
+    }
+    assert_eq!(
+        Bep46Payload {
+            info_hash: ih,
+            name: Some(vec![b'x'; MAX_VALUE_BYTES]),
+        }
+        .encode()
+        .unwrap_err(),
+        magnet::Error::InvalidPayload
+    );
+}

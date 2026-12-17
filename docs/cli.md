@@ -2,7 +2,7 @@
 
 ```text
 spill [--socket PATH] serve [--config PATH] [--check] [OPTIONS]
-spill [--json] download SOURCE [-o DIR] [--adopt-partial] [--allow-local-network] [--no-port-mapping]
+spill [--json] download SOURCE [-o DIR] [--adopt-partial] [--allow-local-network] [--no-port-mapping] [--dht-bootstrap HOST:PORT]...
 spill [--json] config init [--output PATH] [--force]
 spill [--json] service install [--config PATH] [--no-start] | print [--config PATH] | uninstall
 spill [--json] create [OPTIONS] TARGET
@@ -75,7 +75,7 @@ IDs; `list` text mode displays a 12-character prefix for compact columns.
 
 | Command | What it does |
 |---|---|
-| `add SOURCE... [--output DIR \| --remote] [--adopt-partial] [--paused] [--set KEY=VALUE]...` | Add one or more local `.torrent` files (or `-` for stdin), `magnet:` links, or HTTP(S) torrent URLs. Relative `--output` paths resolve from the current directory; defaults to `download_dir`. `--remote` stores verified pieces in the configured [`[remote_storage]`](configuration.md#remote-s3-storage-remote_storage) bucket instead of local files (cannot be combined with `--output` or `--adopt-partial`). `--adopt-partial` opts into adopting an existing partial directory in place (verifying matching pieces, repairing mismatched/truncated files, and downloading missing ones); unlike read-only complete-seed adoption, this records a writable destination binding that grants `remove --delete-payload` authority and refuses symlinks and hard-linked files. `--paused` prevents startup; repeated `--set` overrides daemon defaults before startup. Prints each torrent ID (one per line in text mode). Existing torrents are errors except for magnet `so` selection updates; see [File selection](torrents.md#file-selection). |
+| `add SOURCE... [--output DIR \| --remote] [--adopt-partial] [--paused] [--set KEY=VALUE]...` | Add one or more local `.torrent` files (or `-` for stdin), `magnet:` links, or HTTP(S) torrent URLs. Relative `--output` paths resolve from the current directory; defaults to `download_dir`. `--remote` stores verified pieces in the configured [`[remote_storage]`](configuration.md#remote-s3-storage-remote_storage) bucket instead of local files (cannot be combined with `--output` or `--adopt-partial`). `--adopt-partial` opts into adopting an existing partial directory in place (verifying matching pieces, repairing mismatched/truncated files, and downloading missing ones); unlike read-only complete-seed adoption, this records a writable destination binding that grants `remove --delete-payload` authority and refuses symlinks and hard-linked files. `--paused` prevents startup; repeated `--set` overrides daemon defaults before startup. Prints each torrent ID (one per line in text mode). Existing torrents are errors except for magnet `so` selection updates; see [File selection](torrents.md#file-selection). A BEP 46 `xs=urn:btpk:` magnet without an `xt` info hash is rejected; use `subscribe` instead. |
 | `list [--watch]` | Compact table of torrents: 12-char ID, state, selected progress and `%`, rates, peers, ETA, name, and any `Error:` / `Tracker:` lines. `--watch` refreshes every second until Ctrl-C. |
 | `wait ID... [--timeout SECS]` | Poll the daemon until every specified torrent reaches completion. Exits non-zero immediately if a torrent records `last_error`, disappears, or exceeds `--timeout`. |
 | `status` | Daemon health followed by the torrent table (both included in `--json`). |
@@ -89,6 +89,19 @@ IDs; `list` text mode displays a 12-character prefix for compact columns.
 | `reannounce ID... \| --all` | Announce to the tracker again as soon as the tracker's `min interval` allows. Fails if trackers are disabled or the torrent is not running. A magnet still resolving metadata announces again once resolution finishes. |
 | `add-peers ID ADDR...` | Queue direct peer endpoints (`IP:PORT`) for a running public torrent without restarting it. Rejected for private or non-running torrents; the runtime filters duplicates/disallowed endpoints and ignores direct peers once wanted content is complete. |
 | `remove ID... [--delete-payload]` | Remove one or more torrents. Files are kept unless `--delete-payload` is given; reports whether created payload was deleted or adopted files were kept. See [Torrents](torrents.md#removing-torrents). |
+
+### Mutable feeds (BEP 46)
+
+Subscription IDs accept the 40-character DHT target, an unambiguous 64-character public key (when only one feed uses that key), or a unique prefix of either. See [Mutable feeds (BEP 46)](torrents.md#mutable-feeds-bep-46).
+
+| Command | What it does |
+|---|---|
+| `subscribe URI [--output DIR \| --remote] [--retention keep\|remove\|delete-payload] [--poll-interval DURATION] [--paused] [--set KEY=VALUE]...` | Subscribe to a BEP 46 `magnet:?xs=urn:btpk:...` feed (with optional `&s=<hex-salt>`). Polls the DHT immediately unless `--paused`, stores each resolved version under an isolated directory beneath `DIR` (default `download_dir`) or in S3 with `--remote`, and applies `--retention` (`keep` by default) to older owned versions. `--poll-interval` accepts seconds or duration units (minimum `60s`, default `30m`). |
+| `subscriptions` | List BEP 46 subscriptions with target, public key, salt, sequence number, current torrent ID, retention, pause state, timestamps, and last error. |
+| `pause-subscription ID` | Pause automatic polling and subscriber reannouncement for a subscription (without pausing its current torrent). |
+| `resume-subscription ID` | Resume automatic polling and subscriber reannouncement for a paused subscription. |
+| `refresh-subscription ID` | Poll the DHT immediately for a subscription, bypassing its poll interval and paused state. |
+| `unsubscribe ID [--remove-torrent] [--delete-payload]` | Remove a subscription. `--remove-torrent` or `--delete-payload` also removes the current torrent only when it is owned by this subscription and not referenced by another subscription. |
 
 ### Daemon
 
@@ -105,13 +118,13 @@ IDs; `list` text mode displays a 12-character prefix for compact columns.
 
 | Command | What it does |
 |---|---|
-| `download SOURCE [-o DIR] [--adopt-partial] [--allow-local-network] [--no-port-mapping]` | One-shot download of a local `.torrent` (or `-`), magnet link, or HTTP(S) torrent URL into `DIR` (default `.`), then exit cleanly. Pass `--adopt-partial` to verify and reuse matching pieces from an existing partial directory in place. |
+| `download SOURCE [-o DIR] [--adopt-partial] [--allow-local-network] [--no-port-mapping] [--dht-bootstrap HOST:PORT]...` | One-shot download of a local `.torrent` (or `-`), magnet link (including BEP 46 `xs=urn:btpk:` mutable magnets), or HTTP(S) torrent URL into `DIR` (default `.`), then exit cleanly. Pass `--adopt-partial` to verify and reuse matching pieces from an existing partial directory in place, or repeat `--dht-bootstrap HOST:PORT` to override default DHT bootstrap routers. `--json` includes `public_key`, optional `salt`, `dht_target`, and `seq` when resolving a mutable magnet. |
 | `config init [--output PATH] [--force]` | Write a commented starter config to the platform user config path (or `-` for stdout). |
 | `service install [--config PATH] [--no-start]` | Create a default config if missing, write the user systemd unit (Linux) or LaunchAgent plist (macOS) pointing to the current `spill` binary, and start it. |
 | `service print [--config PATH]` | Print the generated user-service definition to stdout without modifying files or service state. |
 | `service uninstall` | Stop, disable, and remove the user-level background service while keeping config, state, and downloaded files. On Linux, this checks with the user service manager even if the unit file is missing, and reports an error if it cannot verify the service status. |
 | `create TARGET [OPTIONS]` | Create a v1, v2 or hybrid `.torrent` from a file or directory, without a daemon. See [Creating torrents](#creating-torrents). |
-| `inspect SOURCE` | Inspect a local `.torrent`, a quoted magnet link, or `-` for metainfo on stdin, without a daemon or network access. Prints a summary in text mode or full JSON with `--json`. See [Inspecting torrents and magnets](#inspecting-torrents-and-magnets). |
+| `inspect SOURCE` | Inspect a local `.torrent`, a quoted magnet link (including BEP 46 `xs=urn:btpk:` mutable magnets), or `-` for metainfo on stdin, without a daemon or network access. Prints a summary in text mode or full JSON with `--json`. See [Inspecting torrents and magnets](#inspecting-torrents-and-magnets). |
 | `verify FILE.torrent --path DIR` | Read-only, offline check of complete payload (`--output` is accepted as an alias for `--path`). Stops at the first failure. See [Verifying local payload](#verifying-local-payload). |
 | `extract ID --output DIR [--config PATH] [--catalog PATH] [--region REGION] [--path-style]` | Download every verified piece of a complete remote S3 torrent from the bucket into local files beneath `DIR`, verifying object guards and piece hashes. Reads endpoint, bucket, prefix, and guard mode from the catalog (`--config` is optional; pass `--region` or set `AWS_REGION` when omitting it). Works offline against an exported `--catalog` snapshot or read-only against the live catalog. See [Remote S3 storage](remote-storage.md#extracting-to-local-files). |
 | `restore-catalog SNAPSHOT --state-dir DIR` | Restore an exported catalog snapshot into an empty state directory with the daemon stopped. See [Catalog backup and restore](#catalog-backup-and-restore). |
@@ -174,7 +187,7 @@ spill set ID 'file_priorities=[]'      # back to all files
 | 0 | Success |
 | 1 | The operation failed |
 | 2 | Invalid input (bad arguments, invalid config, bad values, ambiguous ID, invalid torrent) |
-| 3 | No torrent matches the ID |
+| 3 | No torrent or subscription matches the ID |
 | 4 | Cannot reach the daemon (not running, shutting down, wrong socket, permission denied) |
 | 130 | Interrupted with Ctrl-C (`list --watch`, `wait`, `logs -f`, `download`, `extract`) |
 
@@ -260,7 +273,11 @@ layout (relative to the root for multi-file torrents), not sanitized disk paths.
 `layers_pending` indicates missing v2 layers in a hybrid.
 
 Magnet inspection reports decoded `parameters`, including discovery hints and
-file selections; it does not resolve metadata. The existing magnet parser skips
+file selections; it does not resolve metadata. A BEP 46 mutable magnet without
+an `xt` info hash reports `kind: "mutable_magnet"`, `public_key`, optional
+`salt`, `dht_target`, `name`, and `parameters`; a magnet with both `xt` and a
+valid `xs=urn:btpk:` keeps `kind: "magnet"` and attaches `public_key`, optional
+`salt`, and `dht_target`. The existing magnet parser skips
 invalid tracker hints. Inspection never contacts trackers or peers, reads payload,
 adds a torrent, or connects to the daemon. Metainfo uses the protocol parser's
 32 MiB input budget; successful inspection does not guarantee daemon admission
@@ -493,10 +510,13 @@ echo '{"op":"get","id":"3f2a"}' | socat - "UNIX-CONNECT:$socket"
 
 Supported `op` values: `add`, `get`, `set`, `list`, `status`, `files`, `export`,
 `pause`, `resume`, `recheck`, `reannounce`, `add_peers`, `remove`, `health`,
-`set_bandwidth`, `export_catalog`, `logs`, and `shutdown`.
+`set_bandwidth`, `export_catalog`, `subscribe`, `subscriptions`,
+`pause_subscription`, `resume_subscription`, `refresh_subscription`,
+`unsubscribe`, `logs`, and `shutdown`.
 
 Requests use `op` plus the same fields as the commands (`id`, `values`,
-`delete_payload`, `magnet`, `url`, `output_dir`, `remote`, `adopt_partial`,
+`delete_payload`, `magnet`, `url`, `uri`, `output_dir`, `remote`, `adopt_partial`,
+`retention`, `poll_interval_secs`, `remove_torrent`,
 `paused`, `settings`, `peers` for `add_peers`, `summary` on `list`/`status`, or
 `download_limit`/`upload_limit` for `set_bandwidth`). Setting `"summary": true`
 on `list` or `status` omits `settings.file_priorities` and per-peer, tracker,

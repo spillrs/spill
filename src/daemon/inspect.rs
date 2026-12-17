@@ -1,9 +1,10 @@
 //! Offline inspection of untrusted metainfo and magnet links.
+use crate::encoding::{hex_bytes, hex_key};
 use serde_json::{Value, json};
 use spill::protocol::{
     bencode::{Limits, Node, Value as Bencode},
     identity::TorrentIdentity,
-    magnet::{self, Magnet},
+    magnet::{self, Magnet, MutableMagnet},
     metainfo::{FileKind, Metainfo},
 };
 use std::io::{self, Read};
@@ -20,22 +21,46 @@ pub fn run(args: &Arguments, json: bool, color: clap::ColorChoice) -> io::Result
         .get(..7)
         .is_some_and(|s| s.eq_ignore_ascii_case("magnet:"))
     {
-        let magnet = Magnet::parse(&args.source, magnet::Limits::default())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let mut data = identity(magnet.info_hash());
-        data["kind"] = json!("magnet");
-        data["name"] = magnet.display_name().map(String::from_utf8_lossy).into();
-        data["parameters"] = magnet
-            .parameters()
-            .iter()
-            .map(|p| {
-                json!({
-                    "key": String::from_utf8_lossy(p.key()),
-                    "value": String::from_utf8_lossy(p.value()),
-                })
-            })
-            .collect();
-        data
+        let limits = magnet::Limits::default();
+        match Magnet::parse(&args.source, limits) {
+            Ok(magnet) => {
+                let mut data = identity(magnet.info_hash());
+                data["kind"] = json!("magnet");
+                data["name"] = magnet.display_name().map(String::from_utf8_lossy).into();
+                if let Ok(mutable) = MutableMagnet::parse(&args.source, limits) {
+                    data["public_key"] = json!(hex_key(*mutable.public_key()));
+                    if !mutable.salt().is_empty() {
+                        data["salt"] = json!(hex_bytes(mutable.salt()));
+                    }
+                    data["dht_target"] = json!(hex_key(mutable.target().0));
+                }
+                data["parameters"] = params_json(magnet.parameters());
+                data
+            }
+            Err(magnet::Error::MissingHash) => match MutableMagnet::parse(&args.source, limits) {
+                Ok(mutable) => {
+                    let mut data = json!({
+                        "kind": "mutable_magnet",
+                        "public_key": hex_key(*mutable.public_key()),
+                        "dht_target": hex_key(mutable.target().0),
+                        "name": mutable.display_name().map(String::from_utf8_lossy),
+                        "parameters": params_json(mutable.parameters()),
+                    });
+                    if !mutable.salt().is_empty() {
+                        data["salt"] = json!(hex_bytes(mutable.salt()));
+                    }
+                    data
+                }
+                Err(magnet::Error::MissingPublicKey) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        magnet::Error::MissingHash,
+                    ));
+                }
+                Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
+            },
+            Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
+        }
     } else {
         let input: Box<dyn Read> = if args.source == "-" {
             Box::new(io::stdin())
@@ -120,6 +145,24 @@ fn print_summary(data: &Value, paint: crate::cli::Paint) {
     if let Some(name) = data["name"].as_str() {
         println!("{:<16} {}", paint.dim("Name:"), paint.bold(clean(name)));
     }
+    if kind == "mutable_magnet" {
+        println!("{:<16} mutable magnet", paint.dim("Kind:"));
+        println!(
+            "{:<16} {}",
+            paint.dim("Public key:"),
+            paint.cyan(data["public_key"].as_str().unwrap_or(""))
+        );
+        if let Some(salt) = data["salt"].as_str() {
+            println!("{:<16} {}", paint.dim("Salt:"), paint.cyan(salt));
+        }
+        println!(
+            "{:<16} {}",
+            paint.dim("DHT target:"),
+            paint.cyan(data["dht_target"].as_str().unwrap_or(""))
+        );
+        print_magnet_params(data, paint);
+        return;
+    }
     println!(
         "{:<16} {}",
         paint.dim("Info hash:"),
@@ -136,21 +179,17 @@ fn print_summary(data: &Value, paint: crate::cli::Paint) {
     if let Some(v2) = data["v2"].as_str() {
         println!("{:<16} {}", paint.dim("SHA-256:"), paint.cyan(v2));
     }
+    if let Some(pubkey) = data["public_key"].as_str() {
+        println!("{:<16} {}", paint.dim("Public key:"), paint.cyan(pubkey));
+    }
+    if let Some(salt) = data["salt"].as_str() {
+        println!("{:<16} {}", paint.dim("Salt:"), paint.cyan(salt));
+    }
+    if let Some(target) = data["dht_target"].as_str() {
+        println!("{:<16} {}", paint.dim("DHT target:"), paint.cyan(target));
+    }
     if kind == "magnet" {
-        let params = data["parameters"].as_array().map_or(0, Vec::len);
-        println!("{:<16} {params}", paint.dim("Parameters:"));
-        if let Some(list) = data["parameters"].as_array() {
-            for p in list {
-                let key = p["key"].as_str().unwrap_or("");
-                if matches!(key, "tr" | "ws" | "so") {
-                    println!(
-                        "  {}={}",
-                        paint.dim(key),
-                        paint.cyan(clean(p["value"].as_str().unwrap_or("")))
-                    );
-                }
-            }
-        }
+        print_magnet_params(data, paint);
         return;
     }
     println!(
@@ -238,6 +277,35 @@ fn print_summary(data: &Value, paint: crate::cli::Paint) {
     }
     if let Some(source) = data["source"].as_str() {
         println!("{:<16} {}", paint.dim("Source:"), clean(source));
+    }
+}
+
+fn params_json(parameters: &[magnet::Parameter]) -> Value {
+    parameters
+        .iter()
+        .map(|p| {
+            json!({
+                "key": String::from_utf8_lossy(p.key()),
+                "value": String::from_utf8_lossy(p.value()),
+            })
+        })
+        .collect()
+}
+
+fn print_magnet_params(data: &Value, paint: crate::cli::Paint) {
+    let params = data["parameters"].as_array().map_or(0, Vec::len);
+    println!("{:<16} {params}", paint.dim("Parameters:"));
+    if let Some(list) = data["parameters"].as_array() {
+        for p in list {
+            let key = p["key"].as_str().unwrap_or("");
+            if matches!(key, "tr" | "ws" | "so") {
+                println!(
+                    "  {}={}",
+                    paint.dim(key),
+                    paint.cyan(clean(p["value"].as_str().unwrap_or("")))
+                );
+            }
+        }
     }
 }
 

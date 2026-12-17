@@ -1,7 +1,9 @@
 //! One in-process dispatcher shared by Unix control and HTTP.
 use crate::settings::Settings;
 use crate::{
-    catalog::{Catalog, Checkpoint, Intent, Row},
+    bep46::Coordinator,
+    catalog::{Catalog, Checkpoint, Intent, Retention, Row, Subscription, UnsubscribeError},
+    encoding,
     supervisor::Supervisor,
 };
 use serde::{Deserialize, Serialize};
@@ -107,6 +109,37 @@ pub enum Request {
     ExportCatalog {
         path: PathBuf,
     },
+    Subscribe {
+        uri: String,
+        output_dir: Option<PathBuf>,
+        #[serde(default)]
+        remote: bool,
+        #[serde(default)]
+        retention: Option<Retention>,
+        #[serde(default)]
+        poll_interval_secs: Option<u64>,
+        #[serde(default)]
+        paused: bool,
+        #[serde(default)]
+        settings: Map<String, Value>,
+    },
+    Subscriptions,
+    PauseSubscription {
+        id: String,
+    },
+    ResumeSubscription {
+        id: String,
+    },
+    RefreshSubscription {
+        id: String,
+    },
+    Unsubscribe {
+        id: String,
+        #[serde(default)]
+        remove_torrent: bool,
+        #[serde(default)]
+        delete_payload: bool,
+    },
     Logs,
     Shutdown,
 }
@@ -122,6 +155,8 @@ pub enum Error {
     Invalid(String),
     #[error("torrent not found: {0}")]
     Missing(String),
+    #[error("subscription not found: {0}")]
+    MissingSubscription(String),
     #[error("{0}")]
     Unavailable(String),
     #[error(transparent)]
@@ -141,7 +176,7 @@ impl Response {
             },
             Err(e) => Self {
                 code: match e {
-                    Error::Missing(_) => 3,
+                    Error::Missing(_) | Error::MissingSubscription(_) => 3,
                     Error::Unavailable(_) => 4,
                     Error::Invalid(_)
                     | Error::Json(_)
@@ -163,7 +198,82 @@ impl Response {
     }
 }
 #[derive(Clone)]
-pub struct Control(pub Arc<Mutex<Supervisor>>);
+pub struct Control {
+    pub supervisor: Arc<Mutex<Supervisor>>,
+    pub bep46: Coordinator,
+}
+impl Control {
+    pub fn new(supervisor: Arc<Mutex<Supervisor>>, bep46: Coordinator) -> Self {
+        Self { supervisor, bep46 }
+    }
+}
+fn find_subscription(db: &Catalog, id: &str) -> Result<Subscription, Error> {
+    let query = id.to_ascii_lowercase();
+    if query.is_empty() {
+        return Err(Error::Invalid("empty subscription ID".into()));
+    }
+    let subs = db.subscriptions()?;
+    if let Some(sub) = subs.iter().find(|s| s.target == query) {
+        return Ok(sub.clone());
+    }
+    let exact_pubkey: Vec<_> = subs.iter().filter(|s| s.pubkey == query).cloned().collect();
+    match exact_pubkey.len() {
+        1 => return Ok(exact_pubkey.into_iter().next().unwrap()),
+        count if count > 1 => {
+            return Err(Error::Invalid(format!(
+                "ambiguous subscription ID '{query}' (multiple salted feeds share this public key; specify the DHT target)"
+            )));
+        }
+        _ => {}
+    }
+    let matches: Vec<_> = subs
+        .into_iter()
+        .filter(|s| s.target.starts_with(&query) || s.pubkey.starts_with(&query))
+        .collect();
+    match matches.len() {
+        0 => Err(Error::MissingSubscription(query)),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        count => {
+            let preview: Vec<_> = matches
+                .iter()
+                .take(5)
+                .map(|s| &s.target[..s.target.len().min(12)])
+                .collect();
+            let suffix = if count > 5 {
+                format!(", … ({count} total)")
+            } else {
+                String::new()
+            };
+            Err(Error::Invalid(format!(
+                "ambiguous subscription ID '{query}' (matches {}{suffix})",
+                preview.join(", ")
+            )))
+        }
+    }
+}
+fn subscription_view(sub: &Subscription) -> Value {
+    json!({
+        "target": sub.target,
+        "public_key": sub.pubkey,
+        "salt": (!sub.salt.is_empty()).then(|| encoding::hex_bytes(&sub.salt)),
+        "uri": sub.uri,
+        "name": sub.name,
+        "output_dir": (!sub.remote).then_some(&sub.output_dir),
+        "remote": sub.remote,
+        "retention": sub.retention,
+        "poll_interval_secs": sub.poll_interval_secs,
+        "paused": sub.paused,
+        "settings": sub.settings,
+        "seq": sub.seq,
+        "current_torrent_id": sub.current_torrent_id,
+        "current_torrent_owned": sub.current_torrent_owned,
+        "added_at": sub.added_at,
+        "last_checked_at": sub.last_checked_at,
+        "last_updated_at": sub.last_updated_at,
+        "last_reannounced_at": sub.last_reannounced_at,
+        "last_error": sub.last_error,
+    })
+}
 fn find(db: &Catalog, id: &str) -> Result<Arc<Row>, Error> {
     let id = id.to_ascii_lowercase();
     if id.is_empty() {
@@ -239,7 +349,7 @@ impl Control {
             if let Some(source) = url.take() {
                 from_url = true;
                 let (mut shutdown, allow_local_network) = {
-                    let supervisor = self.0.lock().await;
+                    let supervisor = self.supervisor.lock().await;
                     (
                         supervisor.shutdown.subscribe(),
                         supervisor.config.allow_local_network,
@@ -255,7 +365,71 @@ impl Control {
                 });
             }
         }
-        let mut supervisor = self.0.lock().await;
+        // BEP 46 refresh and unsubscribe acquire per-target locks outside Supervisor lock.
+        if let Request::RefreshSubscription { id } = &request {
+            let target = {
+                let supervisor = self.supervisor.lock().await;
+                if *supervisor.shutdown.borrow() {
+                    return Err(Error::Unavailable("daemon is shutting down".into()));
+                }
+                find_subscription(&supervisor.db, id)?.target
+            };
+            let updated = self.bep46.refresh_subscription(&target).await?;
+            return Ok(subscription_view(&updated));
+        }
+        if let Request::Unsubscribe {
+            id,
+            remove_torrent,
+            delete_payload,
+        } = &request
+        {
+            let target = {
+                let supervisor = self.supervisor.lock().await;
+                if *supervisor.shutdown.borrow() {
+                    return Err(Error::Unavailable("daemon is shutting down".into()));
+                }
+                find_subscription(&supervisor.db, id)?.target
+            };
+            let lock = self.bep46.target_lock(&target);
+            let _guard = lock.lock().await;
+            let mut supervisor = self.supervisor.lock().await;
+            if *supervisor.shutdown.borrow() {
+                return Err(Error::Unavailable("daemon is shutting down".into()));
+            }
+            let (sub, action) = supervisor
+                .db
+                .delete_subscription(&target, *remove_torrent, *delete_payload)
+                .map_err(|err| match err {
+                    UnsubscribeError::Missing => Error::MissingSubscription(id.clone()),
+                    UnsubscribeError::NotOwned => {
+                        Error::Invalid("subscription does not own its current torrent".into())
+                    }
+                    UnsubscribeError::Shared => Error::Invalid(
+                        "current torrent is still referenced by another subscription".into(),
+                    ),
+                    UnsubscribeError::RemoteDelete => {
+                        Error::Invalid("remote payload deletion is not supported".into())
+                    }
+                    UnsubscribeError::Catalog(e) => Error::Catalog(e),
+                })?;
+            let (removed_torrent, deleted_payload) = if let Some((torrent_id, intent)) = action {
+                let deleted = supervisor
+                    .remove(&torrent_id, intent == Intent::RemoveDelete)
+                    .await?;
+                supervisor.reconcile().await?;
+                (Some(torrent_id), deleted)
+            } else {
+                (None, false)
+            };
+            return Ok(json!({
+                "unsubscribed": sub.target,
+                "public_key": sub.pubkey,
+                "salt": (!sub.salt.is_empty()).then(|| encoding::hex_bytes(&sub.salt)),
+                "removed_torrent": removed_torrent,
+                "deleted_payload": deleted_payload,
+            }));
+        }
+        let mut supervisor = self.supervisor.lock().await;
         if *supervisor.shutdown.borrow()
             && !matches!(request, Request::Health | Request::Status { .. })
         {
@@ -338,8 +512,21 @@ impl Control {
                     }
                     (None, Some(uri)) => {
                         let magnet =
-                            spill::protocol::magnet::Magnet::parse(uri, Default::default())
-                                .map_err(|e| Error::Invalid(e.to_string()))?;
+                            match spill::protocol::magnet::Magnet::parse(uri, Default::default()) {
+                                Ok(magnet) => magnet,
+                                Err(spill::protocol::magnet::Error::MissingHash)
+                                    if spill::protocol::magnet::MutableMagnet::parse(
+                                        uri,
+                                        Default::default(),
+                                    )
+                                    .is_ok() =>
+                                {
+                                    return Err(Error::Invalid(
+                                        "mutable magnet links require 'spill subscribe'".into(),
+                                    ));
+                                }
+                                Err(e) => return Err(Error::Invalid(e.to_string())),
+                            };
                         let identity = magnet.info_hash();
                         parsed_magnet = Some(magnet);
                         identity
@@ -581,6 +768,112 @@ impl Control {
                         "length":f.length(),"verified_bytes":verified[index],"priority":priorities.file_priorities()[index]})
                 }).collect::<Vec<_>>();
                 Ok(json!({"id":row.id,"destination":destination,"files":files}))
+            }
+            Request::Subscribe {
+                uri,
+                output_dir,
+                remote,
+                retention,
+                poll_interval_secs,
+                paused,
+                settings,
+            } => {
+                if remote && output_dir.is_some() {
+                    return Err(Error::Invalid(
+                        "remote storage cannot use output_dir".into(),
+                    ));
+                }
+                if output_dir.as_ref().is_some_and(|path| !path.is_absolute()) {
+                    return Err(Error::Invalid("output_dir must be absolute".into()));
+                }
+                if remote && supervisor.config.remote_storage.is_none() {
+                    return Err(Error::Invalid(
+                        "remote storage is not configured in this daemon".into(),
+                    ));
+                }
+                let mutable =
+                    spill::protocol::magnet::MutableMagnet::parse(&uri, Default::default())
+                        .map_err(|e| Error::Invalid(e.to_string()))?;
+                let retention = retention.unwrap_or_default();
+                if remote && retention == Retention::DeletePayload {
+                    return Err(Error::Invalid(
+                        "remote storage does not support delete_payload retention".into(),
+                    ));
+                }
+                let poll_interval_secs = poll_interval_secs.unwrap_or(1800);
+                if poll_interval_secs < 60 {
+                    return Err(Error::Invalid(
+                        "poll_interval_secs must be at least 60".into(),
+                    ));
+                }
+                let settings = patch_settings(&supervisor.config.defaults, settings)?;
+                settings.validate()?;
+                if !settings.file_priorities.is_empty() {
+                    return Err(Error::Invalid(
+                        "file_priorities cannot be set on a subscription".into(),
+                    ));
+                }
+                let output_dir =
+                    output_dir.unwrap_or_else(|| supervisor.config.download_dir.clone());
+                if !remote {
+                    std::fs::create_dir_all(&output_dir)?;
+                }
+                let sub = Subscription {
+                    target: encoding::hex_key(mutable.target().0),
+                    pubkey: encoding::hex_key(*mutable.public_key()),
+                    salt: mutable.salt().to_vec(),
+                    uri: mutable.to_uri(),
+                    name: mutable
+                        .display_name()
+                        .map(|n| String::from_utf8_lossy(n).into_owned()),
+                    output_dir,
+                    remote,
+                    retention,
+                    poll_interval_secs,
+                    paused,
+                    settings,
+                    seq: None,
+                    signed_value: None,
+                    signature: None,
+                    current_torrent_id: None,
+                    current_torrent_owned: false,
+                    added_at: crate::catalog::now(),
+                    last_checked_at: None,
+                    last_updated_at: None,
+                    last_reannounced_at: None,
+                    last_error: None,
+                };
+                supervisor.db.insert_subscription(&sub)?;
+                if !paused {
+                    self.bep46.wake();
+                }
+                Ok(subscription_view(&sub))
+            }
+            Request::Subscriptions => {
+                let subs = supervisor.db.subscriptions()?;
+                Ok(json!({
+                    "subscriptions": subs.iter().map(subscription_view).collect::<Vec<_>>(),
+                }))
+            }
+            Request::PauseSubscription { id } => {
+                let sub = find_subscription(&supervisor.db, &id)?;
+                let updated = supervisor
+                    .db
+                    .set_subscription_paused(&sub.target, true)?
+                    .ok_or_else(|| Error::MissingSubscription(id))?;
+                Ok(subscription_view(&updated))
+            }
+            Request::ResumeSubscription { id } => {
+                let sub = find_subscription(&supervisor.db, &id)?;
+                let updated = supervisor
+                    .db
+                    .set_subscription_paused(&sub.target, false)?
+                    .ok_or_else(|| Error::MissingSubscription(id))?;
+                self.bep46.wake();
+                Ok(subscription_view(&updated))
+            }
+            Request::RefreshSubscription { .. } | Request::Unsubscribe { .. } => {
+                unreachable!("handled before acquiring supervisor lock")
             }
             Request::Remove { id, delete_payload } => {
                 let row = find(&supervisor.db, &id)?;

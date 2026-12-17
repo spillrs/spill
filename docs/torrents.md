@@ -212,3 +212,44 @@ conflict (or remove and re-add with another `--output`).
   (files spill created or adopted with `--adopt-partial`), then any directories
   that became empty. Read-only adopted seeds and unrelated files in those
   directories are left alone, and non-empty directories are kept.
+
+## Mutable feeds (BEP 46)
+
+A BEP 46 mutable magnet identifies a feed by an Ed25519 public key and optional
+hex salt (`magnet:?xs=urn:btpk:<64-hex>[&s=<hex-salt>]`) instead of a fixed info
+hash. Each update is a BEP 44 signed DHT item containing a v1 info hash (`ih`)
+and an optional display name (`n`) at a strictly increasing sequence number.
+
+- **One-shot downloads:** `spill download 'magnet:?xs=urn:btpk:…'` resolves the
+  latest signed item over the DHT (with a 45-second resolution deadline; pass
+  `--dht-bootstrap HOST:PORT` to override default routers) and downloads that
+  version into the output directory.
+- **Daemon subscriptions:** `spill subscribe URI` polls the DHT periodically
+  (default every 30 minutes; minimum 60 seconds) and downloads each newer
+  verified sequence number. Pass `refresh-subscription ID` to poll immediately,
+  or `pause-subscription` / `resume-subscription` to toggle automatic polling.
+- **Isolated version directories:** Local subscriptions place each resolved
+  version in `<output_dir>/<target[..16]>/seq-<seq>-<info_hash[..12]>/`, so
+  updated releases with the same torrent name (or multiple salted feeds sharing
+  one public key) never collide on disk.
+- **Retention policies:** `--retention` controls what happens to a previous
+  subscription-owned torrent once an update points to a new info hash:
+  - `keep` (default): leave previous versions in the daemon and on disk.
+  - `remove`: remove the previous torrent once the replacement resolves its
+    metadata, keeping its files on disk.
+  - `delete-payload`: remove the previous torrent and delete its writable
+    payload (and empty version directory) once the replacement finishes
+    downloading.
+  If a feed rolls back to a version whose retirement is still pending, that
+  retirement is cancelled. If another update arrives before a pending retirement
+  runs, the pending retirement waits for the newest replacement.
+- **Ownership safety:** If a feed resolves to an info hash already present in
+  the daemon, spill links the subscription to it without taking ownership and
+  never retires or deletes it. Manually removing a subscription's current
+  torrent clears ownership so re-adding it elsewhere is treated as independent.
+  `unsubscribe --remove-torrent` and `unsubscribe --delete-payload` act only on
+  a current torrent owned by that subscription and unreferenced by any other
+  subscription.
+- **Subscriber reannouncement:** While unpaused, a subscription holding a
+  verified signed item reannounces it to the DHT roughly every hour on a
+  best-effort basis to help keep the feed alive.

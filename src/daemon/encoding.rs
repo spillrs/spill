@@ -2,8 +2,12 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::{fmt::Write, io};
 
 pub(crate) fn hex_key<const N: usize>(key: [u8; N]) -> String {
-    let mut hex = String::with_capacity(N * 2);
-    for byte in key {
+    hex_bytes(&key)
+}
+
+pub(crate) fn hex_bytes(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
         write!(hex, "{byte:02x}").unwrap();
     }
     hex

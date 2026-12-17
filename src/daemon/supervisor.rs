@@ -147,6 +147,24 @@ fn spawn_watcher(
 fn io_error(e: impl std::error::Error + Send + Sync + 'static) -> io::Error {
     io::Error::other(e)
 }
+fn cleanup_empty_version_dir(output_dir: &std::path::Path) {
+    if !output_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.starts_with("seq-"))
+    {
+        return;
+    }
+    if std::fs::remove_dir(output_dir).is_ok()
+        && let Some(parent) = output_dir.parent()
+        && parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        let _ = std::fs::remove_dir(parent);
+    }
+}
 fn ipv6_dual_stack_unavailable(error: &io::Error) -> bool {
     if matches!(
         error.kind(),
@@ -258,6 +276,9 @@ impl Supervisor {
     }
     pub fn events(&self) -> Arc<Events> {
         self.events.clone()
+    }
+    pub(crate) fn session(&self) -> Session {
+        self.session.clone()
     }
     pub fn listen_addr(&self) -> std::net::SocketAddr {
         self.session.local_addr()
@@ -419,12 +440,15 @@ impl Supervisor {
             .ok_or(io::ErrorKind::NotFound)?;
         let deleted = if delete && let Some(binding) = row.created_files.clone() {
             let deleted = !binding.is_read_only();
+            let output_dir = row.output_dir.clone();
             tokio::task::spawn_blocking(move || {
-                match spill::engine::provisioning::remove(&row.output_dir, &binding) {
+                match spill::engine::provisioning::remove(&output_dir, &binding) {
                     Ok(()) => Ok(()),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
                     Err(error) => Err(error),
-                }
+                }?;
+                cleanup_empty_version_dir(&output_dir);
+                Ok::<(), io::Error>(())
             })
             .await
             .map_err(io_error)??;

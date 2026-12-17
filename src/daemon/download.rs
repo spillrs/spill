@@ -1,18 +1,24 @@
 //! One-shot standalone torrent download without starting or configuring a daemon.
-use spill::engine::{
-    Destination, DhtOptions, Limits, NetworkOptions, RunPolicy, TorrentOptions, TorrentSource,
-    session::port_map::Gateway,
+use crate::encoding::{hex_bytes, hex_key};
+use spill::{
+    engine::{
+        Destination, DhtOptions, Limits, NetworkOptions, RunPolicy, TorrentOptions, TorrentSource,
+        session::{dht::validate_routers, port_map::Gateway},
+    },
+    protocol::magnet::{self, Bep46Payload, Magnet, MutableMagnet},
 };
 use std::{
     io::{self, IsTerminal, Read, Write},
     net::{Ipv6Addr, SocketAddr},
     path::PathBuf,
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+const BEP46_RESOLVE_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(clap::Args)]
 pub struct Arguments {
-    /// Local .torrent file (or - for stdin), magnet link, or HTTP(S) torrent URL.
+    /// Local .torrent file (or - for stdin), magnet link, BEP 46 mutable magnet, or HTTP(S) torrent URL.
     source: String,
     /// Directory to save downloaded files (created if missing; defaults to current directory).
     #[arg(short, long, value_name = "DIR", default_value = ".")]
@@ -26,6 +32,21 @@ pub struct Arguments {
     /// Disable automatic NAT-PMP / UPnP port mapping.
     #[arg(long)]
     no_port_mapping: bool,
+    /// DHT bootstrap router as HOST:PORT (may be repeated; overrides built-in routers).
+    #[arg(long = "dht-bootstrap", value_name = "HOST:PORT")]
+    dht_bootstrap: Vec<String>,
+}
+
+enum DownloadInput {
+    Ready(TorrentSource),
+    Mutable(MutableMagnet),
+}
+
+struct ResolvedMutable {
+    public_key: String,
+    salt: Option<String>,
+    dht_target: String,
+    seq: i64,
 }
 
 pub async fn run(
@@ -35,13 +56,22 @@ pub async fn run(
     no_progress: bool,
 ) -> io::Result<()> {
     let started = Instant::now();
-    let source = load_source(&args.source, args.allow_local_network).await?;
+    let routers = if args.dht_bootstrap.is_empty() {
+        DhtOptions::default().routers
+    } else {
+        validate_routers(&args.dht_bootstrap)?;
+        args.dht_bootstrap.clone()
+    };
+    let input = load_source(&args.source, args.allow_local_network).await?;
     let output_dir = crate::resolve_path(&crate::config::expand_tilde(&args.output)?)?;
     tokio::fs::create_dir_all(&output_dir).await?;
     let session = crate::supervisor::bind_session(
         NetworkOptions {
             listen: SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
-            dht: Some(DhtOptions::default()),
+            dht: Some(DhtOptions {
+                saved: None,
+                routers,
+            }),
             allow_local_network: args.allow_local_network,
             lsd: args.allow_local_network,
             port_mapping: (!args.no_port_mapping).then_some(Gateway::Discover),
@@ -51,6 +81,88 @@ pub async fn run(
         true,
     )
     .await?;
+    let interactive = !json && !no_progress && io::stderr().is_terminal();
+    let err_paint = crate::cli::Paint::stderr(color);
+    let interrupted = crate::interrupt();
+    tokio::pin!(interrupted);
+    let (source, resolved_mutable) = match input {
+        DownloadInput::Ready(source) => (source, None),
+        DownloadInput::Mutable(mutable) => {
+            if interactive {
+                let mut stderr = io::stderr().lock();
+                let _ = write!(
+                    stderr,
+                    "\r\x1b[2K{}  {}",
+                    err_paint.state("metadata"),
+                    err_paint.dim("resolving BEP 46 mutable feed via DHT")
+                );
+                let _ = stderr.flush();
+            }
+            let resolved = tokio::select! {
+                result = tokio::time::timeout(
+                    BEP46_RESOLVE_TIMEOUT,
+                    session.dht_get_mutable(*mutable.public_key(), mutable.salt(), None),
+                ) => match result {
+                    Ok(Ok(Some(item))) => Ok(item),
+                    Ok(Ok(None)) => Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "no BEP 46 mutable item found on DHT",
+                    )),
+                    Ok(Err(error)) => Err(error),
+                    Err(_) => Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out resolving BEP 46 mutable feed on DHT",
+                    )),
+                },
+                signal = &mut interrupted => {
+                    signal?;
+                    let _ = session.shutdown().await;
+                    if interactive {
+                        let _ = writeln!(io::stderr());
+                    }
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+            };
+            let item = match resolved {
+                Ok(item) => item,
+                Err(error) => {
+                    let _ = session.shutdown().await;
+                    if interactive {
+                        let _ = writeln!(io::stderr());
+                    }
+                    return Err(error);
+                }
+            };
+            let payload = match Bep46Payload::decode(item.value()) {
+                Ok(payload) => payload,
+                Err(error) => {
+                    let _ = session.shutdown().await;
+                    if interactive {
+                        let _ = writeln!(io::stderr());
+                    }
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+                }
+            };
+            let resolved_uri = mutable.resolve_uri(&payload);
+            let magnet = match Magnet::parse(&resolved_uri, Default::default()) {
+                Ok(magnet) => magnet,
+                Err(error) => {
+                    let _ = session.shutdown().await;
+                    if interactive {
+                        let _ = writeln!(io::stderr());
+                    }
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+                }
+            };
+            let meta = ResolvedMutable {
+                public_key: hex_key(*mutable.public_key()),
+                salt: (!mutable.salt().is_empty()).then(|| hex_bytes(mutable.salt())),
+                dht_target: hex_key(mutable.target().0),
+                seq: item.seq(),
+            };
+            (TorrentSource::Magnet(magnet), Some(meta))
+        }
+    };
     let destination = if args.adopt_partial {
         Destination::AdoptPartial(output_dir.clone())
     } else {
@@ -66,10 +178,6 @@ pub async fn run(
         }
     };
     let info_hash = torrent.info_hash().to_string();
-    let interactive = !json && !no_progress && io::stderr().is_terminal();
-    let err_paint = crate::cli::Paint::stderr(color);
-    let interrupted = crate::interrupt();
-    tokio::pin!(interrupted);
     let mut cancelled = false;
     loop {
         tokio::select! {
@@ -102,16 +210,22 @@ pub async fn run(
     }
     outcome.require_complete().and(shutdown)?;
     if json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "info_hash": info_hash,
-                "output_dir": output_dir,
-                "verified_bytes": final_progress.wanted_verified_bytes,
-                "wanted_bytes": final_progress.wanted_bytes,
-                "completed": true,
-            })
-        );
+        let mut data = serde_json::json!({
+            "info_hash": info_hash,
+            "output_dir": output_dir,
+            "verified_bytes": final_progress.wanted_verified_bytes,
+            "wanted_bytes": final_progress.wanted_bytes,
+            "completed": true,
+        });
+        if let Some(meta) = resolved_mutable {
+            data["public_key"] = serde_json::json!(meta.public_key);
+            if let Some(salt) = meta.salt {
+                data["salt"] = serde_json::json!(salt);
+            }
+            data["dht_target"] = serde_json::json!(meta.dht_target);
+            data["seq"] = serde_json::json!(meta.seq);
+        }
+        println!("{data}");
     } else {
         let paint = crate::cli::Paint::stdout(color);
         println!(
@@ -129,12 +243,24 @@ pub async fn run(
     Ok(())
 }
 
-async fn load_source(source: &str, allow_local_network: bool) -> io::Result<TorrentSource> {
+async fn load_source(source: &str, allow_local_network: bool) -> io::Result<DownloadInput> {
     if source
         .get(..7)
         .is_some_and(|s| s.eq_ignore_ascii_case("magnet:"))
     {
-        return TorrentSource::from_magnet(source);
+        let limits = magnet::Limits::default();
+        return match Magnet::parse(source, limits) {
+            Ok(magnet) => Ok(DownloadInput::Ready(TorrentSource::Magnet(magnet))),
+            Err(magnet::Error::MissingHash) => match MutableMagnet::parse(source, limits) {
+                Ok(mutable) => Ok(DownloadInput::Mutable(mutable)),
+                Err(magnet::Error::MissingPublicKey) => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    magnet::Error::MissingHash,
+                )),
+                Err(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
+            },
+            Err(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
+        };
     }
     let bytes = if source
         .get(..7)
@@ -162,8 +288,9 @@ async fn load_source(source: &str, allow_local_network: bool) -> io::Result<Torr
         }
         bytes
     };
-    TorrentSource::from_metainfo_bytes(&bytes)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+    let source = TorrentSource::from_metainfo_bytes(&bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    Ok(DownloadInput::Ready(source))
 }
 
 fn phase_label(phase: spill::engine::TorrentPhase) -> &'static str {

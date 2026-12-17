@@ -122,7 +122,10 @@ curl -s http://127.0.0.1:8080/api \
 
 Operations: `add` (magnets, torrent URLs, or base64 metainfo), `get`, `set`,
 `list`, `status`, `files`, `export`, `pause`, `resume`, `recheck`, `reannounce`,
-`add_peers`, `remove`, `health`, `logs`, `set_bandwidth`, `shutdown`. `list` and
+`add_peers`, `remove`, `health`, `logs`, `set_bandwidth`, `subscribe`,
+`subscriptions`, `pause_subscription`, `resume_subscription`,
+`refresh_subscription`, `unsubscribe`, `shutdown`. `subscribe` enforces the same
+`output_dir`/`remote` validation as `add`. `list` and
 `status` accept optional `"summary": true`
 to omit per-peer, tracker, DHT, web-seed, and storage arrays (the web UI polls
 `status` with `"summary": true` and fetches `get` for the focused torrent).

@@ -171,6 +171,12 @@ to look up an execution via `Session::torrent(identity)`.
 `TorrentHandle::info_hash()` returns the admission identity; snapshots contain
 all hashes learned during resolution.
 
+For BEP 46 mutable torrents, `spill::protocol::magnet::MutableMagnet` parses and
+formats `xs=urn:btpk:` links (including optional `s=` hex salts and DHT target
+derivation) and `spill::protocol::magnet::Bep46Payload` encodes and decodes the
+canonical `{ih, n}` DHT item payload for use with `Session::dht_get_mutable` and
+`Session::dht_put_mutable`.
+
 For v2/hybrid details:
 
 - `TorrentDiagnostics` identifies tracker and DHT entries by their `swarm` key;

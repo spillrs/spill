@@ -1,4 +1,5 @@
 //! One user, one Linux and macOS daemon, one current-thread runtime.
+mod bep46;
 mod catalog;
 mod cli;
 mod config;
@@ -490,7 +491,10 @@ async fn serve(
     let actual_listen = supervisor.listen_addr();
     let mut stopping = supervisor.shutdown.subscribe();
     let events = supervisor.events();
-    let control = control::Control(Arc::new(Mutex::new(supervisor)));
+    let supervisor = Arc::new(Mutex::new(supervisor));
+    let coordinator = bep46::Coordinator::new(supervisor.clone());
+    let control = control::Control::new(supervisor.clone(), coordinator.clone());
+    let bep46_task = tokio::spawn(coordinator.clone().run(stopping.clone()));
     let web = if let Some(address) = config.web_listen {
         let listener = tokio::net::TcpListener::bind(address).await.map_err(|e| {
             io::Error::new(e.kind(), format!("cannot bind web_listen {address}: {e}"))
@@ -540,7 +544,7 @@ async fn serve(
     sd_notify("READY=1");
     let result: io::Result<()> = async {
         let mut deadline = update_deadline(
-            control.0.lock().await.reconcile_and_schedule().await,
+            control.supervisor.lock().await.reconcile_and_schedule().await,
             &mut reconcile_failed,
         );
         loop {
@@ -561,7 +565,7 @@ async fn serve(
                 Some(result) = clients.join_next(), if !clients.is_empty() => { if let Err(e) = result { tracing::warn!(error = %e, "control_client_failed"); } }
                 _ = events.notified() => {
                     let result = {
-                        let mut s = control.0.lock().await;
+                        let mut s = control.supervisor.lock().await;
                         if reconcile_failed {
                             s.reconcile_and_schedule().await
                         } else {
@@ -569,10 +573,11 @@ async fn serve(
                         }
                     };
                     deadline = update_deadline(result, &mut reconcile_failed);
+                    coordinator.wake();
                 }
                 _ = sleep => {
                     let result = {
-                        let mut s = control.0.lock().await;
+                        let mut s = control.supervisor.lock().await;
                         if reconcile_failed {
                             s.reconcile_and_schedule().await
                         } else {
@@ -580,9 +585,10 @@ async fn serve(
                         }
                     };
                     deadline = update_deadline(result, &mut reconcile_failed);
+                    coordinator.wake();
                 }
                 _ = dht_tick.tick() => {
-                    control.0.lock().await.save_dht().await;
+                    control.supervisor.lock().await.save_dht().await;
                 }
             }
         }
@@ -591,9 +597,16 @@ async fn serve(
     tracing::info!("daemon_shutdown_requested");
     sd_notify("STOPPING=1");
     drop(listener);
-    let joined = {
-        let mut s = control.0.lock().await;
+    {
+        let s = control.supervisor.lock().await;
         s.shutdown.send_replace(true);
+    }
+    // Join BEP 46 coordinator before Session shutdown so no DHT lookups or DB commits race.
+    if let Err(error) = bep46_task.await {
+        tracing::warn!(%error, "bep46_coordinator_join_failed");
+    }
+    let joined = {
+        let mut s = control.supervisor.lock().await;
         s.joined_shutdown().await
     };
     if let Some(mut watcher) = watcher

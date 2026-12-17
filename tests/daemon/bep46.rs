@@ -1,0 +1,964 @@
+use crate::{
+    common::{BIN, Daemon, DaemonConfig, http},
+    payload::{Temp, seed_metainfo},
+};
+use serde_json::{Value, json};
+use spill::{
+    engine::{
+        Destination, Limits, NetworkOptions, RunPolicy, Session, TorrentOptions, TorrentSource,
+        settings::TorrentSettings,
+    },
+    protocol::{
+        bencode::{self, Node, Value as BValue},
+        compact,
+        dht::{
+            NodeId,
+            krpc::{self, NodeV4},
+            mutable::{BEP44_VALUE_LIMITS, MutableItem, MutableKeypair},
+        },
+        identity::InfoHashV1,
+        magnet::Bep46Payload,
+    },
+};
+use std::{
+    collections::{BTreeMap, HashMap},
+    net::{SocketAddr, SocketAddrV4},
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{net::UdpSocket, process::Command, task::JoinHandle};
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn bbytes(v: &[u8]) -> Node<'_> {
+    Node::new(BValue::Bytes(v))
+}
+
+fn bint(v: i64) -> Node<'static> {
+    Node::new(BValue::Integer(v))
+}
+
+fn bdict<'a>(entries: &[(&'a [u8], Node<'a>)]) -> Node<'a> {
+    Node::new(BValue::Dictionary(
+        entries.iter().cloned().collect::<BTreeMap<_, _>>(),
+    ))
+}
+
+fn krpc_reply(tx: &[u8], fields: &[(&[u8], Node<'_>)]) -> Vec<u8> {
+    bencode::encode(
+        &bdict(&[
+            (b"r", bdict(fields)),
+            (b"t", bbytes(tx)),
+            (b"y", bbytes(b"r")),
+        ]),
+        Default::default(),
+    )
+    .unwrap()
+}
+
+#[derive(Default)]
+struct MockDhtState {
+    items: HashMap<[u8; 20], MutableItem>,
+    peers: HashMap<[u8; 20], Vec<SocketAddrV4>>,
+    puts: HashMap<[u8; 20], usize>,
+}
+
+/// In-process 2-node mock DHT (bootstrap router + BEP 44/BEP 5 storage node) for fast,
+/// deterministic BEP 46 daemon end-to-end tests without rate-limit waits.
+struct MockDht {
+    router_addr: SocketAddr,
+    state: Arc<Mutex<MockDhtState>>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Drop for MockDht {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+impl MockDht {
+    async fn start() -> Self {
+        let store_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let store_addr = store_sock.local_addr().unwrap();
+        let store_v4 = match store_addr {
+            SocketAddr::V4(v4) => v4,
+            _ => unreachable!(),
+        };
+        let store_id = NodeId([0x44; 20]);
+
+        let router_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let router_addr = router_sock.local_addr().unwrap();
+        let router_id = NodeId([0x43; 20]);
+
+        let state = Arc::new(Mutex::new(MockDhtState::default()));
+
+        let referral = NodeV4 {
+            id: store_id,
+            address: store_v4,
+        }
+        .encode()
+        .to_vec();
+        let router_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                let (len, from) = router_sock.recv_from(&mut buf).await.unwrap();
+                let Ok(msg) = krpc::Message::parse(&buf[..len], Default::default(), 64, 100) else {
+                    continue;
+                };
+                if matches!(msg.kind(), krpc::Kind::Query { .. }) {
+                    let wire = krpc_reply(
+                        msg.transaction_id(),
+                        &[(b"id", bbytes(&router_id.0)), (b"nodes", bbytes(&referral))],
+                    );
+                    let _ = router_sock.send_to(&wire, from).await;
+                }
+            }
+        });
+
+        let store_state = state.clone();
+        let store_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                let (len, from) = store_sock.recv_from(&mut buf).await.unwrap();
+                let Ok(msg) = krpc::Message::parse(&buf[..len], Default::default(), 64, 100) else {
+                    continue;
+                };
+                let krpc::Kind::Query { query, .. } = msg.kind() else {
+                    continue;
+                };
+                let wire = match query {
+                    krpc::Query::Ping | krpc::Query::FindNode { .. } => krpc_reply(
+                        msg.transaction_id(),
+                        &[(b"id", bbytes(&store_id.0)), (b"nodes", bbytes(b""))],
+                    ),
+                    krpc::Query::GetPeers { info_hash, .. } => {
+                        let peers = store_state
+                            .lock()
+                            .unwrap()
+                            .peers
+                            .get(&info_hash)
+                            .cloned()
+                            .unwrap_or_default();
+                        let encoded: Vec<[u8; 6]> =
+                            peers.into_iter().map(compact::encode_v4).collect();
+                        let values =
+                            Node::new(BValue::List(encoded.iter().map(|p| bbytes(p)).collect()));
+                        krpc_reply(
+                            msg.transaction_id(),
+                            &[
+                                (b"id", bbytes(&store_id.0)),
+                                (b"nodes", bbytes(b"")),
+                                (b"token", bbytes(b"tok1")),
+                                (b"values", values),
+                            ],
+                        )
+                    }
+                    krpc::Query::AnnouncePeer { .. } => {
+                        krpc_reply(msg.transaction_id(), &[(b"id", bbytes(&store_id.0))])
+                    }
+                    krpc::Query::Get { target, seq, .. } => {
+                        let item = store_state.lock().unwrap().items.get(&target.0).cloned();
+                        match item {
+                            Some(item) if seq.is_some_and(|s| item.seq() <= s) => krpc_reply(
+                                msg.transaction_id(),
+                                &[
+                                    (b"id", bbytes(&store_id.0)),
+                                    (b"nodes", bbytes(b"")),
+                                    (b"seq", bint(item.seq())),
+                                    (b"token", bbytes(b"tok1")),
+                                ],
+                            ),
+                            Some(item) => {
+                                let v_node =
+                                    bencode::decode(item.value(), BEP44_VALUE_LIMITS).unwrap();
+                                krpc_reply(
+                                    msg.transaction_id(),
+                                    &[
+                                        (b"id", bbytes(&store_id.0)),
+                                        (b"k", bbytes(item.public_key())),
+                                        (b"nodes", bbytes(b"")),
+                                        (b"seq", bint(item.seq())),
+                                        (b"sig", bbytes(item.signature())),
+                                        (b"token", bbytes(b"tok1")),
+                                        (b"v", v_node),
+                                    ],
+                                )
+                            }
+                            None => krpc_reply(
+                                msg.transaction_id(),
+                                &[
+                                    (b"id", bbytes(&store_id.0)),
+                                    (b"nodes", bbytes(b"")),
+                                    (b"token", bbytes(b"tok1")),
+                                ],
+                            ),
+                        }
+                    }
+                    krpc::Query::Put {
+                        value,
+                        mutable: Some(m),
+                        ..
+                    } => {
+                        if let Ok(item) = MutableItem::verify_and_new(
+                            m.key,
+                            m.salt.to_vec(),
+                            m.seq,
+                            value.to_vec(),
+                            m.sig,
+                        ) {
+                            let target = item.target().0;
+                            let mut s = store_state.lock().unwrap();
+                            *s.puts.entry(target).or_default() += 1;
+                            if s.items
+                                .get(&target)
+                                .is_none_or(|cur| item.seq() >= cur.seq())
+                            {
+                                s.items.insert(target, item);
+                            }
+                        }
+                        krpc_reply(msg.transaction_id(), &[(b"id", bbytes(&store_id.0))])
+                    }
+                    _ => continue,
+                };
+                let _ = store_sock.send_to(&wire, from).await;
+            }
+        });
+
+        Self {
+            router_addr,
+            state,
+            tasks: vec![router_task, store_task],
+        }
+    }
+
+    fn publish(&self, item: MutableItem) {
+        self.state
+            .lock()
+            .unwrap()
+            .items
+            .insert(item.target().0, item);
+    }
+
+    fn register_peer(&self, info_hash: InfoHashV1, addr: SocketAddr) {
+        let SocketAddr::V4(v4) = addr else {
+            panic!("expected IPv4 peer");
+        };
+        self.state
+            .lock()
+            .unwrap()
+            .peers
+            .entry(*info_hash.as_bytes())
+            .or_default()
+            .push(v4);
+    }
+
+    fn put_count(&self, target: &[u8; 20]) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .puts
+            .get(target)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+struct SeedFixture {
+    _root: Temp,
+    session: Session,
+    info_hash: InfoHashV1,
+    metainfo: Vec<u8>,
+}
+
+impl SeedFixture {
+    async fn start(name: &str, data: &[u8]) -> Self {
+        let root = Temp::new();
+        std::fs::write(root.0.join(name), data).unwrap();
+        let metainfo = seed_metainfo(name, data, None);
+        let parsed = spill::engine::parse_owned(&metainfo).unwrap();
+        let info_hash = parsed.info_hash().v1().unwrap();
+        let session = Session::bind(
+            NetworkOptions {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                allow_local_network: true,
+                utp: false,
+                ..Default::default()
+            },
+            Limits::default(),
+        )
+        .await
+        .unwrap();
+        let mut opts = TorrentOptions::new(
+            TorrentSource::Metainfo(parsed),
+            Destination::Adopt(root.0.clone()),
+        );
+        opts.run = RunPolicy::Persistent;
+        opts.settings = TorrentSettings {
+            trackers: false,
+            dht: false,
+            pex: false,
+            web_seeds: false,
+            ..Default::default()
+        };
+        let handle = session.admit(opts).unwrap();
+        handle.wait_complete().await.unwrap();
+        Self {
+            _root: root,
+            session,
+            info_hash,
+            metainfo,
+        }
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.session.local_addr()
+    }
+
+    async fn shutdown(self) {
+        self.session.shutdown().await.unwrap();
+    }
+}
+
+fn sign_bep46(
+    kp: &MutableKeypair,
+    salt: &[u8],
+    seq: i64,
+    ih: InfoHashV1,
+    name: Option<&str>,
+) -> MutableItem {
+    let payload = Bep46Payload {
+        info_hash: ih,
+        name: name.map(|n| n.as_bytes().to_vec()),
+    };
+    kp.sign(salt, seq, &payload.encode().unwrap()).unwrap()
+}
+
+async fn run_cli(args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(BIN).args(args).output().await.unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+async fn wait_subscription(daemon: &Daemon, target: &str, pred: impl Fn(&Value) -> bool) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let list = daemon.call(json!({"op":"subscriptions"})).await;
+            if let Some(sub) = list["subscriptions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["target"] == target)
+                && pred(sub)
+            {
+                return sub.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("waiting for subscription state")
+}
+
+async fn wait_torrent_removed(daemon: &Daemon, id: &str) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let reply = daemon.raw(json!({"op":"get","id":id})).await;
+            if reply["code"] == 3 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("waiting for torrent removal");
+}
+
+#[tokio::test]
+async fn offline_inspect_and_add_semantics_for_bep46_magnets() {
+    let kp = MutableKeypair::from_seed([0x11; 32]);
+    let pk_hex = hex(&kp.public_key());
+    let salt = b"foobar";
+    let salt_hex = hex(salt);
+
+    // Unsalted mutable magnet.
+    let unsalted = format!("magnet:?xs=urn:btpk:{pk_hex}&dn=My+Feed");
+    let (code, stdout, stderr) = run_cli(&["--json", "inspect", &unsalted]).await;
+    assert_eq!(code, 0, "{stderr}");
+    let doc: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["kind"], "mutable_magnet");
+    assert_eq!(doc["public_key"], pk_hex);
+    assert!(doc.get("salt").is_none());
+    assert_eq!(
+        doc["dht_target"],
+        hex(&spill::protocol::dht::mutable::mutable_target(&kp.public_key(), b"").0)
+    );
+    assert_eq!(doc["name"], "My Feed");
+
+    // Salted mutable magnet.
+    let salted = format!("magnet:?xs=urn:btpk:{pk_hex}&s={salt_hex}");
+    let (code, stdout, stderr) = run_cli(&["--json", "inspect", &salted]).await;
+    assert_eq!(code, 0, "{stderr}");
+    let doc: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["kind"], "mutable_magnet");
+    assert_eq!(doc["public_key"], pk_hex);
+    assert_eq!(doc["salt"], salt_hex);
+    assert_eq!(
+        doc["dht_target"],
+        hex(&spill::protocol::dht::mutable::mutable_target(&kp.public_key(), salt).0)
+    );
+
+    // Combined xt + xs=urn:btpk: preserves kind: "magnet" and attaches mutable fields.
+    let combined = format!(
+        "magnet:?xt=urn:btih:0123456789012345678901234567890123456789&xs=urn:btpk:{pk_hex}&s={salt_hex}"
+    );
+    let (code, stdout, stderr) = run_cli(&["--json", "inspect", &combined]).await;
+    assert_eq!(code, 0, "{stderr}");
+    let doc: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["kind"], "magnet");
+    assert_eq!(doc["info_hash"], "0123456789012345678901234567890123456789");
+    assert_eq!(doc["public_key"], pk_hex);
+    assert_eq!(doc["salt"], salt_hex);
+    assert_eq!(
+        doc["dht_target"],
+        hex(&spill::protocol::dht::mutable::mutable_target(&kp.public_key(), salt).0)
+    );
+
+    // `spill add` rejects btpk-only magnet with code 2 pointing to `spill subscribe`.
+    let root = Temp::new();
+    let mut daemon = Daemon::start(&root.0, DaemonConfig::default()).await;
+    let reply = daemon.raw(json!({"op":"add","magnet":salted})).await;
+    assert_eq!(reply["code"], 2, "{reply}");
+    assert!(
+        reply["error"].as_str().unwrap().contains("spill subscribe"),
+        "{reply}"
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn standalone_download_resolves_salted_bep46_feed_via_dht_bootstrap() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let dht = MockDht::start().await;
+        let seed = SeedFixture::start("payload.txt", b"hello from salted bep46 feed!").await;
+        dht.register_peer(seed.info_hash, seed.addr());
+
+        let kp = MutableKeypair::from_seed([0x22; 32]);
+        let salt = b"alpha";
+        let item = sign_bep46(&kp, salt, 3, seed.info_hash, Some("Alpha Release"));
+        dht.publish(item.clone());
+
+        let uri = format!(
+            "magnet:?xs=urn:btpk:{}&s={}",
+            hex(&kp.public_key()),
+            hex(salt)
+        );
+        let out_dir = Temp::new();
+        let router = dht.router_addr.to_string();
+        let out_str = out_dir.0.to_str().unwrap();
+        let (code, stdout, stderr) = run_cli(&[
+            "--json",
+            "download",
+            "--allow-local-network",
+            "--no-port-mapping",
+            "--dht-bootstrap",
+            &router,
+            "--output",
+            out_str,
+            &uri,
+        ])
+        .await;
+        assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+        let doc: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(doc["completed"], true);
+        assert_eq!(doc["info_hash"], seed.info_hash.to_string());
+        assert_eq!(doc["public_key"], hex(&kp.public_key()));
+        assert_eq!(doc["salt"], hex(salt));
+        assert_eq!(doc["dht_target"], hex(&item.target().0));
+        assert_eq!(doc["seq"], 3);
+        assert_eq!(
+            std::fs::read(out_dir.0.join("payload.txt")).unwrap(),
+            b"hello from salted bep46 feed!"
+        );
+
+        seed.shutdown().await;
+    })
+    .await
+    .expect("standalone BEP 46 download");
+}
+
+#[tokio::test]
+async fn subscription_lifecycle_salted_dirs_reannounce_ownership_and_restart() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let dht = MockDht::start().await;
+        // Two versions sharing the exact same payload filename ("release.txt") to verify isolated version dirs.
+        let seed_v1 = SeedFixture::start("release.txt", b"version-1-contents").await;
+        let seed_v2 = SeedFixture::start("release.txt", b"version-2-contents").await;
+        dht.register_peer(seed_v1.info_hash, seed_v1.addr());
+        dht.register_peer(seed_v2.info_hash, seed_v2.addr());
+
+        let kp = MutableKeypair::from_seed([0x33; 32]);
+        let pk_hex = hex(&kp.public_key());
+        let salt_a = b"feed-a";
+        let salt_b = b"feed-b";
+
+        let item_a1 = sign_bep46(&kp, salt_a, 1, seed_v1.info_hash, Some("Feed A v1"));
+        let item_b1 = sign_bep46(&kp, salt_b, 1, seed_v2.info_hash, Some("Feed B v1"));
+        dht.publish(item_a1.clone());
+        dht.publish(item_b1.clone());
+        let target_a = hex(&item_a1.target().0);
+        let target_b = hex(&item_b1.target().0);
+
+        let root = Temp::new();
+        let web_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web_addr = web_listener.local_addr().unwrap();
+        drop(web_listener);
+        let config = DaemonConfig {
+            dht: true,
+            dht_bootstrap: vec![dht.router_addr.to_string()],
+            active_downloads: 4,
+            active_seeds: 4,
+            web_listen: Some(web_addr),
+            ..DaemonConfig::default()
+        };
+        let mut daemon = Daemon::start(&root.0, config).await;
+
+        // Subscribe to two salted feeds sharing one pubkey: Feed A active (keep), Feed B paused.
+        let uri_a = format!("magnet:?xs=urn:btpk:{pk_hex}&s={}", hex(salt_a));
+        let uri_b = format!("magnet:?xs=urn:btpk:{pk_hex}&s={}", hex(salt_b));
+        let sub_a = daemon
+            .call(json!({
+                "op": "subscribe",
+                "uri": uri_a,
+                "retention": "keep",
+                "poll_interval_secs": 1800,
+            }))
+            .await;
+        assert_eq!(sub_a["target"], target_a);
+        assert_eq!(sub_a["salt"], hex(salt_a));
+        assert_eq!(sub_a["paused"], false);
+
+        let sub_b = daemon
+            .call(json!({
+                "op": "subscribe",
+                "uri": uri_b,
+                "paused": true,
+            }))
+            .await;
+        assert_eq!(sub_b["target"], target_b);
+        assert_eq!(sub_b["paused"], true);
+        assert!(sub_b["last_checked_at"].is_null());
+
+        // Ambiguous pubkey lookup rejected when two salted feeds share a pubkey.
+        let ambig = daemon
+            .raw(json!({"op":"pause_subscription","id":pk_hex}))
+            .await;
+        assert_eq!(ambig["code"], 2, "{ambig}");
+
+        // Wait for Feed A to resolve, complete download, AND reannounce to mock DHT!
+        let sub_a = wait_subscription(&daemon, &target_a, |s| {
+            s["seq"] == 1 && s["last_reannounced_at"].is_number()
+        })
+        .await;
+        assert_eq!(sub_a["current_torrent_id"], seed_v1.info_hash.to_string());
+        assert_eq!(sub_a["current_torrent_owned"], true);
+        assert!(dht.put_count(&item_a1.target().0) >= 1);
+        daemon
+            .state(&seed_v1.info_hash.to_string(), "seeding")
+            .await;
+
+        // Feed B stayed paused without polling until explicit refresh-subscription bypasses paused.
+        let subs = daemon.call(json!({"op":"subscriptions"})).await;
+        let b_now = subs["subscriptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["target"] == target_b)
+            .unwrap();
+        assert!(b_now["last_checked_at"].is_null());
+
+        let b_refreshed = daemon
+            .call(json!({"op":"refresh_subscription","id":&target_b[..12]}))
+            .await;
+        assert_eq!(b_refreshed["seq"], 1);
+        assert_eq!(
+            b_refreshed["current_torrent_id"],
+            seed_v2.info_hash.to_string()
+        );
+        daemon
+            .state(&seed_v2.info_hash.to_string(), "seeding")
+            .await;
+
+        // Verify isolated version directories kept both "release.txt" files distinct without collision.
+        let v1_dir = Path::new(
+            daemon
+                .call(json!({"op":"get","id":seed_v1.info_hash.to_string()}))
+                .await["output_dir"]
+                .as_str()
+                .unwrap(),
+        )
+        .to_path_buf();
+        let v2_dir = Path::new(
+            daemon
+                .call(json!({"op":"get","id":seed_v2.info_hash.to_string()}))
+                .await["output_dir"]
+                .as_str()
+                .unwrap(),
+        )
+        .to_path_buf();
+        assert_ne!(v1_dir, v2_dir);
+        assert_eq!(
+            std::fs::read(v1_dir.join("release.txt")).unwrap(),
+            b"version-1-contents"
+        );
+        assert_eq!(
+            std::fs::read(v2_dir.join("release.txt")).unwrap(),
+            b"version-2-contents"
+        );
+
+        // Same-infohash update (seq 1 -> 2, same ih, new name) preserves ownership and schedules no retirement.
+        let item_a2 = sign_bep46(&kp, salt_a, 2, seed_v1.info_hash, Some("Feed A Renamed"));
+        dht.publish(item_a2);
+        let sub_a2 = daemon
+            .call(json!({"op":"refresh_subscription","id":target_a}))
+            .await;
+        assert_eq!(sub_a2["seq"], 2);
+        assert_eq!(sub_a2["name"], "Feed A Renamed");
+        assert_eq!(sub_a2["current_torrent_id"], seed_v1.info_hash.to_string());
+        assert_eq!(sub_a2["current_torrent_owned"], true);
+
+        // Pause / resume controls.
+        let paused_a = daemon
+            .call(json!({"op":"pause_subscription","id":target_a}))
+            .await;
+        assert_eq!(paused_a["paused"], true);
+        let resumed_a = daemon
+            .call(json!({"op":"resume_subscription","id":target_a}))
+            .await;
+        assert_eq!(resumed_a["paused"], false);
+
+        // Restart persistence & catalog export/restore validation for schema v6.
+        let snap_path = root.0.join("catalog-v6.sqlite");
+        daemon
+            .call(json!({"op":"export_catalog","path":snap_path}))
+            .await;
+        daemon.stop().await;
+
+        let restore_dir = Temp::new();
+        let (code, _, stderr) = run_cli(&[
+            "restore-catalog",
+            snap_path.to_str().unwrap(),
+            "--state-dir",
+            restore_dir.0.to_str().unwrap(),
+        ])
+        .await;
+        assert_eq!(code, 0, "{stderr}");
+
+        let mut daemon = Daemon::start_config(&root.0).await;
+        let subs = daemon.call(json!({"op":"subscriptions"})).await;
+        let restored_a = subs["subscriptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["target"] == target_a)
+            .unwrap();
+        assert_eq!(restored_a["seq"], 2);
+        assert_eq!(restored_a["current_torrent_owned"], true);
+        assert_eq!(
+            restored_a["current_torrent_id"],
+            seed_v1.info_hash.to_string()
+        );
+
+        // HTTP /api exposes subscription ops behind token auth and enforces add's output_dir/remote rules.
+        let page = http(web_addr, "GET", "/", None, b"").await;
+        assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+        let token = page
+            .split("const token='")
+            .nth(1)
+            .unwrap()
+            .split('\'')
+            .next()
+            .unwrap()
+            .to_owned();
+        let http_api = |body: Value| {
+            let token = token.clone();
+            async move {
+                let raw = http(
+                    web_addr,
+                    "POST",
+                    "/api",
+                    Some(&token),
+                    &serde_json::to_vec(&body).unwrap(),
+                )
+                .await;
+                let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+                serde_json::from_str::<Value>(body).unwrap()
+            }
+        };
+        let listed = http_api(json!({"op":"subscriptions"})).await;
+        assert_eq!(listed["code"], 0, "{listed}");
+        assert_eq!(listed["data"]["subscriptions"].as_array().unwrap().len(), 2);
+        let rel = http_api(json!({"op":"subscribe","uri":uri_a,"output_dir":"relative/dir"})).await;
+        assert_eq!(rel["code"], 2, "{rel}");
+        let both =
+            http_api(json!({"op":"subscribe","uri":uri_a,"remote":true,"output_dir":"/tmp/x"}))
+                .await;
+        assert_eq!(both["code"], 2, "{both}");
+
+        daemon.stop().await;
+        seed_v1.shutdown().await;
+        seed_v2.shutdown().await;
+    })
+    .await
+    .expect("subscription lifecycle, salted dirs, reannouncement, and restart");
+}
+
+#[tokio::test]
+async fn subscription_retirements_rollback_manual_readd_cancellation_and_chaining() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let dht = MockDht::start().await;
+        let seed1 = SeedFixture::start("data.bin", b"payload-one").await;
+        let seed2 = SeedFixture::start("data.bin", b"payload-two").await;
+        let seed3 = SeedFixture::start("data.bin", b"payload-three").await;
+        // Register peers for seed1 and seed3; intentionally leave seed2 unseeded so its
+        // completion/metadata gate stays unmet while pending retirement!
+        dht.register_peer(seed1.info_hash, seed1.addr());
+        dht.register_peer(seed3.info_hash, seed3.addr());
+
+        let kp = MutableKeypair::from_seed([0x44; 32]);
+        let pk_hex = hex(&kp.public_key());
+        let uri = format!("magnet:?xs=urn:btpk:{pk_hex}");
+
+        let item1 = sign_bep46(&kp, b"", 1, seed1.info_hash, Some("v1"));
+        dht.publish(item1.clone());
+        let target = hex(&item1.target().0);
+
+        let root = Temp::new();
+        let mut daemon = Daemon::start(
+            &root.0,
+            DaemonConfig {
+                dht: true,
+                dht_bootstrap: vec![dht.router_addr.to_string()],
+                active_downloads: 4,
+                active_seeds: 4,
+                ..DaemonConfig::default()
+            },
+        )
+        .await;
+
+        daemon
+            .call(json!({
+                "op": "subscribe",
+                "uri": uri,
+                "retention": "delete_payload",
+            }))
+            .await;
+        wait_subscription(&daemon, &target, |s| s["seq"] == 1).await;
+        daemon.state(&seed1.info_hash.to_string(), "seeding").await;
+        let v1_dir = Path::new(
+            daemon
+                .call(json!({"op":"get","id":seed1.info_hash.to_string()}))
+                .await["output_dir"]
+                .as_str()
+                .unwrap(),
+        )
+        .to_path_buf();
+        assert!(v1_dir.join("data.bin").exists());
+
+        // 1. Update to unseeded seed2 (schedules retirement of seed1 gated on seed2 completion),
+        //    then rollback to seed1 (seq 3): cancels pending retirement, preserving ownership!
+        dht.publish(sign_bep46(&kp, b"", 2, seed2.info_hash, Some("v2")));
+        daemon
+            .call(json!({"op":"refresh_subscription","id":target}))
+            .await;
+        assert_eq!(
+            daemon
+                .raw(json!({"op":"get","id":seed1.info_hash.to_string()}))
+                .await["code"],
+            0
+        );
+        dht.publish(sign_bep46(&kp, b"", 3, seed1.info_hash, Some("v1-back")));
+        let rolled = daemon
+            .call(json!({"op":"refresh_subscription","id":target}))
+            .await;
+        assert_eq!(rolled["seq"], 3);
+        assert_eq!(rolled["current_torrent_id"], seed1.info_hash.to_string());
+        assert_eq!(rolled["current_torrent_owned"], true);
+
+        // Rolling back to already-complete seed1 automatically retires superseded unseeded seed2.
+        wait_torrent_removed(&daemon, &seed2.info_hash.to_string()).await;
+        assert_eq!(
+            daemon
+                .raw(json!({"op":"get","id":seed1.info_hash.to_string()}))
+                .await["code"],
+            0
+        );
+
+        // 2. Deleting a replacement torrent cancels pending retirement rather than falsely firing it!
+        dht.publish(sign_bep46(&kp, b"", 4, seed2.info_hash, Some("v2-again")));
+        daemon
+            .call(json!({"op":"refresh_subscription","id":target}))
+            .await;
+        daemon
+            .call(json!({"op":"remove","id":seed2.info_hash.to_string()}))
+            .await;
+        // seed1 must still exist untouched!
+        assert_eq!(
+            daemon
+                .raw(json!({"op":"get","id":seed1.info_hash.to_string()}))
+                .await["code"],
+            0
+        );
+
+        // 3. Chained updates during pending retirement: seed1 -> seed2 (unseeded) -> seed3 (seeded).
+        //    Re-link seed1 as owned first via a fresh salted feed so we test clean chaining from owned seed1.
+        let salt_chain = b"chain";
+        let chain_uri = format!("magnet:?xs=urn:btpk:{pk_hex}&s={}", hex(salt_chain));
+        // Remove seed1 first so the chain feed owns it fresh in its own version dir.
+        daemon
+            .call(json!({"op":"remove","id":seed1.info_hash.to_string(),"delete_payload":true}))
+            .await;
+        assert!(!v1_dir.exists(), "empty version dir should be cleaned up");
+
+        let c1 = sign_bep46(&kp, salt_chain, 1, seed1.info_hash, Some("c1"));
+        dht.publish(c1.clone());
+        let chain_target = hex(&c1.target().0);
+        daemon
+            .call(json!({
+                "op": "subscribe",
+                "uri": chain_uri,
+                "retention": "delete_payload",
+            }))
+            .await;
+        wait_subscription(&daemon, &chain_target, |s| s["seq"] == 1).await;
+        daemon.state(&seed1.info_hash.to_string(), "seeding").await;
+        let chain_v1_dir = Path::new(
+            daemon
+                .call(json!({"op":"get","id":seed1.info_hash.to_string()}))
+                .await["output_dir"]
+                .as_str()
+                .unwrap(),
+        )
+        .to_path_buf();
+
+        // Advance chain feed to unseeded seed2 (schedules retirement of seed1 gated on seed2).
+        dht.publish(sign_bep46(&kp, salt_chain, 2, seed2.info_hash, Some("c2")));
+        daemon
+            .call(json!({"op":"refresh_subscription","id":chain_target}))
+            .await;
+        // Advance chain feed to seeded seed3: re-targets seed1's retirement to seed3!
+        dht.publish(sign_bep46(&kp, salt_chain, 3, seed3.info_hash, Some("c3")));
+        daemon
+            .call(json!({"op":"refresh_subscription","id":chain_target}))
+            .await;
+        daemon.state(&seed3.info_hash.to_string(), "seeding").await;
+        // Once seed3 completes, BOTH seed1 and seed2 retire automatically and seed1's payload/dir vanish!
+        wait_torrent_removed(&daemon, &seed1.info_hash.to_string()).await;
+        wait_torrent_removed(&daemon, &seed2.info_hash.to_string()).await;
+        assert!(!chain_v1_dir.join("data.bin").exists());
+        assert!(!chain_v1_dir.exists());
+
+        // 4. Manual removal + independent re-addition into another dir must NEVER inherit ownership
+        //    or be accidentally deleted on subsequent feed updates or unsubscribe!
+        let user_dir = Temp::new();
+        std::fs::write(user_dir.0.join("data.bin"), b"payload-three").unwrap();
+        // Manually remove seed3 from daemon (clears chain feed's current_torrent_id & ownership).
+        daemon
+            .call(json!({"op":"remove","id":seed3.info_hash.to_string(),"delete_payload":true}))
+            .await;
+        // Independently re-add seed3 into user_dir!
+        let readded_id = daemon.add(&seed3.metainfo, Some(&user_dir.0)).await;
+        assert_eq!(readded_id, seed3.info_hash.to_string());
+        daemon.state(&readded_id, "seeding").await;
+
+        // Feed publishes seq 4 pointing back to seed3 -> links with current_torrent_owned = false.
+        dht.publish(sign_bep46(&kp, salt_chain, 4, seed3.info_hash, Some("c4")));
+        let sub4 = daemon
+            .call(json!({"op":"refresh_subscription","id":chain_target}))
+            .await;
+        assert_eq!(sub4["current_torrent_id"], readded_id);
+        assert_eq!(sub4["current_torrent_owned"], false);
+
+        // Unsubscribe --remove-torrent must REFUSE for an unowned torrent (code 2).
+        let refused = daemon
+            .raw(json!({"op":"unsubscribe","id":chain_target,"remove_torrent":true}))
+            .await;
+        assert_eq!(refused["code"], 2, "{refused}");
+
+        // Feed advances to seq 5 (seed1) -> independent seed3 in user_dir is NEVER retired or deleted!
+        dht.publish(sign_bep46(&kp, salt_chain, 5, seed1.info_hash, Some("c5")));
+        daemon
+            .call(json!({"op":"refresh_subscription","id":chain_target}))
+            .await;
+        daemon.state(&seed1.info_hash.to_string(), "seeding").await;
+        assert_eq!(
+            daemon.raw(json!({"op":"get","id":readded_id})).await["code"],
+            0
+        );
+        assert_eq!(
+            std::fs::read(user_dir.0.join("data.bin")).unwrap(),
+            b"payload-three"
+        );
+
+        // Unsubscribe --delete-payload succeeds on owned seed1 and cleans up cleanly.
+        let unsub = daemon
+            .call(json!({"op":"unsubscribe","id":chain_target,"delete_payload":true}))
+            .await;
+        assert_eq!(unsub["removed_torrent"], seed1.info_hash.to_string());
+        assert_eq!(unsub["deleted_payload"], true);
+        wait_torrent_removed(&daemon, &seed1.info_hash.to_string()).await;
+
+        daemon.stop().await;
+        seed1.shutdown().await;
+        seed2.shutdown().await;
+        seed3.shutdown().await;
+    })
+    .await
+    .expect("subscription retirements, rollback, manual re-add, and chaining");
+}
+
+#[tokio::test]
+async fn subscription_reports_not_connected_on_offline_dht() {
+    let kp = MutableKeypair::from_seed([0x55; 32]);
+    let uri = format!("magnet:?xs=urn:btpk:{}", hex(&kp.public_key()));
+    let root = Temp::new();
+    let mut daemon = Daemon::start(
+        &root.0,
+        DaemonConfig {
+            dht: true,
+            dht_bootstrap: Vec::new(),
+            ..DaemonConfig::default()
+        },
+    )
+    .await;
+
+    let sub = daemon
+        .call(json!({"op":"subscribe","uri":uri,"paused":true}))
+        .await;
+    let target = sub["target"].as_str().unwrap().to_owned();
+
+    // Explicit refresh-subscription returns code 4 (Unavailable) and records last_error.
+    let reply = daemon
+        .raw(json!({"op":"refresh_subscription","id":target}))
+        .await;
+    assert_eq!(reply["code"], 4, "{reply}");
+
+    let subs = daemon.call(json!({"op":"subscriptions"})).await;
+    let entry = subs["subscriptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["target"] == target)
+        .unwrap();
+    assert!(entry["last_error"].is_string(), "{entry}");
+
+    daemon.stop().await;
+}

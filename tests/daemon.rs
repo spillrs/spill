@@ -10,6 +10,8 @@ mod v2_peer;
 
 #[path = "daemon/accounting.rs"]
 mod accounting;
+#[path = "daemon/bep46.rs"]
+mod bep46;
 #[path = "daemon/cli.rs"]
 mod cli;
 #[path = "daemon/config.rs"]

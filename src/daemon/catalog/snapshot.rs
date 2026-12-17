@@ -89,6 +89,16 @@ pub(crate) fn restore(input: &Path, directory: &Path) -> io::Result<()> {
         db.prepare("SELECT temporary_root FROM remote_piece LIMIT 0")
             .map_err(io::Error::other)?;
     }
+    if version >= 6 {
+        db.prepare(
+            "SELECT target,pubkey,salt,current_torrent_id,current_torrent_owned FROM subscriptions LIMIT 0",
+        )
+        .map_err(io::Error::other)?;
+        db.prepare(
+            "SELECT torrent_id,subscription_target,replacement_torrent_id,action FROM subscription_retirements LIMIT 0",
+        )
+        .map_err(io::Error::other)?;
+    }
     match fs::DirBuilder::new().mode(0o700).create(directory) {
         Ok(()) => (),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),

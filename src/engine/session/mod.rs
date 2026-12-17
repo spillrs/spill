@@ -5,7 +5,6 @@
 //! [`Session::shutdown`] stops and joins owned work.
 //! Unlike [`super::download`], default reusable sessions do not enable DHT.
 pub mod dht;
-pub use self::dht::DhtPutReport;
 pub(in crate::engine) mod dial;
 pub(in crate::engine) mod incoming;
 mod listener;

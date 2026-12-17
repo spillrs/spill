@@ -4,8 +4,6 @@ pub mod krpc;
 pub mod mutable;
 mod security;
 
-pub use mutable::{MutableItem, MutableKeypair};
-
 /// A DHT node identity, distinct from a torrent's v1 info hash. All bit patterns
 /// are structurally valid; this is not proof of node ownership or reachability.
 #[derive(
@@ -122,8 +120,16 @@ impl OwnedQuery {
                 mutable,
                 token,
             } => {
+                if value.len() > mutable::MAX_VALUE_BYTES {
+                    return Err(krpc::Error::InvalidField("v"));
+                }
                 let value_node = bencode::decode(value, mutable::BEP44_VALUE_LIMITS)
                     .map_err(|_| krpc::Error::InvalidField("v"))?;
+                let canonical = bencode::encode(&value_node, mutable::BEP44_VALUE_LIMITS)
+                    .map_err(|_| krpc::Error::InvalidField("v"))?;
+                if canonical.as_slice() != value.as_slice() {
+                    return Err(krpc::Error::InvalidField("v"));
+                }
                 arguments.insert(b"token", bytes(token));
                 arguments.insert(b"v", value_node);
                 if let Some(m) = mutable {

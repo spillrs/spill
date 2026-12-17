@@ -134,14 +134,7 @@ fn validate_mutable_parts(
 
 /// Ed25519 signing keypair for BEP 44 mutable DHT items.
 pub struct MutableKeypair {
-    seed: [u8; 32],
     keypair: Ed25519KeyPair,
-}
-
-impl Clone for MutableKeypair {
-    fn clone(&self) -> Self {
-        Self::from_seed(self.seed)
-    }
 }
 
 impl fmt::Debug for MutableKeypair {
@@ -155,11 +148,7 @@ impl fmt::Debug for MutableKeypair {
 impl MutableKeypair {
     pub fn from_seed(seed: [u8; 32]) -> Self {
         let keypair = Ed25519KeyPair::from_seed_unchecked(&seed).expect("32-byte Ed25519 seed");
-        Self { seed, keypair }
-    }
-
-    pub fn seed(&self) -> &[u8; 32] {
-        &self.seed
+        Self { keypair }
     }
 
     pub fn public_key(&self) -> [u8; PUBLIC_KEY_LEN] {

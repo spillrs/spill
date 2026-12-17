@@ -31,33 +31,192 @@ pub(in crate::engine) struct Lookup {
     pub(in crate::engine) queried: usize,
     pub(in crate::engine) announced: usize,
 }
-struct Candidate {
+struct Candidate<T> {
     node: Contact,
     verified: bool,
     token: Option<Vec<u8>>,
+    state: T,
 }
-struct MutableEntry {
-    node: Contact,
-    verified: bool,
-    token: Option<Vec<u8>>,
-    observed: Option<MutableItem>,
-}
-struct MutableCandidate {
+struct WriteCandidate<T> {
     node: Contact,
     token: Vec<u8>,
-    observed: Option<MutableItem>,
+    state: T,
+}
+struct Traversal<T> {
+    handle: Handle,
+    ipv6: bool,
+    target: NodeId,
+    require_token: bool,
+    closest: Vec<Candidate<T>>,
+    asked: HashSet<SocketAddr>,
+    responded_nodes: HashMap<SocketAddr, NodeId>,
+    active: Requests,
+    responded: usize,
+}
+impl<T: Default> Traversal<T> {
+    fn new(
+        handle: Handle,
+        ipv6: bool,
+        target: NodeId,
+        seeds: Vec<Contact>,
+        require_token: bool,
+    ) -> Self {
+        let closest = seeds
+            .into_iter()
+            .filter(|node| node.address != handle.address)
+            .take(handle.lookup_queries)
+            .map(|node| Candidate {
+                node,
+                verified: true,
+                token: None,
+                state: T::default(),
+            })
+            .collect();
+        Self {
+            handle,
+            ipv6,
+            target,
+            require_token,
+            closest,
+            asked: HashSet::new(),
+            responded_nodes: HashMap::new(),
+            active: Requests::default(),
+            responded: 0,
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.closest.is_empty()
+    }
+    fn is_self(&self, address: SocketAddr, id: NodeId) -> bool {
+        id == self.handle.id(self.ipv6) || address == self.handle.address
+    }
+    fn fill(&mut self, mut make_query: impl FnMut() -> Query) {
+        // Announcing and putting need K compliant token issuers, not merely K replies.
+        // Failed referrals never erase fallbacks.
+        let mut live: Vec<_> = self.responded_nodes.values().copied().collect();
+        live.sort_unstable_by_key(|id| routing::distance(*id, self.target));
+        let cutoff = live
+            .get(K - 1)
+            .map(|id| routing::distance(*id, self.target));
+        let own_id = self.handle.id(self.ipv6);
+        while self.active.can_start() && self.asked.len() < self.handle.lookup_queries {
+            let Some(node) = self.closest.iter().map(|c| c.node).find(|n| {
+                !self.asked.contains(&n.address)
+                    && n.id != own_id
+                    && n.address != self.handle.address
+                    && cutoff.is_none_or(|cutoff| routing::distance(n.id, self.target) < cutoff)
+            }) else {
+                break;
+            };
+            self.asked.insert(node.address);
+            self.active
+                .push(self.handle.clone(), node.address, make_query());
+        }
+    }
+    fn failed(&mut self, address: SocketAddr) {
+        self.closest.retain(|c| c.node.address != address);
+    }
+    fn record_reply(
+        &mut self,
+        address: SocketAddr,
+        reply_id: NodeId,
+        token: Option<Vec<u8>>,
+        nodes: Vec<Contact>,
+        admit: bool,
+        state: T,
+    ) {
+        if self.is_self(address, reply_id) {
+            self.closest.retain(|c| c.node.address != address);
+            return;
+        }
+        self.responded += 1;
+        self.closest.retain(|c| c.node.address != address);
+        if admit {
+            let valid_id = reply_id.valid_for(address.ip());
+            if valid_id && (!self.require_token || token.is_some()) {
+                self.responded_nodes.insert(address, reply_id);
+            }
+            self.closest.push(Candidate {
+                node: Contact {
+                    id: reply_id,
+                    address,
+                },
+                verified: true,
+                token: token.filter(|_| valid_id),
+                state,
+            });
+        }
+        let own_id = self.handle.id(self.ipv6);
+        for contact in nodes {
+            if contact.address.is_ipv6() == self.ipv6
+                && contact.id != own_id
+                && contact.address != self.handle.address
+                && !self
+                    .closest
+                    .iter()
+                    .any(|c| c.node.id == contact.id || c.node.address == contact.address)
+            {
+                self.closest.push(Candidate {
+                    node: contact,
+                    verified: false,
+                    token: None,
+                    state: T::default(),
+                });
+            }
+        }
+        self.closest
+            .sort_unstable_by_key(|c| routing::distance(c.node.id, self.target));
+        // Bound referrals independently of the K-node result set.
+        // Never evict verified fallbacks or queried/in-flight entries.
+        let mut unasked = 0;
+        let asked = &self.asked;
+        let limit = self.handle.lookup_queries;
+        self.closest.retain(|c| {
+            if c.verified || asked.contains(&c.node.address) {
+                return true;
+            }
+            unasked += 1;
+            unasked <= limit
+        });
+    }
+    fn into_write_candidates(self) -> Vec<WriteCandidate<T>> {
+        self.closest
+            .into_iter()
+            .filter_map(|c| {
+                Some(WriteCandidate {
+                    node: c.node,
+                    token: c.token?,
+                    state: c.state,
+                })
+            })
+            .take(K)
+            .collect()
+    }
 }
 struct FamilyMutable {
     best: Option<MutableItem>,
     highest_conflict: Option<MutableItem>,
     queried: usize,
-    candidates: Vec<MutableCandidate>,
+    candidates: Vec<WriteCandidate<Option<MutableItem>>>,
 }
 pub(in crate::engine) struct MutableLookup {
     pub(in crate::engine) item: Option<MutableItem>,
     highest_conflict: Option<MutableItem>,
     pub(in crate::engine) queried: usize,
-    candidates: [Vec<MutableCandidate>; 2],
+    candidates: [Vec<WriteCandidate<Option<MutableItem>>>; 2],
+}
+enum MutableReply {
+    Empty,
+    Verified(MutableItem),
+    Unchanged,
+    Invalid,
+}
+fn join_task<T>(result: Result<T, tokio::task::JoinError>) -> io::Result<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(error) => Err(io::Error::other(error)),
+    }
 }
 fn remote_error_code(error: &io::Error) -> Option<i64> {
     error
@@ -213,17 +372,8 @@ impl Handle {
         peer_stream: Option<tokio::sync::mpsc::Sender<SocketAddr>>,
     ) -> io::Result<Lookup> {
         let target = NodeId(hash);
-        let mut closest: Vec<_> = self
-            .closest(ipv6, target)
-            .await?
-            .into_iter()
-            .take(self.lookup_queries)
-            .map(|node| Candidate {
-                node,
-                verified: true,
-                token: None,
-            })
-            .collect();
+        let seeds = self.closest(ipv6, target).await?;
+        let mut traversal = Traversal::<()>::new(self.clone(), ipv6, target, seeds, port.is_some());
         let mut peers: Vec<_> = self
             .local_peers(ipv6, hash)
             .await?
@@ -236,7 +386,7 @@ impl Handle {
                 let _ = stream.try_send(peer);
             }
         }
-        if closest.is_empty() {
+        if traversal.is_empty() {
             if !peers.is_empty() {
                 return Ok(Lookup {
                     peers,
@@ -249,95 +399,41 @@ impl Handle {
                 "no verified DHT routing contacts",
             ));
         }
-        let mut asked = HashSet::new();
-        let mut responded_nodes: HashMap<SocketAddr, NodeId> = HashMap::new();
-        let mut active = Requests::default();
-        let mut responded = 0;
         loop {
-            // Announcing needs K compliant token issuers, not merely K replies.
-            // Failed referrals never erase fallbacks.
-            let mut live: Vec<_> = responded_nodes.values().copied().collect();
-            live.sort_unstable_by_key(|id| routing::distance(*id, target));
-            let cutoff = live.get(K - 1).map(|id| routing::distance(*id, target));
-            while active.can_start() && asked.len() < self.lookup_queries {
-                let Some(node) = closest.iter().map(|c| c.node).find(|n| {
-                    !asked.contains(&n.address)
-                        && n.id != self.id(ipv6)
-                        && cutoff.is_none_or(|cutoff| routing::distance(n.id, target) < cutoff)
-                }) else {
-                    break;
-                };
-                asked.insert(node.address);
-                active.push(self.clone(), node.address, Query::GetPeers(hash));
-            }
-            if active.is_empty() {
+            traversal.fill(|| Query::GetPeers(hash));
+            if traversal.active.is_empty() {
                 break;
             }
-            let Some((address, result)) = active.next().await else {
+            let Some((address, result)) = traversal.active.next().await else {
                 continue;
             };
             match result {
                 Ok(reply) => {
-                    responded += 1;
-                    let valid_id = reply.id.valid_for(address.ip());
-                    if valid_id && (port.is_none() || reply.token.is_some()) {
-                        responded_nodes.insert(address, reply.id);
-                    }
-                    for peer in reply.peers {
-                        if (port.is_none() || peer != self.address)
-                            && peers.len() < self.max_peers
-                            && !peers.contains(&peer)
-                        {
-                            peers.push(peer);
-                            if let Some(stream) = &peer_stream {
-                                let _ = stream.try_send(peer);
+                    if !traversal.is_self(address, reply.id) {
+                        for peer in reply.peers {
+                            if (port.is_none() || peer != self.address)
+                                && peers.len() < self.max_peers
+                                && !peers.contains(&peer)
+                            {
+                                peers.push(peer);
+                                if let Some(stream) = &peer_stream {
+                                    let _ = stream.try_send(peer);
+                                }
                             }
                         }
                     }
-                    closest.retain(|c| c.node.address != address);
-                    closest.push(Candidate {
-                        node: Contact {
-                            id: reply.id,
-                            address,
-                        },
-                        verified: true,
-                        token: reply.token.filter(|_| valid_id),
-                    });
-                    for contact in reply.nodes {
-                        if contact.address.is_ipv6() == ipv6
-                            && contact.id != self.id(ipv6)
-                            && !closest.iter().any(|c| {
-                                c.node.id == contact.id || c.node.address == contact.address
-                            })
-                        {
-                            closest.push(Candidate {
-                                node: contact,
-                                verified: false,
-                                token: None,
-                            });
-                        }
-                    }
-                    closest.sort_unstable_by_key(|c| routing::distance(c.node.id, target));
-                    // Bound referrals independently of the K-node result set.
-                    // Never evict verified fallbacks or queried/in-flight entries.
-                    let mut unasked = 0;
-                    closest.retain(|c| {
-                        if c.verified || asked.contains(&c.node.address) {
-                            return true;
-                        }
-                        unasked += 1;
-                        unasked <= self.lookup_queries
-                    });
+                    traversal.record_reply(address, reply.id, reply.token, reply.nodes, true, ());
                 }
-                Err(_) => closest.retain(|c| c.node.address != address),
+                Err(_) => traversal.failed(address),
             }
         }
-        if responded == 0 && peers.is_empty() {
+        if traversal.responded == 0 && peers.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "DHT lookup found no responsive nodes",
             ));
         }
+        let queried = traversal.asked.len();
         let mut announced = 0;
         if let Some(port) = port.as_ref().map(|p| {
             if ipv6 {
@@ -347,12 +443,10 @@ impl Handle {
             }
         }) {
             let mut announces = tokio::task::JoinSet::new();
-            for candidate in closest.into_iter().filter(|c| c.token.is_some()).take(K) {
-                let Some(token) = candidate.token else {
-                    continue;
-                };
+            for candidate in traversal.into_write_candidates() {
                 let handle = self.clone();
                 let addr = candidate.node.address;
+                let token = candidate.token;
                 announces.spawn(async move {
                     handle
                         .request_wait(addr, Query::AnnouncePeer { hash, port, token })
@@ -360,15 +454,15 @@ impl Handle {
                         .is_ok()
                 });
             }
-            while let Some(ok) = announces.join_next().await {
-                if ok.unwrap_or(false) {
+            while let Some(joined) = announces.join_next().await {
+                if join_task(joined)? {
                     announced += 1;
                 }
             }
         }
         Ok(Lookup {
             peers,
-            queried: asked.len(),
+            queried,
             announced,
         })
     }
@@ -408,18 +502,6 @@ impl Handle {
         salt: &[u8],
         min_seq: Option<i64>,
     ) -> io::Result<MutableLookup> {
-        if salt.len() > mutable::MAX_SALT_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "BEP 44 salt exceeds 64 bytes",
-            ));
-        }
-        if min_seq.is_some_and(|s| s < 0) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "BEP 44 sequence number must be non-negative",
-            ));
-        }
         let target = mutable::mutable_target(&public_key, salt);
         self.wait_ready(target).await?;
         let needed = self.families.iter().filter(|&&enabled| enabled).count() as u32;
@@ -436,12 +518,6 @@ impl Handle {
         item: &MutableItem,
         cas: Option<i64>,
     ) -> io::Result<DhtPutReport> {
-        if cas.is_some_and(|c| c < 0) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "BEP 44 CAS sequence must be non-negative",
-            ));
-        }
         self.wait_ready(item.target()).await?;
         let needed = self.families.iter().filter(|&&enabled| enabled).count() as u32;
         let _permit =
@@ -470,7 +546,7 @@ impl Handle {
         let [v4, v6] = lookup.candidates;
         let mut puts = tokio::task::JoinSet::new();
         for candidate in v4.into_iter().chain(v6) {
-            let node_cas = match (&candidate.observed, cas) {
+            let node_cas = match (&candidate.state, cas) {
                 (None, _) => None,
                 (Some(obs), _)
                     if obs.seq() == item.seq()
@@ -500,14 +576,13 @@ impl Handle {
         let mut cas_conflicts = 0;
         let mut seq_conflicts = 0;
         while let Some(joined) = puts.join_next().await {
-            match joined {
-                Ok(Ok(_)) => stored += 1,
-                Ok(Err(error)) => match remote_error_code(&error) {
+            match join_task(joined)? {
+                Ok(_) => stored += 1,
+                Err(error) => match remote_error_code(&error) {
                     Some(mutable::ERR_CAS_MISMATCH) => cas_conflicts += 1,
                     Some(mutable::ERR_SEQ_TOO_LOW) => seq_conflicts += 1,
                     _ => {}
                 },
-                Err(_) => {}
             }
         }
         if stored > 0 {
@@ -617,150 +692,102 @@ impl Handle {
         conflict_against: Option<&MutableItem>,
     ) -> io::Result<FamilyMutable> {
         let target = mutable::mutable_target(&public_key, salt);
-        let mut closest: Vec<_> = self
-            .closest(ipv6, target)
-            .await?
-            .into_iter()
-            .take(self.lookup_queries)
-            .map(|node| MutableEntry {
-                node,
-                verified: true,
-                token: None,
-                observed: None,
-            })
-            .collect();
-        if closest.is_empty() {
+        let seeds = self.closest(ipv6, target).await?;
+        let mut traversal =
+            Traversal::<Option<MutableItem>>::new(self.clone(), ipv6, target, seeds, require_token);
+        if traversal.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "no verified DHT routing contacts",
             ));
         }
-        let mut asked = HashSet::new();
-        let mut responded_nodes: HashMap<SocketAddr, NodeId> = HashMap::new();
-        let mut active = Requests::default();
-        let mut responded = 0;
         let mut best: Option<MutableItem> = None;
         let mut highest_conflict: Option<MutableItem> = None;
         loop {
-            let mut live: Vec<_> = responded_nodes.values().copied().collect();
-            live.sort_unstable_by_key(|id| routing::distance(*id, target));
-            let cutoff = live.get(K - 1).map(|id| routing::distance(*id, target));
-            while active.can_start() && asked.len() < self.lookup_queries {
-                let Some(node) = closest.iter().map(|c| c.node).find(|n| {
-                    !asked.contains(&n.address)
-                        && n.id != self.id(ipv6)
-                        && cutoff.is_none_or(|cutoff| routing::distance(n.id, target) < cutoff)
-                }) else {
-                    break;
-                };
-                asked.insert(node.address);
-                active.push(
-                    self.clone(),
-                    node.address,
-                    Query::Get {
-                        target,
-                        seq: min_seq,
-                    },
-                );
-            }
-            if active.is_empty() {
+            traversal.fill(|| Query::Get {
+                target,
+                seq: min_seq,
+            });
+            if traversal.active.is_empty() {
                 break;
             }
-            let Some((address, result)) = active.next().await else {
+            let Some((address, result)) = traversal.active.next().await else {
                 continue;
             };
             match result {
                 Ok(reply) => {
-                    responded += 1;
-                    let valid_id = reply.id.valid_for(address.ip());
-                    if valid_id && (!require_token || reply.token.is_some()) {
-                        responded_nodes.insert(address, reply.id);
+                    if traversal.is_self(address, reply.id) {
+                        traversal.failed(address);
+                        continue;
                     }
-                    // Never trust unsigned SequenceOnly hints or unverified payloads.
-                    let observed = match reply.item {
+                    // Distinguish genuinely empty replicas from invalid or unsolicited item replies
+                    // so misbehaving nodes are excluded from write candidates and cutoff tracking.
+                    let classified = match reply.item {
+                        None => MutableReply::Empty,
                         Some(OwnedReplyItem::Mutable {
                             key,
                             signature,
                             seq,
                             value,
                         }) if key == public_key => {
-                            MutableItem::verify_and_new(key, salt.to_vec(), seq, value, signature)
-                                .ok()
+                            match MutableItem::verify_and_new(
+                                key,
+                                salt.to_vec(),
+                                seq,
+                                value,
+                                signature,
+                            ) {
+                                Ok(verified) => MutableReply::Verified(verified),
+                                Err(_) => MutableReply::Invalid,
+                            }
                         }
-                        _ => None,
+                        Some(OwnedReplyItem::SequenceOnly { seq })
+                            if min_seq.is_some_and(|min| seq <= min) =>
+                        {
+                            MutableReply::Unchanged
+                        }
+                        Some(_) => MutableReply::Invalid,
                     };
-                    if let Some(ref verified) = observed {
-                        if min_seq.is_none_or(|min| verified.seq() > min) {
-                            best = pick_higher(best, Some(verified.clone()));
+                    let (admit, observed) = match classified {
+                        MutableReply::Empty | MutableReply::Unchanged => (true, None),
+                        MutableReply::Verified(verified) => {
+                            if min_seq.is_none_or(|min| verified.seq() > min) {
+                                best = pick_higher(best, Some(verified.clone()));
+                            }
+                            if let Some(target_item) = conflict_against
+                                && is_verified_conflict(&verified, target_item)
+                            {
+                                highest_conflict =
+                                    pick_higher(highest_conflict, Some(verified.clone()));
+                            }
+                            (true, Some(verified))
                         }
-                        if let Some(target_item) = conflict_against
-                            && is_verified_conflict(verified, target_item)
-                        {
-                            highest_conflict =
-                                pick_higher(highest_conflict, Some(verified.clone()));
-                        }
-                    }
-                    closest.retain(|c| c.node.address != address);
-                    closest.push(MutableEntry {
-                        node: Contact {
-                            id: reply.id,
-                            address,
-                        },
-                        verified: true,
-                        token: reply.token.filter(|_| valid_id),
+                        MutableReply::Invalid => (false, None),
+                    };
+                    traversal.record_reply(
+                        address,
+                        reply.id,
+                        reply.token,
+                        reply.nodes,
+                        admit,
                         observed,
-                    });
-                    for contact in reply.nodes {
-                        if contact.address.is_ipv6() == ipv6
-                            && contact.id != self.id(ipv6)
-                            && !closest.iter().any(|c| {
-                                c.node.id == contact.id || c.node.address == contact.address
-                            })
-                        {
-                            closest.push(MutableEntry {
-                                node: contact,
-                                verified: false,
-                                token: None,
-                                observed: None,
-                            });
-                        }
-                    }
-                    closest.sort_unstable_by_key(|c| routing::distance(c.node.id, target));
-                    let mut unasked = 0;
-                    closest.retain(|c| {
-                        if c.verified || asked.contains(&c.node.address) {
-                            return true;
-                        }
-                        unasked += 1;
-                        unasked <= self.lookup_queries
-                    });
+                    );
                 }
-                Err(_) => closest.retain(|c| c.node.address != address),
+                Err(_) => traversal.failed(address),
             }
         }
-        if responded == 0 {
+        if traversal.responded == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "DHT lookup found no responsive nodes",
             ));
         }
-        let candidates = closest
-            .into_iter()
-            .filter_map(|c| {
-                let token = c.token?;
-                Some(MutableCandidate {
-                    node: c.node,
-                    token,
-                    observed: c.observed,
-                })
-            })
-            .take(K)
-            .collect();
+        let queried = traversal.asked.len();
         Ok(FamilyMutable {
             best,
             highest_conflict,
-            queried: asked.len(),
-            candidates,
+            queried,
+            candidates: traversal.into_write_candidates(),
         })
     }
 }

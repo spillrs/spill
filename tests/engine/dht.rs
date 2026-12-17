@@ -389,9 +389,53 @@ async fn raw_krpc(
     .expect("KRPC reply timeout")
 }
 
+fn bbytes(value: &[u8]) -> spill::protocol::bencode::Node<'_> {
+    spill::protocol::bencode::Node::new(spill::protocol::bencode::Value::Bytes(value))
+}
+
+fn bint(value: i64) -> spill::protocol::bencode::Node<'static> {
+    spill::protocol::bencode::Node::new(spill::protocol::bencode::Value::Integer(value))
+}
+
+fn bdict<'a>(
+    entries: &[(&'a [u8], spill::protocol::bencode::Node<'a>)],
+) -> spill::protocol::bencode::Node<'a> {
+    spill::protocol::bencode::Node::new(spill::protocol::bencode::Value::Dictionary(
+        entries.iter().cloned().collect(),
+    ))
+}
+
+fn krpc_reply(tx: &[u8], fields: &[(&[u8], spill::protocol::bencode::Node<'_>)]) -> Vec<u8> {
+    spill::protocol::bencode::encode(
+        &bdict(&[
+            (b"r", bdict(fields)),
+            (b"t", bbytes(tx)),
+            (b"y", bbytes(b"r")),
+        ]),
+        Default::default(),
+    )
+    .unwrap()
+}
+
+fn krpc_error(tx: &[u8], code: i64, message: &[u8]) -> Vec<u8> {
+    use spill::protocol::bencode::{self, Node, Value};
+    bencode::encode(
+        &bdict(&[
+            (
+                b"e",
+                Node::new(Value::List(vec![bint(code), bbytes(message)])),
+            ),
+            (b"t", bbytes(tx)),
+            (b"y", bbytes(b"e")),
+        ]),
+        Default::default(),
+    )
+    .unwrap()
+}
+
 #[tokio::test]
 async fn bep44_disabled_and_empty_dht_errors() {
-    let keypair = spill::protocol::dht::MutableKeypair::from_seed([1; 32]);
+    let keypair = spill::protocol::dht::mutable::MutableKeypair::from_seed([1; 32]);
     let item = keypair.sign(b"", 1, b"12:Hello World!").unwrap();
 
     // Offline and DHT-disabled sessions return Unsupported.
@@ -460,7 +504,7 @@ async fn bep44_disabled_and_empty_dht_errors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bep44_mutable_put_get_salted_and_refresh_without_stale_cas() {
-    use spill::protocol::dht::MutableKeypair;
+    use spill::protocol::dht::mutable::MutableKeypair;
 
     tokio::time::timeout(Duration::from_secs(15), async {
         let id_b = NodeId([0x10; 20]);
@@ -546,7 +590,7 @@ async fn bep44_mutable_put_get_salted_and_refresh_without_stale_cas() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bep44_early_abort_on_verified_conflict_and_replica_disagreement() {
-    use spill::protocol::dht::{MutableKeypair, OwnedQuery, krpc};
+    use spill::protocol::dht::{OwnedQuery, krpc, mutable::MutableKeypair};
     use tokio::net::UdpSocket;
 
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -667,30 +711,18 @@ async fn bep44_early_abort_on_verified_conflict_and_replica_disagreement() {
 #[tokio::test]
 async fn bep44_responder_precedence_immutable_and_contact_trimming() {
     use spill::protocol::{
-        bencode::{self, Node, Value},
+        bencode,
         dht::{
-            MutableKeypair, OwnedPutMutable, OwnedQuery,
+            OwnedPutMutable, OwnedQuery,
             krpc::{Kind, Message, ResponseItem},
             mutable::{
                 self, ERR_CAS_MISMATCH, ERR_INVALID_SIGNATURE, ERR_MESSAGE_TOO_BIG,
-                ERR_SALT_TOO_BIG, ERR_SEQ_TOO_LOW, MAX_VALUE_BYTES,
+                ERR_SALT_TOO_BIG, ERR_SEQ_TOO_LOW, MAX_VALUE_BYTES, MutableKeypair,
             },
         },
     };
-    use std::collections::BTreeMap;
     use tokio::net::UdpSocket;
 
-    fn bytes(v: &[u8]) -> Node<'_> {
-        Node::new(Value::Bytes(v))
-    }
-    fn integer(v: i64) -> Node<'static> {
-        Node::new(Value::Integer(v))
-    }
-    fn dict<'a>(entries: &[(&'a [u8], Node<'a>)]) -> Node<'a> {
-        Node::new(Value::Dictionary(
-            entries.iter().cloned().collect::<BTreeMap<_, _>>(),
-        ))
-    }
     async fn fetch_token(sock: &UdpSocket, addr: std::net::SocketAddr, target: NodeId) -> Vec<u8> {
         let q = OwnedQuery::Get { target, seq: None }
             .encode(b"tk", NodeId([0x60; 20]), None, Default::default(), 8, 100)
@@ -732,19 +764,19 @@ async fn bep44_responder_precedence_immutable_and_contact_trimming() {
         // 205: value > 1000 bytes
         let big_val = vec![b'a'; MAX_VALUE_BYTES];
         let raw_205 = bencode::encode(
-            &dict(&[
+            &bdict(&[
                 (
                     b"a",
-                    dict(&[
-                        (b"id", bytes(&[1; 20])),
-                        (b"token", bytes(b"xxxx")),
-                        (b"v", bytes(&big_val)),
+                    bdict(&[
+                        (b"id", bbytes(&[1; 20])),
+                        (b"token", bbytes(b"xxxx")),
+                        (b"v", bbytes(&big_val)),
                     ]),
                 ),
-                (b"q", bytes(b"put")),
-                (b"ro", integer(1)),
-                (b"t", bytes(b"e1")),
-                (b"y", bytes(b"q")),
+                (b"q", bbytes(b"put")),
+                (b"ro", bint(1)),
+                (b"t", bbytes(b"e1")),
+                (b"y", bbytes(b"q")),
             ]),
             Default::default(),
         )
@@ -754,23 +786,23 @@ async fn bep44_responder_precedence_immutable_and_contact_trimming() {
         // 207: salt > 64 bytes
         let item_ok = kp.sign(b"", 1, b"2:ok").unwrap();
         let raw_207 = bencode::encode(
-            &dict(&[
+            &bdict(&[
                 (
                     b"a",
-                    dict(&[
-                        (b"id", bytes(&[1; 20])),
-                        (b"k", bytes(item_ok.public_key())),
-                        (b"salt", bytes(&[b's'; 65])),
-                        (b"seq", integer(1)),
-                        (b"sig", bytes(item_ok.signature())),
-                        (b"token", bytes(b"xxxx")),
-                        (b"v", bytes(b"ok")),
+                    bdict(&[
+                        (b"id", bbytes(&[1; 20])),
+                        (b"k", bbytes(item_ok.public_key())),
+                        (b"salt", bbytes(&[b's'; 65])),
+                        (b"seq", bint(1)),
+                        (b"sig", bbytes(item_ok.signature())),
+                        (b"token", bbytes(b"xxxx")),
+                        (b"v", bbytes(b"ok")),
                     ]),
                 ),
-                (b"q", bytes(b"put")),
-                (b"ro", integer(1)),
-                (b"t", bytes(b"e2")),
-                (b"y", bytes(b"q")),
+                (b"q", bbytes(b"put")),
+                (b"ro", bint(1)),
+                (b"t", bbytes(b"e2")),
+                (b"y", bbytes(b"q")),
             ]),
             Default::default(),
         )
@@ -779,20 +811,20 @@ async fn bep44_responder_precedence_immutable_and_contact_trimming() {
 
         // 203: incomplete mutable fields (salt without k/sig/seq)
         let raw_incomplete = bencode::encode(
-            &dict(&[
+            &bdict(&[
                 (
                     b"a",
-                    dict(&[
-                        (b"id", bytes(&[1; 20])),
-                        (b"salt", bytes(b"x")),
-                        (b"token", bytes(b"xxxx")),
-                        (b"v", bytes(b"ok")),
+                    bdict(&[
+                        (b"id", bbytes(&[1; 20])),
+                        (b"salt", bbytes(b"x")),
+                        (b"token", bbytes(b"xxxx")),
+                        (b"v", bbytes(b"ok")),
                     ]),
                 ),
-                (b"q", bytes(b"put")),
-                (b"ro", integer(1)),
-                (b"t", bytes(b"e3")),
-                (b"y", bytes(b"q")),
+                (b"q", bbytes(b"put")),
+                (b"ro", bint(1)),
+                (b"t", bbytes(b"e3")),
+                (b"y", bbytes(b"q")),
             ]),
             Default::default(),
         )
@@ -1016,188 +1048,304 @@ async fn bep44_responder_precedence_immutable_and_contact_trimming() {
 }
 
 #[tokio::test]
-async fn bep44_ignores_spoofed_signatures_unsigned_seq_only_and_reports_zero_acks() {
-    use spill::protocol::{
-        bencode::{self, Node, Value},
-        dht::{MutableKeypair, krpc},
+async fn bep44_invalid_items_self_referrals_token_only_and_zero_acks() {
+    use spill::protocol::dht::{
+        krpc::{self, NodeV4},
+        mutable::MutableKeypair,
     };
-    use std::collections::BTreeMap;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
     use tokio::net::UdpSocket;
-
-    fn bytes(v: &[u8]) -> Node<'_> {
-        Node::new(Value::Bytes(v))
-    }
-    fn integer(v: i64) -> Node<'static> {
-        Node::new(Value::Integer(v))
-    }
-    fn dict<'a>(entries: &[(&'a [u8], Node<'a>)]) -> Node<'a> {
-        Node::new(Value::Dictionary(
-            entries.iter().cloned().collect::<BTreeMap<_, _>>(),
-        ))
-    }
 
     tokio::time::timeout(Duration::from_secs(10), async {
         let kp = MutableKeypair::from_seed([0xee; 32]);
         let item = kp.sign(b"", 1, b"5:valid").unwrap();
         let mut forged_sig = *item.signature();
         forged_sig[0] ^= 0xff;
-
-        // Mock 1: returns forged signature on `get`, rejects `put` with 302 (simulating zero-ack).
-        let mock1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mock1_addr = mock1.local_addr().unwrap();
-        let mock1_id = NodeId([0x81; 20]);
         let pubkey = kp.public_key();
-        let t1 = tokio::spawn(async move {
+
+        // Mock A (token-only responder): omits `nodes` and `v` on `get`, accepts `put`.
+        let token_only = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let token_only_addr = token_only.local_addr().unwrap();
+        let token_only_id = NodeId([0x80; 20]);
+        let token_only_puts = Arc::new(AtomicUsize::new(0));
+        let token_only_puts_task = token_only_puts.clone();
+        let t_token_only = tokio::spawn(async move {
             let mut buf = [0u8; 4096];
             loop {
-                let (len, from) = mock1.recv_from(&mut buf).await.unwrap();
+                let (len, from) = token_only.recv_from(&mut buf).await.unwrap();
                 let msg = krpc::Message::parse(&buf[..len], Default::default(), 64, 100).unwrap();
                 let krpc::Kind::Query { query, .. } = msg.kind() else {
                     continue;
                 };
-                let reply = match query {
-                    krpc::Query::Ping | krpc::Query::FindNode { .. } => dict(&[
-                        (
-                            b"r",
-                            dict(&[(b"id", bytes(&mock1_id.0)), (b"nodes", bytes(b""))]),
-                        ),
-                        (b"t", bytes(msg.transaction_id())),
-                        (b"y", bytes(b"r")),
-                    ]),
-                    krpc::Query::Get { .. } => dict(&[
-                        (
-                            b"r",
-                            dict(&[
-                                (b"id", bytes(&mock1_id.0)),
-                                (b"k", bytes(&pubkey)),
-                                (b"nodes", bytes(b"")),
-                                (b"seq", integer(50)),
-                                (b"sig", bytes(&forged_sig)),
-                                (b"token", bytes(b"tok1")),
-                                (b"v", bytes(b"spoofed")),
-                            ]),
-                        ),
-                        (b"t", bytes(msg.transaction_id())),
-                        (b"y", bytes(b"r")),
-                    ]),
-                    krpc::Query::Put { .. } => dict(&[
-                        (
-                            b"e",
-                            Node::new(Value::List(vec![integer(302), bytes(b"seq too low")])),
-                        ),
-                        (b"t", bytes(msg.transaction_id())),
-                        (b"y", bytes(b"e")),
-                    ]),
+                let wire = match query {
+                    krpc::Query::Ping | krpc::Query::FindNode { .. } => krpc_reply(
+                        msg.transaction_id(),
+                        &[(b"id", bbytes(&token_only_id.0)), (b"nodes", bbytes(b""))],
+                    ),
+                    // Token-only `get` reply: no `nodes`/`nodes6`, no `v`.
+                    krpc::Query::Get { .. } => krpc_reply(
+                        msg.transaction_id(),
+                        &[
+                            (b"id", bbytes(&token_only_id.0)),
+                            (b"token", bbytes(b"tok0")),
+                        ],
+                    ),
+                    krpc::Query::Put { .. } => {
+                        token_only_puts_task.fetch_add(1, Ordering::Relaxed);
+                        krpc_reply(msg.transaction_id(), &[(b"id", bbytes(&token_only_id.0))])
+                    }
                     _ => continue,
                 };
-                let wire = bencode::encode(&reply, Default::default()).unwrap();
-                mock1.send_to(&wire, from).await.unwrap();
+                token_only.send_to(&wire, from).await.unwrap();
             }
         });
 
-        // Mock 2: returns unsigned SequenceOnly { seq: 99 } on `get`, accepts `put`.
-        let mock2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mock2_addr = mock2.local_addr().unwrap();
-        let mock2_id = NodeId([0x82; 20]);
-        let t2 = tokio::spawn(async move {
+        // Mock B (forged sig) and Mock C (unsolicited SequenceOnly): both refer to `token_only`
+        // and must NEVER receive a `put` write (excluded as invalid item responders).
+        let bad_puts = Arc::new(AtomicUsize::new(0));
+        let referral = match token_only_addr {
+            std::net::SocketAddr::V4(address) => NodeV4 {
+                id: token_only_id,
+                address,
+            }
+            .encode()
+            .to_vec(),
+            _ => unreachable!(),
+        };
+
+        let mock_forged = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mock_forged_addr = mock_forged.local_addr().unwrap();
+        let mock_forged_id = NodeId([0x81; 20]);
+        let bad_puts_1 = bad_puts.clone();
+        let ref1 = referral.clone();
+        let t_forged = tokio::spawn(async move {
             let mut buf = [0u8; 4096];
             loop {
-                let (len, from) = mock2.recv_from(&mut buf).await.unwrap();
+                let (len, from) = mock_forged.recv_from(&mut buf).await.unwrap();
                 let msg = krpc::Message::parse(&buf[..len], Default::default(), 64, 100).unwrap();
                 let krpc::Kind::Query { query, .. } = msg.kind() else {
                     continue;
                 };
-                let reply = match query {
-                    krpc::Query::Ping | krpc::Query::FindNode { .. } => dict(&[
-                        (
-                            b"r",
-                            dict(&[(b"id", bytes(&mock2_id.0)), (b"nodes", bytes(b""))]),
-                        ),
-                        (b"t", bytes(msg.transaction_id())),
-                        (b"y", bytes(b"r")),
-                    ]),
-                    krpc::Query::Get { .. } => dict(&[
-                        (
-                            b"r",
-                            dict(&[
-                                (b"id", bytes(&mock2_id.0)),
-                                (b"nodes", bytes(b"")),
-                                (b"seq", integer(99)),
-                                (b"token", bytes(b"tok2")),
-                            ]),
-                        ),
-                        (b"t", bytes(msg.transaction_id())),
-                        (b"y", bytes(b"r")),
-                    ]),
-                    krpc::Query::Put { .. } => dict(&[
-                        (b"r", dict(&[(b"id", bytes(&mock2_id.0))])),
-                        (b"t", bytes(msg.transaction_id())),
-                        (b"y", bytes(b"r")),
-                    ]),
+                let wire = match query {
+                    krpc::Query::Ping | krpc::Query::FindNode { .. } => krpc_reply(
+                        msg.transaction_id(),
+                        &[(b"id", bbytes(&mock_forged_id.0)), (b"nodes", bbytes(b""))],
+                    ),
+                    krpc::Query::Get { .. } => krpc_reply(
+                        msg.transaction_id(),
+                        &[
+                            (b"id", bbytes(&mock_forged_id.0)),
+                            (b"k", bbytes(&pubkey)),
+                            (b"nodes", bbytes(&ref1)),
+                            (b"seq", bint(50)),
+                            (b"sig", bbytes(&forged_sig)),
+                            (b"token", bbytes(b"tok1")),
+                            (b"v", bbytes(b"spoofed")),
+                        ],
+                    ),
+                    krpc::Query::Put { .. } => {
+                        bad_puts_1.fetch_add(1, Ordering::Relaxed);
+                        krpc_reply(msg.transaction_id(), &[(b"id", bbytes(&mock_forged_id.0))])
+                    }
                     _ => continue,
                 };
-                let wire = bencode::encode(&reply, Default::default()).unwrap();
-                mock2.send_to(&wire, from).await.unwrap();
+                mock_forged.send_to(&wire, from).await.unwrap();
             }
         });
 
-        // Client connected only to mock1: spoofed signature ignored, zero-ack put returns stored=0
-        // and does NOT populate local cache.
-        let c1 = bind_dht_session(
+        let mock_seq_only = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mock_seq_only_addr = mock_seq_only.local_addr().unwrap();
+        let mock_seq_only_id = NodeId([0x82; 20]);
+        let bad_puts_2 = bad_puts.clone();
+        let t_seq_only = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                let (len, from) = mock_seq_only.recv_from(&mut buf).await.unwrap();
+                let msg = krpc::Message::parse(&buf[..len], Default::default(), 64, 100).unwrap();
+                let krpc::Kind::Query { query, .. } = msg.kind() else {
+                    continue;
+                };
+                let wire = match query {
+                    krpc::Query::Ping | krpc::Query::FindNode { .. } => krpc_reply(
+                        msg.transaction_id(),
+                        &[
+                            (b"id", bbytes(&mock_seq_only_id.0)),
+                            (b"nodes", bbytes(b"")),
+                        ],
+                    ),
+                    krpc::Query::Get { .. } => krpc_reply(
+                        msg.transaction_id(),
+                        &[
+                            (b"id", bbytes(&mock_seq_only_id.0)),
+                            (b"nodes", bbytes(&referral)),
+                            (b"seq", bint(99)),
+                            (b"token", bbytes(b"tok2")),
+                        ],
+                    ),
+                    krpc::Query::Put { .. } => {
+                        bad_puts_2.fetch_add(1, Ordering::Relaxed);
+                        krpc_reply(
+                            msg.transaction_id(),
+                            &[(b"id", bbytes(&mock_seq_only_id.0))],
+                        )
+                    }
+                    _ => continue,
+                };
+                mock_seq_only.send_to(&wire, from).await.unwrap();
+            }
+        });
+
+        // Client seeded with both invalid-item responders traverses their referral to `token_only`,
+        // ignores both invalid replies, writes ONLY to `token_only` (stored == 1), and never puts to B/C.
+        let client = bind_dht_session(
             NodeId([0x83; 20]),
-            vec![Contact {
-                id: mock1_id,
-                address: mock1_addr,
-            }],
+            vec![
+                Contact {
+                    id: mock_forged_id,
+                    address: mock_forged_addr,
+                },
+                Contact {
+                    id: mock_seq_only_id,
+                    address: mock_seq_only_addr,
+                },
+            ],
         )
         .await;
-        wait_dht_contacts(&c1, 1).await;
+        wait_dht_contacts(&client, 2).await;
         assert_eq!(
-            c1.dht_get_mutable(kp.public_key(), b"", None)
+            client
+                .dht_get_mutable(kp.public_key(), b"", None)
                 .await
                 .unwrap(),
             None
         );
-        let report = c1.dht_put_mutable(&item, None).await.unwrap();
+        let report = client.dht_put_mutable(&item, None).await.unwrap();
+        assert_eq!(report.stored, 1);
+        assert!(report.verified_conflict.is_none());
+        assert_eq!(token_only_puts.load(Ordering::Relaxed), 1);
+        assert_eq!(bad_puts.load(Ordering::Relaxed), 0);
+        client.shutdown().await.unwrap();
+
+        // Mock D (zero-ack): returns valid empty `get` with token, then rejects `put` with 302.
+        let mock_reject = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mock_reject_addr = mock_reject.local_addr().unwrap();
+        let mock_reject_id = NodeId([0x84; 20]);
+        let t_reject = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                let (len, from) = mock_reject.recv_from(&mut buf).await.unwrap();
+                let msg = krpc::Message::parse(&buf[..len], Default::default(), 64, 100).unwrap();
+                let krpc::Kind::Query { query, .. } = msg.kind() else {
+                    continue;
+                };
+                let wire = match query {
+                    krpc::Query::Ping | krpc::Query::FindNode { .. } => krpc_reply(
+                        msg.transaction_id(),
+                        &[(b"id", bbytes(&mock_reject_id.0)), (b"nodes", bbytes(b""))],
+                    ),
+                    krpc::Query::Get { .. } => krpc_reply(
+                        msg.transaction_id(),
+                        &[
+                            (b"id", bbytes(&mock_reject_id.0)),
+                            (b"nodes", bbytes(b"")),
+                            (b"token", bbytes(b"tok3")),
+                        ],
+                    ),
+                    krpc::Query::Put { .. } => {
+                        krpc_error(msg.transaction_id(), 302, b"seq too low")
+                    }
+                    _ => continue,
+                };
+                mock_reject.send_to(&wire, from).await.unwrap();
+            }
+        });
+
+        let c_reject = bind_dht_session(
+            NodeId([0x85; 20]),
+            vec![Contact {
+                id: mock_reject_id,
+                address: mock_reject_addr,
+            }],
+        )
+        .await;
+        wait_dht_contacts(&c_reject, 1).await;
+        let report = c_reject.dht_put_mutable(&item, None).await.unwrap();
         assert_eq!(report.queried, 1);
         assert_eq!(report.stored, 0);
         assert_eq!(report.seq_conflicts, 1);
         assert!(report.verified_conflict.is_none());
-        // Must still return None (not cached locally when stored == 0).
+        // Local cache must NOT retain an item when remote stored == 0.
         assert_eq!(
-            c1.dht_get_mutable(kp.public_key(), b"", None)
+            c_reject
+                .dht_get_mutable(kp.public_key(), b"", None)
                 .await
                 .unwrap(),
             None
         );
-        c1.shutdown().await.unwrap();
+        c_reject.shutdown().await.unwrap();
 
-        // Client connected to mock2: unsigned SequenceOnly { seq: 99 } is ignored by get AND
-        // does NOT trigger verified_conflict on put.
-        let c2 = bind_dht_session(
-            NodeId([0x84; 20]),
-            vec![Contact {
-                id: mock2_id,
-                address: mock2_addr,
-            }],
+        // Self-referral exclusion: a responder replying with the client's own NodeId must
+        // never be admitted as a write candidate or counted in remote `stored`.
+        let self_id = NodeId([0x86; 20]);
+        let mock_self_id = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mock_self_id_addr = mock_self_id.local_addr().unwrap();
+        let self_puts = Arc::new(AtomicUsize::new(0));
+        let self_puts_task = self_puts.clone();
+        let t_self_id = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                let (len, from) = mock_self_id.recv_from(&mut buf).await.unwrap();
+                let msg = krpc::Message::parse(&buf[..len], Default::default(), 64, 100).unwrap();
+                let krpc::Kind::Query { query, .. } = msg.kind() else {
+                    continue;
+                };
+                let wire = match query {
+                    krpc::Query::Ping | krpc::Query::FindNode { .. } => krpc_reply(
+                        msg.transaction_id(),
+                        &[(b"id", bbytes(&[0x87; 20])), (b"nodes", bbytes(b""))],
+                    ),
+                    // Answers `get` with the client's own NodeId (simulating hairpin reflection to self).
+                    krpc::Query::Get { .. } => krpc_reply(
+                        msg.transaction_id(),
+                        &[(b"id", bbytes(&self_id.0)), (b"token", bbytes(b"self"))],
+                    ),
+                    krpc::Query::Put { .. } => {
+                        self_puts_task.fetch_add(1, Ordering::Relaxed);
+                        krpc_reply(msg.transaction_id(), &[(b"id", bbytes(&self_id.0))])
+                    }
+                    _ => continue,
+                };
+                mock_self_id.send_to(&wire, from).await.unwrap();
+            }
+        });
+
+        let c_self = bind_dht_session(
+            self_id,
+            vec![
+                Contact {
+                    id: NodeId([0x87; 20]),
+                    address: mock_self_id_addr,
+                },
+                Contact {
+                    id: token_only_id,
+                    address: token_only_addr,
+                },
+            ],
         )
         .await;
-        wait_dht_contacts(&c2, 1).await;
-        assert_eq!(
-            c2.dht_get_mutable(kp.public_key(), b"", None)
-                .await
-                .unwrap(),
-            None
-        );
-        let report = c2.dht_put_mutable(&item, None).await.unwrap();
-        assert_eq!(report.queried, 1);
+        wait_dht_contacts(&c_self, 2).await;
+        let report = c_self.dht_put_mutable(&item, None).await.unwrap();
         assert_eq!(report.stored, 1);
-        assert!(report.verified_conflict.is_none());
-        c2.shutdown().await.unwrap();
+        assert_eq!(self_puts.load(Ordering::Relaxed), 0);
+        c_self.shutdown().await.unwrap();
 
-        t1.abort();
-        t2.abort();
+        for task in [t_token_only, t_forged, t_seq_only, t_reject, t_self_id] {
+            task.abort();
+        }
     })
     .await
-    .expect("BEP 44 spoofed/seq-only/zero-ack handling");
+    .expect("BEP 44 invalid item, self-referral, token-only, and zero-ack handling");
 }

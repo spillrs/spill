@@ -98,7 +98,6 @@ fn bep44_official_golden_vectors() {
 #[test]
 fn bep44_keypair_sign_and_canonical_validation() {
     let keypair = MutableKeypair::from_seed([0x42; 32]);
-    assert_eq!(keypair.seed(), &[0x42; 32]);
 
     for (salt, seq, val) in [
         (b"".as_slice(), 0i64, b"12:Hello World!".as_slice()),
@@ -329,6 +328,20 @@ fn krpc_bep44_queries_responses_and_rejections() {
             ..
         }
     ));
+
+    // OwnedQuery::Put::encode must reject non-canonical outbound values rather than normalizing them.
+    for non_canonical in [b"d1:bi1e1:ai2ee".as_slice(), b"01:a"] {
+        assert_eq!(
+            OwnedQuery::Put {
+                value: non_canonical.to_vec(),
+                mutable: None,
+                token: b"tkn".to_vec(),
+            }
+            .encode(b"p4", NodeId([9; 20]), None, limits, 8, 100)
+            .unwrap_err(),
+            Error::InvalidField("v")
+        );
+    }
 
     // Incomplete mutable field sets on put MUST fail with InvalidField (never fall back to immutable).
     let k = bytes(item.public_key());

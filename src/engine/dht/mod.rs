@@ -594,7 +594,10 @@ impl Node {
                     || matches!(pending.query, Query::GetPeers(_))
                         && !has_nodes
                         && message.peers().is_none()
-                    || matches!(pending.query, Query::Get { .. }) && !has_nodes && item.is_none()
+                    || matches!(pending.query, Query::Get { .. })
+                        && !has_nodes
+                        && item.is_none()
+                        && token.is_none()
                 {
                     return Ok(());
                 }

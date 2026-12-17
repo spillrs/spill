@@ -134,11 +134,12 @@ future executions; the library does not persist rate changes.
 - `Session::dht_get_mutable` and `Session::dht_put_mutable` read and store
   Ed25519-signed BEP 44 mutable items over the session's DHT (returning
   `ErrorKind::Unsupported` when `NetworkOptions::dht` is `None`). Sign values
-  with `spill::protocol::dht::MutableKeypair` to obtain a validated
+  with `spill::protocol::dht::mutable::MutableKeypair` to obtain a validated
   `MutableItem`. `dht_get_mutable` returns only Ed25519-verified canonical
   values and ignores unsigned sequence-only hints. `dht_put_mutable` returns a
-  `DhtPutReport` detailing queried nodes, remote acknowledgements, CAS/sequence
-  conflicts, and any `verified_conflict` discovered before dispatching writes.
+  `spill::engine::session::dht::DhtPutReport` detailing queried nodes, remote
+  acknowledgements, CAS/sequence conflicts, and any `verified_conflict`
+  discovered before dispatching writes.
 - `snapshot()` gives current progress (`downloaded_bytes`, `uploaded_bytes`,
   `wanted_verified_bytes`, `wanted_bytes`, `phase`); `changed().await` observes
   latest-value updates, returning `false` after the final report.

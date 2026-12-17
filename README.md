@@ -140,7 +140,10 @@ connection bounds; no daemon process or catalog is required. Start with the
 [library guide](https://spill.rs/docs/library/),
 [Rust API reference](https://docs.rs/spill), and runnable
 [`download`](examples/download.rs) and [`progress`](examples/progress.rs)
-examples. The latter demonstrates concurrent, resumable downloads.
+examples. The latter demonstrates concurrent, resumable downloads. The
+[library guide's runnable examples](docs/library.md#runnable-examples) also
+cover seeding from disk or a web mirror, selecting and verifying files, and
+inspecting ordinary or mutable magnets.
 
 ## Build
 

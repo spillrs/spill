@@ -330,8 +330,8 @@ magnets/payloads without the daemon:
   lookups and conditional writes (returning `DhtPutReport`, including
   `verified_conflict`, `stored`, `cas_conflicts`, and `seq_conflicts`).
 
-See [Rust library](library.md) and the rustdoc API reference for full
-signatures and runtime setup.
+See the [runnable `resolve_mutable` example](library.md#runnable-examples)
+for a one-shot lookup, and the rustdoc API reference for full signatures.
 
 ## Protocol bounds
 

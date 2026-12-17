@@ -350,6 +350,58 @@ cargo run --no-default-features --example progress -- downloads recovery A.torre
 
 The `download` example is minimal; `progress` demonstrates concurrent downloads,
 progress reporting, persistence callbacks, and recovery after interruption.
+
+- `create_and_seed` creates hybrid metainfo, verifies and adopts the source
+  read-only, then prints a magnet and seeds until Ctrl-C. It uses public DHT and does not map a port on your router; peers need
+  to reach the printed listen port. Keep the payload unchanged while seeding.
+
+  ```sh
+  cargo run --no-default-features --example create_and_seed -- ./payload ./payload.torrent
+  ```
+
+- `select_files` lists a torrent's zero-based manifest indices without
+  networking. Run it again with a directory and the
+  indices you want. Padding is not selectable, so the listing may have gaps.
+  A piece shared with a skipped file may still write part of that file. This
+  example does not persist recovery state; use a fresh destination after an
+  interrupted run.
+
+  ```sh
+  cargo run --no-default-features --example select_files -- FILE.torrent
+  cargo run --no-default-features --example select_files -- FILE.torrent downloads 0 2
+  ```
+
+- `resolve_mutable` does one signed BEP 46 DHT lookup and prints the resolved
+  immutable magnet. It does not subscribe or download payload.
+
+  ```sh
+  cargo run --no-default-features --example resolve_mutable -- 'magnet:?xs=urn:btpk:...'
+  ```
+
+- `inspect_magnet` resolves metainfo and prints the name, hashes, sizes, and
+  manifest indices without creating payload files. It times out after one minute.
+
+  ```sh
+  cargo run --no-default-features --example inspect_magnet -- 'magnet:?xt=...'
+  ```
+
+- `verify_payload` checks a complete download offline without modifying files.
+  Pass the directory that **contains** the torrent's root file or directory.
+
+  ```sh
+  cargo run --no-default-features --example verify_payload -- FILE.torrent downloads
+  ```
+
+- `web_seed` creates a hybrid `.torrent` for one file and downloads a verified
+  copy into a fresh destination without a tracker or DHT. Publish the exact
+  source bytes at the mirror URL first. The server must support HTTP range
+  requests; use HTTPS for public mirrors.
+
+  ```sh
+  cargo run --no-default-features --example web_seed -- ./dataset.bin \
+    https://mirror.example/dataset.bin ./dataset.torrent ./mirror-check
+  ```
+
 Examples live in `examples/` in the
 [source repository](https://github.com/spillrs/spill). Prefer these and the
 versioned API reference over inferring library methods from daemon commands.

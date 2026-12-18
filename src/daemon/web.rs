@@ -273,7 +273,12 @@ async fn api(State(app): State<App>, headers: HeaderMap, body: Bytes) -> axum::r
     )
         .into_response()
 }
-async fn logs(State(app): State<App>, headers: HeaderMap) -> axum::response::Response {
+// Consume the optional body so closing the connection doesn't reset the response.
+async fn logs(
+    State(app): State<App>,
+    headers: HeaderMap,
+    _body: Bytes,
+) -> axum::response::Response {
     if let Some(response) = reject_auth(&app, &headers) {
         return response;
     }

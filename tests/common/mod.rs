@@ -388,6 +388,9 @@ pub async fn http(
     stream.write_all(request.as_bytes()).await.unwrap();
     stream.write_all(body).await.unwrap();
     let mut bytes = Vec::new();
-    stream.read_to_end(&mut bytes).await.unwrap();
+    stream
+        .read_to_end(&mut bytes)
+        .await
+        .unwrap_or_else(|err| panic!("reading {method} {path}: {err}"));
     String::from_utf8(bytes).unwrap()
 }

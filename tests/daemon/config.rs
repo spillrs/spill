@@ -211,14 +211,13 @@ async fn platform_default_paths_work_for_daemon_and_cli() {
     let overridden: serde_json::Value = serde_json::from_slice(&overridden.stdout).unwrap();
     assert_eq!(overridden["web_listen"], serde_json::Value::Null);
     assert_eq!(overridden["listen"], "127.0.0.1:0");
-    assert_eq!(
-        overridden["download_dir"],
-        root.0.join("dl").to_str().unwrap()
-    );
-    assert_eq!(overridden["state_dir"], root.0.join("st").to_str().unwrap());
+    // getcwd resolves the /var symlink in Darwin's TMPDIR.
+    let cwd = root.0.canonicalize().unwrap();
+    assert_eq!(overridden["download_dir"], cwd.join("dl").to_str().unwrap());
+    assert_eq!(overridden["state_dir"], cwd.join("st").to_str().unwrap());
     assert_eq!(
         overridden["control_socket"],
-        root.0.join("alt.sock").to_str().unwrap()
+        cwd.join("alt.sock").to_str().unwrap()
     );
     assert_eq!(overridden["active_downloads"], 2);
     assert_eq!(overridden["active_seeds"], 500);

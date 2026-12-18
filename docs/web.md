@@ -169,9 +169,10 @@ format, metadata readiness, and per-swarm completion/tracker/DHT fields.
 
 ### `POST /api/logs`
 
-Returns a bounded tail of the configured `<state_dir>/debug.log`. There are no
-request fields; clients cannot choose a file path. Uses the control response envelope, with
-`data` containing `enabled`, `text` and `truncated`:
+Returns a bounded tail of the configured `<state_dir>/debug.log`. The request
+body is optional and ignored, with a 64 KiB limit. Clients cannot choose a file
+path. The control response envelope's `data` contains `enabled`, `text` and
+`truncated`:
 
 ```json
 {"code":0,"data":{"enabled":true,"text":"…","truncated":false},"error":null}

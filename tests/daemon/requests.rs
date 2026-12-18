@@ -279,7 +279,7 @@ async fn endgame_requests_progress_while_other_duplicates_are_stalled() {
     }
 
     const BLOCK: usize = 16384;
-    let payload: Vec<_> = (0..16 * BLOCK).map(|i| ((i / BLOCK) ^ i) as u8).collect();
+    let payload: Vec<_> = (0..32 * BLOCK).map(|i| ((i / BLOCK) ^ i) as u8).collect();
     let mut bytes = format!(
         "d4:infod6:lengthi{}e4:name1:x12:piece lengthi{}e6:pieces20:",
         payload.len(),
@@ -312,13 +312,17 @@ async fn endgame_requests_progress_while_other_duplicates_are_stalled() {
     let mut primary = connect(&address, hash, 1).await;
     let mut held = Vec::new();
     tokio::time::timeout(Duration::from_secs(5), async {
-        let first = request(&mut primary).await;
-        // Grow the normal peer window past four before withholding the tail.
+        // Grow the normal peer window past sixteen before withholding the tail.
+        for _ in 0..7 {
+            let req = request(&mut primary).await;
+            respond(&mut primary, req, &payload).await;
+        }
+        let eighth = request(&mut primary).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
-        respond(&mut primary, first, &payload).await;
-        while held.len() < 8 {
+        respond(&mut primary, eighth, &payload).await;
+        while held.len() < 16 {
             let request = request(&mut primary).await;
-            if request.begin < (8 * BLOCK) as u32 {
+            if request.begin < (16 * BLOCK) as u32 {
                 respond(&mut primary, request, &payload).await;
             } else {
                 held.push(request);
@@ -326,27 +330,39 @@ async fn endgame_requests_progress_while_other_duplicates_are_stalled() {
         }
     })
     .await
-    .expect("primary must acquire the eight tail blocks");
+    .expect("primary must acquire the sixteen tail blocks");
     primary.write_all(&[0, 0, 0, 1, 0]).await.unwrap();
+    // Wait until the daemon has processed all 16 delivered blocks before connecting stalled.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let row = daemon.call(json!({"op":"get","id":id})).await;
+            if row["downloaded_bytes"].as_u64().unwrap() == (16 * BLOCK) as u64 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("daemon must receive all sixteen warmup blocks");
 
     let mut stalled = connect(&address, hash, 2).await;
     let mut duplicates = Vec::new();
     tokio::time::timeout(Duration::from_secs(3), async {
-        for _ in 0..4 {
+        for _ in 0..8 {
             let request = request(&mut stalled).await;
             assert!(held.contains(&request));
             duplicates.push(request);
         }
     })
     .await
-    .expect("second peer must acquire four duplicate requests");
+    .expect("second peer must acquire eight duplicate requests");
     // Fast choke retains these requests: the peer may still fulfill them later.
     stalled.write_all(&[0, 0, 0, 1, 0]).await.unwrap();
 
     let mut healthy = connect(&address, hash, 3).await;
     let mut rescued = Vec::new();
     tokio::time::timeout(Duration::from_secs(3), async {
-        for _ in 0..4 {
+        for _ in 0..8 {
             let request = request(&mut healthy).await;
             assert!(held.contains(&request));
             assert!(!duplicates.contains(&request));
@@ -389,14 +405,14 @@ async fn endgame_requests_progress_while_other_duplicates_are_stalled() {
                     peers
                         .iter()
                         .any(|peer| peer["detail"]["remote_choking"] == true
-                            && peer["detail"]["assigned_requests"] == 8)
+                            && peer["detail"]["assigned_requests"] == 16)
                 );
                 assert_eq!(
                     peers
                         .iter()
                         .map(|peer| peer["detail"]["authorized_requests"].as_u64().unwrap())
                         .sum::<u64>(),
-                    16
+                    32
                 );
                 break;
             }

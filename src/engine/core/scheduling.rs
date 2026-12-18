@@ -221,13 +221,14 @@ impl Torrent {
                     request
                 };
                 let deadline = self.now + crate::engine::profile::REQUEST_TIMEOUT;
+                let was_idle = self.remotes[peer].asked.is_empty();
                 if !self.remotes[peer].asked.contains(&request) {
                     if !self.send(peer, Message::Request(request))? {
                         break;
                     }
                     self.remotes[peer].asked.push(request);
                 }
-                self.remotes[peer].download_rate.start(self.now);
+                self.remotes[peer].download_rate.start(self.now, was_idle);
 
                 self.picker.admitted(request, connection, deadline);
                 let affinity =
@@ -287,10 +288,12 @@ impl Torrent {
                     })
                     .map(|p| p.request);
                 let Some(request) = request else { break };
+                let was_idle = self.remotes[peer].asked.is_empty();
                 if !self.send(peer, Message::Request(request))? {
                     break;
                 }
                 self.remotes[peer].asked.push(request);
+                self.remotes[peer].download_rate.start(self.now, was_idle);
             }
         }
         Ok(())

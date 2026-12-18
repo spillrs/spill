@@ -8,32 +8,53 @@ use std::time::Instant;
 use std::{collections::VecDeque, io};
 
 pub(in crate::engine) const MAX_REQUESTS: usize = 500;
+const MIN_REQUESTS: u64 = 8;
+const RATE_SAMPLE_WINDOW: f64 = 0.25;
+// Reset the rate sample clock after a real idle gap while no requests were in flight.
+const IDLE_GAP: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Three seconds of useful payload, bounded independently for each connection.
 pub(in crate::engine) fn request_window(rate: u64, block_len: u32, reqq: u32) -> usize {
     (rate.saturating_mul(3) / u64::from(block_len))
-        .clamp(4, MAX_REQUESTS as u64)
+        .clamp(MIN_REQUESTS, MAX_REQUESTS as u64)
         .min(u64::from(reqq)) as usize
 }
 
 #[derive(Default)]
 pub(in crate::engine) struct DownloadRate {
     since: Option<Instant>,
+    last_received: Option<Instant>,
     bytes: u64,
     total: u64,
     rate: u64,
 }
 impl DownloadRate {
-    pub(in crate::engine) fn start(&mut self, now: Instant) {
-        self.since.get_or_insert(now);
+    pub(in crate::engine) fn start(&mut self, now: Instant, was_idle: bool) {
+        if was_idle
+            && self
+                .last_received
+                .or(self.since)
+                .is_some_and(|at| now.duration_since(at) >= IDLE_GAP)
+        {
+            self.since = Some(now);
+            self.bytes = 0;
+        } else {
+            self.since.get_or_insert(now);
+        }
     }
     pub(in crate::engine) fn received(&mut self, now: Instant, bytes: usize) {
         self.bytes = self.bytes.saturating_add(bytes as u64);
         self.total = self.total.saturating_add(bytes as u64);
+        self.last_received = Some(now);
         let since = self.since.get_or_insert(now);
         let elapsed = now.duration_since(*since).as_secs_f64();
-        if elapsed >= 0.25 {
-            self.rate = (self.bytes as f64 / elapsed) as u64;
+        if elapsed >= RATE_SAMPLE_WINDOW {
+            let sample = (self.bytes as f64 / elapsed) as u64;
+            self.rate = if self.rate == 0 {
+                sample
+            } else {
+                (self.rate + sample) / 2
+            };
             self.bytes = 0;
             *since = now;
         }

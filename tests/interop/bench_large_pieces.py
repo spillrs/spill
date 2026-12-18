@@ -298,6 +298,9 @@ def main() -> None:
         min_free_slots = None
         max_busy_peers = 0
         busy_counts = []
+        endgame_start_t = None
+        endgame_start_cpu = None
+        endgame_start_verified = None
 
         while True:
             now = time.monotonic()
@@ -310,6 +313,14 @@ def main() -> None:
             peers = transfer.get("peers") or []
             unchoked = [p for p in peers if not p["detail"]["remote_choking"]]
             busy = [p for p in unchoked if p["detail"]["assigned_requests"] > 0]
+            assigned = sum(p["detail"]["assigned_requests"] for p in peers)
+            authorized = sum(p["detail"]["authorized_requests"] for p in peers)
+            if endgame_start_t is None and (
+                authorized > assigned or downloaded + assigned * BLOCK_LEN >= args.size
+            ):
+                endgame_start_t = now
+                endgame_start_cpu, _ = proc_stats(proc.pid)
+                endgame_start_verified = verified
             free_slots = transfer.get("writer_free_slots")
             if free_slots is not None:
                 min_free_slots = free_slots if min_free_slots is None else min(min_free_slots, free_slots)
@@ -343,12 +354,19 @@ def main() -> None:
         verified_mib_s = mib / elapsed
         dup_bytes = max(0, final["downloaded_bytes"] - args.size)
         median_busy = sorted(b for b, _ in busy_counts)[len(busy_counts) // 2] if busy_counts else 0
+        steady_elapsed = (endgame_start_t - t0) if endgame_start_t is not None else elapsed
+        steady_cpu = endgame_start_cpu if endgame_start_cpu is not None else cpu_s
+        steady_mib = (endgame_start_verified / (1024 * 1024)) if endgame_start_verified is not None else mib
+        endgame_elapsed = max(0.0, elapsed - steady_elapsed)
+        endgame_cpu = max(0.0, cpu_s - steady_cpu)
         summary = {
             "size_mib": round(mib, 1),
             "piece_length_mib": round(args.piece_length / (1024 * 1024), 2),
             "fast_peers": args.fast_peers,
             "slow_peers": args.slow_peers,
             "elapsed_s": round(elapsed, 2),
+            "steady_elapsed_s": round(steady_elapsed, 2),
+            "endgame_elapsed_s": round(endgame_elapsed, 2),
             "verified_mib_s": round(verified_mib_s, 2),
             "max_stall_s": round(max_stall_s, 2),
             "median_busy_peers": median_busy,
@@ -358,6 +376,9 @@ def main() -> None:
             "hash_failed_pieces": final["hash_failed_pieces"],
             "min_writer_free_slots": min_free_slots,
             "cpu_seconds": round(cpu_s, 3),
+            "steady_cpu_seconds": round(steady_cpu, 3),
+            "steady_cpu_ms_per_mib": round(1000.0 * steady_cpu / steady_mib, 2) if steady_mib > 0 else 0.0,
+            "endgame_cpu_seconds": round(endgame_cpu, 3),
             "cpu_ms_per_mib": round(1000.0 * cpu_s / mib, 2),
             "peak_rss_mib": round(hwm_kib / 1024.0, 1),
         }

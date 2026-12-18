@@ -484,9 +484,10 @@ async fn serve(
             ),
         )
     })?;
+    #[allow(clippy::useless_conversion, reason = "rustix uses a u16 mode on macOS")]
     std::fs::set_permissions(
         &config.control_socket,
-        std::fs::Permissions::from_mode(socket_mode),
+        std::fs::Permissions::from_mode(socket_mode.into()),
     )?;
     let db = catalog::Catalog::open(&config.state_dir.join("catalog.sqlite"))
         .map_err(io::Error::other)?;

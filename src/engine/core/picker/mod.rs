@@ -44,8 +44,11 @@ pub(in crate::engine) struct Piece {
     pub(super) sources: Vec<(BlockRequest, ConnectionId)>,
     requests: Vec<Pending>,
 }
-// Leave replay headroom beneath the independent M1 queue + piece/peer bound.
+// Replay-cache ceiling for in-RAM piece verification in `live.rs`.
 pub(in crate::engine) const PIECE_BYTES: u64 = 12 * 1024 * 1024;
+// Local-disk scheduling target; payload streams straight to disk under `write_queue_bytes`,
+// so active pieces only hold block-tracking metadata.
+const LOCAL_ACTIVE_BYTES: u64 = 512 * 1024 * 1024;
 
 struct PieceBudget {
     piece_length: u64,
@@ -87,7 +90,7 @@ impl Picker {
         seed: u64,
     ) -> io::Result<Self> {
         let piece_length = u64::from(layout.piece_length());
-        let slots = PIECE_BYTES.div_ceil(piece_length).clamp(2, 64) as usize;
+        let slots = (LOCAL_ACTIVE_BYTES / piece_length).clamp(2, 64) as usize;
         let mut picker = Self::new(window, source_limit, slots, seed)?;
         picker.byte_budget = Some(PieceBudget {
             piece_length,
@@ -147,12 +150,7 @@ impl Picker {
         if let Some(assembly) = &self.assembly {
             return Some(u64::from(assembly.budget.bytes / 2));
         }
-        Some(self.byte_budget.as_ref().map_or(u64::MAX, |budget| {
-            let bytes: u64 = active.map(|p| budget.length(p.index)).sum();
-            // Profiles may admit pieces larger than the budget. Allow one alone
-            // rather than deadlocking; oversize pieces still run alone.
-            PIECE_BYTES.max(budget.piece_length) - bytes
-        }))
+        Some(u64::MAX)
     }
     fn fits(&self, index: u32, remaining: u64) -> bool {
         self.byte_budget.as_ref().is_none_or(|budget| {
@@ -344,8 +342,8 @@ impl Picker {
         let Some(assembly) = self.reserve_assembly(index) else {
             return Ok(false);
         };
-        let sources = Vec::with_capacity(self.window.min(self.source_limit));
-        let requests = Vec::with_capacity(self.window.min(self.source_limit));
+        let sources = Vec::new();
+        let requests = Vec::new();
         self.unrequested(index, true);
         self.pieces.insert(
             index,

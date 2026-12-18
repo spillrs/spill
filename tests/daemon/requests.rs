@@ -431,3 +431,142 @@ async fn endgame_requests_progress_while_other_duplicates_are_stalled() {
     assert_eq!(std::fs::read(root.0.join("downloads/x")).unwrap(), payload);
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn large_pieces_download_concurrently_despite_stalled_tail_block() {
+    use spill::protocol::peer::{
+        Handshake,
+        message::{BlockRequest, Message},
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+    };
+
+    async fn connect(address: &str, hash: [u8; 20], id: u8) -> TcpStream {
+        let mut peer = TcpStream::connect(address).await.unwrap();
+        let mut reserved = [0; 8];
+        reserved[7] = 4;
+        peer.write_all(
+            &Handshake {
+                reserved,
+                info_hash: hash,
+                peer_id: [id; 20],
+            }
+            .encode(),
+        )
+        .await
+        .unwrap();
+        let mut hello = [0; 68];
+        peer.read_exact(&mut hello).await.unwrap();
+        // Fast HaveAll (14) + Unchoke (1).
+        peer.write_all(&[0, 0, 0, 1, 14, 0, 0, 0, 1, 1])
+            .await
+            .unwrap();
+        peer
+    }
+    async fn next_request(peer: &mut TcpStream) -> BlockRequest {
+        loop {
+            let len = peer.read_u32().await.unwrap() as usize;
+            let mut bytes = vec![0; 4 + len];
+            bytes[..4].copy_from_slice(&(len as u32).to_be_bytes());
+            peer.read_exact(&mut bytes[4..]).await.unwrap();
+            if let Message::Request(request) = Message::decode(&bytes, 1024 * 1024).unwrap().0 {
+                return request;
+            }
+        }
+    }
+
+    const PIECE_LEN: usize = 16 * 1024 * 1024;
+    let pieces = [vec![0x5au8; PIECE_LEN], vec![0xa5u8; PIECE_LEN]];
+    let mut metainfo = format!(
+        "d4:infod6:lengthi{}e4:name1:x12:piece lengthi{}e6:pieces40:",
+        2 * PIECE_LEN,
+        PIECE_LEN
+    )
+    .into_bytes();
+    for piece in &pieces {
+        metainfo.extend_from_slice(&sha1::Sha1::digest(piece));
+    }
+    metainfo.extend_from_slice(b"ee");
+    let hash = *spill::engine::parse_owned(&metainfo)
+        .unwrap()
+        .info_hash()
+        .v1()
+        .unwrap()
+        .as_bytes();
+
+    let root = Temp::new();
+    let mut daemon = Daemon::start(
+        &root.0,
+        DaemonConfig {
+            web_seeds: false,
+            write_queue_bytes: None,
+            ..Default::default()
+        },
+    )
+    .await;
+    let id = daemon.add(&metainfo, None).await;
+    daemon.state(&id, "downloading").await;
+    let address = daemon.call(json!({"op":"health"})).await["listen"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // First peer accepts a block of the initial 16 MiB piece and stalls without replying.
+    let mut stalled = connect(&address, hash, 1).await;
+    let stalled_req = tokio::time::timeout(Duration::from_secs(5), next_request(&mut stalled))
+        .await
+        .expect("stalled peer must receive a request");
+    let other_piece = 1 - stalled_req.index;
+
+    // Healthy peer serves every requested block; it must start and verify the second
+    // 16 MiB piece concurrently without waiting for the 30-second request timeout.
+    let mut healthy = connect(&address, hash, 2).await;
+    let mut saw_other_piece = false;
+    let serve = tokio::spawn(async move {
+        let mut buf = Vec::with_capacity(16384 + 13);
+        while let Ok(len) = healthy.read_u32().await {
+            let mut bytes = vec![0; 4 + len as usize];
+            bytes[..4].copy_from_slice(&len.to_be_bytes());
+            if healthy.read_exact(&mut bytes[4..]).await.is_err() {
+                break;
+            }
+            if let Ok((Message::Request(req), _)) = Message::decode(&bytes, 1024 * 1024) {
+                if req == stalled_req {
+                    continue;
+                }
+                if req.index == other_piece {
+                    saw_other_piece = true;
+                }
+                let start = req.begin as usize;
+                let msg = Message::Piece {
+                    index: req.index,
+                    begin: req.begin,
+                    block: &pieces[req.index as usize][start..start + req.length as usize],
+                };
+                buf.resize(msg.encoded_len(1024 * 1024).unwrap(), 0);
+                msg.encode(&mut buf, 1024 * 1024).unwrap();
+                if healthy.write_all(&buf).await.is_err() {
+                    break;
+                }
+            }
+        }
+        saw_other_piece
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let row = daemon.call(json!({"op":"get","id":id})).await;
+            if row["verified_bytes"].as_u64().unwrap() == PIECE_LEN as u64 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("second 16 MiB piece must verify concurrently while first piece is stalled");
+
+    daemon.stop().await;
+    assert!(serve.await.unwrap());
+}

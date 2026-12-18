@@ -421,8 +421,29 @@ async fn endgame_requests_progress_while_other_duplicates_are_stalled() {
     })
     .await
     .expect("JSON must expose the stalled Fast peers and outstanding requests");
-    for request in duplicates {
-        respond(&mut stalled, request, &payload).await;
+    // Disconnecting a duplicate holder must make its blocks eligible for reassignment
+    // to another peer without ever authorizing a third copy.
+    drop(stalled);
+    let mut reassigned = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        for _ in 0..8 {
+            let request = request(&mut fourth).await;
+            assert!(duplicates.contains(&request));
+            assert!(!reassigned.contains(&request));
+            reassigned.push(request);
+        }
+    })
+    .await
+    .expect("fourth peer must receive the disconnected duplicate holder's eight blocks");
+    let mut fifth = connect(&address, hash, 5).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), request(&mut fifth))
+            .await
+            .is_err(),
+        "reassigned duplicates must still not authorize a third copy"
+    );
+    for request in reassigned {
+        respond(&mut fourth, request, &payload).await;
     }
     for request in rescued {
         respond(&mut healthy, request, &payload).await;

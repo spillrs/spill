@@ -61,14 +61,18 @@ impl Torrent {
         }) {
             self.peer_cursor = position;
         }
-        for peer in &mut self.remotes {
-            if peer.wire_mode == crate::protocol::peer::message::WireMode::V2 {
-                for &request in peer.asked.iter().filter(|r| r.index == index) {
-                    peer.kept
-                        .push((request, self.now + crate::engine::profile::REQUEST_TIMEOUT));
-                }
-            }
-            peer.asked.retain(|request| request.index != index);
+        let deadline = self.now + crate::engine::profile::REQUEST_TIMEOUT;
+        for peer in 0..self.remotes.len() {
+            let v2 = self.remotes[peer].wire_mode == crate::protocol::peer::message::WireMode::V2;
+            self.retain_peer_asked(
+                peer,
+                |request| request.index != index,
+                |this, request| {
+                    if v2 {
+                        this.remotes[peer].kept.push((request, deadline));
+                    }
+                },
+            );
         }
         let retry = self.picker.retry_piece(index, self.now)?;
         Ok(Event::PieceRetry {

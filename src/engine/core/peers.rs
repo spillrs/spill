@@ -418,6 +418,9 @@ impl Torrent {
         };
         let result: io::Result<()> = Ok(());
         let departed = self.remotes.swap_remove(position);
+        for &request in departed.asked.iter() {
+            self.record_unask(request);
+        }
         self.remote_slots.remove(&connection);
         if let Some(moved) = self.remotes.get(position) {
             self.remote_slots.insert(moved.connection, position);

@@ -440,12 +440,18 @@ impl Picker {
             .first_key_value()
             .map(|(&deadline, _)| deadline)
     }
+    pub(in crate::engine) fn has_assignable_blocks(&self, index: u32) -> bool {
+        self.not_live != 0 || super::has(&self.unrequested, index)
+    }
     pub(in crate::engine) fn next_request(
         &mut self,
         index: u32,
         layout: &Layout<'_>,
         now: Instant,
     ) -> Option<BlockRequest> {
+        if !self.has_assignable_blocks(index) {
+            return None;
+        }
         if self
             .piece(index)?
             .retry_deadline
@@ -462,23 +468,28 @@ impl Picker {
             piece.reserved = true;
             piece.assembly = assembly;
         }
-        for pending in self.requests(index) {
-            if pending.connection.is_none() {
-                if !pending.can_reassign(crate::engine::profile::MAX_REASSIGNMENTS) {
-                    let piece = self.pieces.get_mut(&index)?;
-                    for request in &mut piece.requests {
-                        if request.connection.is_none() {
-                            request.reassignments = 0;
-                            request.retry_grant = true;
+        if self.not_live != 0 {
+            for pending in self.requests(index) {
+                if pending.connection.is_none() {
+                    if !pending.can_reassign(crate::engine::profile::MAX_REASSIGNMENTS) {
+                        let piece = self.pieces.get_mut(&index)?;
+                        for request in &mut piece.requests {
+                            if request.connection.is_none() {
+                                request.reassignments = 0;
+                                request.retry_grant = true;
+                            }
                         }
+                        let deadline = now + crate::engine::profile::STALL_RETRY_INITIAL;
+                        change_deadline(&mut self.deadlines, piece.retry_deadline, Some(deadline));
+                        piece.retry_deadline = Some(deadline);
+                        return None;
                     }
-                    let deadline = now + crate::engine::profile::STALL_RETRY_INITIAL;
-                    change_deadline(&mut self.deadlines, piece.retry_deadline, Some(deadline));
-                    piece.retry_deadline = Some(deadline);
-                    return None;
+                    return Some(pending.request);
                 }
-                return Some(pending.request);
             }
+        }
+        if !super::has(&self.unrequested, index) {
+            return None;
         }
         let full = self.request_count() >= self.window;
         let piece = self.pieces.get_mut(&index)?;

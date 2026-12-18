@@ -111,6 +111,78 @@ impl Torrent {
         }
         Ok(())
     }
+    pub(super) fn record_ask(&mut self, request: BlockRequest) {
+        let count = self
+            .asked_counts
+            .entry((request.index, request.begin, request.length))
+            .or_default();
+        *count += 1;
+        match *count {
+            1 => {
+                self.single_asked.push(request);
+            }
+            2 => {
+                self.single_asked.remove_request(&request);
+            }
+            _ => {}
+        }
+    }
+    pub(super) fn record_unask(&mut self, request: BlockRequest) -> u16 {
+        let key = (request.index, request.begin, request.length);
+        let count = self
+            .asked_counts
+            .get_mut(&key)
+            .expect("unasked request missing from asked_counts");
+        *count -= 1;
+        let remaining = *count;
+        match remaining {
+            0 => {
+                self.asked_counts.remove(&key);
+                self.single_asked.remove_request(&request);
+            }
+            1 => {
+                self.single_asked.push(request);
+            }
+            _ => {}
+        }
+        remaining
+    }
+    pub(super) fn ask_peer(&mut self, peer: usize, request: BlockRequest) {
+        if self.remotes[peer].asked.push(request) {
+            self.record_ask(request);
+        }
+    }
+    pub(super) fn unask_peer(&mut self, peer: usize, request: BlockRequest) -> Option<u16> {
+        self.remotes[peer]
+            .asked
+            .remove_request(&request)
+            .then(|| self.record_unask(request))
+    }
+    pub(super) fn clear_peer_asked(&mut self, peer: usize) {
+        for index in 0..self.remotes[peer].asked.len() {
+            let request = self.remotes[peer].asked[index];
+            self.record_unask(request);
+        }
+        self.remotes[peer].asked.clear();
+    }
+    pub(super) fn retain_peer_asked(
+        &mut self,
+        peer: usize,
+        mut keep: impl FnMut(&BlockRequest) -> bool,
+        mut on_remove: impl FnMut(&mut Self, BlockRequest),
+    ) {
+        let mut index = 0;
+        while index < self.remotes[peer].asked.len() {
+            let request = self.remotes[peer].asked[index];
+            if keep(&request) {
+                index += 1;
+            } else {
+                self.remotes[peer].asked.remove_request(&request);
+                self.record_unask(request);
+                on_remove(self, request);
+            }
+        }
+    }
     pub(super) fn schedule_requests(&mut self) -> io::Result<()> {
         if self.write_capacity == 0 {
             return Ok(());
@@ -152,6 +224,7 @@ impl Torrent {
                     .pieces()
                     .filter(|p| {
                         !p.hashing
+                            && self.picker.has_assignable_blocks(p.index)
                             && eligible(&self.remotes[peer], p.index)
                             && !self.remotes[peer]
                                 .kept
@@ -226,7 +299,7 @@ impl Torrent {
                     if !self.send(peer, Message::Request(request))? {
                         break;
                     }
-                    self.remotes[peer].asked.push(request);
+                    self.ask_peer(peer, request);
                 }
                 self.remotes[peer].download_rate.start(self.now, was_idle);
 
@@ -253,10 +326,47 @@ impl Torrent {
     }
     pub(super) fn schedule_endgame(&mut self) -> io::Result<()> {
         // Stalled duplicates must not block unrelated endgame requests.
-        if !self.picker.endgame() {
+        if !self.picker.endgame() || self.single_asked.is_empty() {
+            return Ok(());
+        }
+        let any_ready = self.remotes.iter().any(|remote| {
+            if !ready(remote) || remote.web_seed || remote.output_blocked {
+                return false;
+            }
+            let window = remote.download_rate.window(
+                crate::engine::profile::BLOCK_LEN,
+                remote.extensions.request_queue,
+            );
+            remote.asked.len() < window
+                && remote.asked.len() + remote.kept.len() < peer::MAX_REQUESTS
+        });
+        if !any_ready {
+            return Ok(());
+        }
+        // Build duplicate-eligible candidates once per pass from single-copy requests.
+        self.endgame_candidates.clear();
+        for &request in self.single_asked.iter() {
+            let Some(pending) = self.picker.pending(request) else {
+                continue;
+            };
+            let Some(owner) = pending.connection else {
+                continue;
+            };
+            if self
+                .picker
+                .piece(request.index)
+                .is_some_and(|piece| !piece.isolated)
+            {
+                self.endgame_candidates.push((request, owner));
+            }
+        }
+        if self.endgame_candidates.is_empty() {
             return Ok(());
         }
         for peer in 0..self.remotes.len() {
+            if self.endgame_candidates.is_empty() {
+                break;
+            }
             let remote = &self.remotes[peer];
             if !ready(remote) || remote.web_seed || remote.output_blocked {
                 continue;
@@ -265,35 +375,29 @@ impl Torrent {
                 crate::engine::profile::BLOCK_LEN,
                 remote.extensions.request_queue,
             );
-            while self.remotes[peer].asked.len() < window
+            let mut cursor = 0;
+            while cursor < self.endgame_candidates.len()
+                && self.remotes[peer].asked.len() < window
                 && self.remotes[peer].asked.len() + self.remotes[peer].kept.len()
                     < peer::MAX_REQUESTS
             {
+                let (request, owner) = self.endgame_candidates[cursor];
                 let remote = &self.remotes[peer];
-                let request = self
-                    .picker
-                    .all_requests()
-                    .find(|p| {
-                        p.connection.is_some_and(|c| c != remote.connection)
-                            && eligible(remote, p.request.index)
-                            && !self.picker.piece(p.request.index).expect("piece").isolated
-                            && !remote.asked.contains(&p.request)
-                            && !remote.kept.iter().any(|(r, _)| *r == p.request)
-                            && self
-                                .remotes
-                                .iter()
-                                .filter(|r| r.asked.contains(&p.request))
-                                .count()
-                                < 2
-                    })
-                    .map(|p| p.request);
-                let Some(request) = request else { break };
-                let was_idle = self.remotes[peer].asked.is_empty();
+                if owner == remote.connection
+                    || !eligible(remote, request.index)
+                    || remote.asked.contains(&request)
+                    || remote.kept.iter().any(|(r, _)| *r == request)
+                {
+                    cursor += 1;
+                    continue;
+                }
+                let was_idle = remote.asked.is_empty();
                 if !self.send(peer, Message::Request(request))? {
                     break;
                 }
-                self.remotes[peer].asked.push(request);
+                self.ask_peer(peer, request);
                 self.remotes[peer].download_rate.start(self.now, was_idle);
+                self.endgame_candidates.swap_remove(cursor);
             }
         }
         Ok(())

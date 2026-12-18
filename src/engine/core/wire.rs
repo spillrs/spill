@@ -50,11 +50,10 @@ impl Torrent {
             if !self.send(peer, Message::Cancel(request))? {
                 return Ok(());
             }
-            let remote = &mut self.remotes[peer];
-            if remote.asked.remove_request(&request)
-                && remote.wire_mode == crate::protocol::peer::message::WireMode::V2
+            if self.unask_peer(peer, request).is_some()
+                && self.remotes[peer].wire_mode == crate::protocol::peer::message::WireMode::V2
             {
-                remote
+                self.remotes[peer]
                     .kept
                     .push((request, self.now + crate::engine::profile::REQUEST_TIMEOUT));
             }
@@ -271,7 +270,7 @@ impl Torrent {
                 .find(|r| r.index == index && r.begin == begin)
                 .copied()
                 .expect("authorized v2 piece");
-            self.remotes[position].asked.remove_request(&request);
+            self.unask_peer(position, request);
         } else if let Err(error) = self.remotes[position].unsolicited.charge(wire_bytes) {
             self.retire_peer(position, error)?;
             return Ok(None);

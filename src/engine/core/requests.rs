@@ -32,12 +32,13 @@ impl Asked {
     pub(in crate::engine) fn contains(&self, r: &BlockRequest) -> bool {
         self.positions.contains_key(&key(r))
     }
-    pub(in crate::engine) fn push(&mut self, r: BlockRequest) {
+    pub(in crate::engine) fn push(&mut self, r: BlockRequest) -> bool {
         if self.contains(&r) {
-            return;
+            return false;
         }
         self.positions.insert(key(&r), self.items.len());
         self.items.push(r);
+        true
     }
     pub(in crate::engine) fn remove_request(&mut self, r: &BlockRequest) -> bool {
         let Some(position) = self.positions.remove(&key(r)) else {
@@ -52,17 +53,6 @@ impl Asked {
     pub(in crate::engine) fn clear(&mut self) {
         self.items.clear();
         self.positions.clear();
-    }
-    pub(in crate::engine) fn retain(&mut self, mut keep: impl FnMut(&BlockRequest) -> bool) {
-        let mut position = 0;
-        while position < self.items.len() {
-            let r = self.items[position];
-            if keep(&r) {
-                position += 1;
-            } else {
-                self.remove_request(&r);
-            }
-        }
     }
 }
 

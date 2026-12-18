@@ -56,15 +56,18 @@ impl Torrent {
         }
         // Fast (and v2) peers still owe an explicit answer for each request.
         if !peer.rejects_requests() {
+            let connection = peer.connection;
             let deadline = self.now + crate::engine::profile::REQUEST_TIMEOUT;
-            peer.asked.retain(|request| {
-                if request.index != index {
-                    return true;
-                }
-                self.picker.rejected(*request, peer.connection, deadline);
-                false
-            });
-            peer.cancels.retain(|request| request.index != index);
+            self.retain_peer_asked(
+                position,
+                |request| request.index != index,
+                |this, request| {
+                    this.picker.rejected(request, connection, deadline);
+                },
+            );
+            self.remotes[position]
+                .cancels
+                .retain(|request| request.index != index);
         }
         self.release_or_restart_isolated(position, index)?;
         self.deferred.push_back(Event::PieceWithdrawn {
@@ -294,19 +297,18 @@ impl Torrent {
                 if let Some(kept) = peer.kept.iter().position(|(r, _)| *r == request) {
                     peer.kept.swap_remove(kept);
                     self.mark_all_dirty();
-                } else if peer.asked.contains(&request) {
-                    peer.asked.remove_request(&request);
+                } else if self.unask_peer(position, request).is_some() {
                     let deadline = self.now + crate::engine::profile::REQUEST_TIMEOUT;
                     let primary = self.picker.rejected(request, connection, deadline);
                     if primary {
                         self.peer_cursor = position + 1;
                     }
 
-                    if peer.choked {
-                        clear(&mut peer.allowed_fast, request.index);
+                    if self.remotes[position].choked {
+                        clear(&mut self.remotes[position].allowed_fast, request.index);
                     }
                     self.release_or_restart_isolated(position, request.index)?;
-                } else if let Err(error) = peer.unsolicited.charge(wire_bytes) {
+                } else if let Err(error) = self.remotes[position].unsolicited.charge(wire_bytes) {
                     self.retire_peer(position, error)?;
                 }
             }
@@ -325,8 +327,8 @@ impl Torrent {
                 peer.choked = true;
                 let deadline = self.now + crate::engine::profile::REQUEST_TIMEOUT;
                 if !peer.rejects_requests() {
-                    peer.asked.clear();
                     peer.cancels.clear();
+                    self.clear_peer_asked(position);
                     self.picker.on_peer_gone(connection, deadline, true);
                 }
             }
@@ -383,13 +385,17 @@ impl Torrent {
                 peer.last_useful = self.now;
                 self.useful_at = self.now;
                 self.picker.on_block(fulfilled, connection)?;
-                peer.asked.remove_request(&fulfilled);
-                // Picker fulfillment identifies exactly the cancel key;
-                // do not scan every peer's whole authorization window.
-                for other in &mut self.remotes {
-                    if other.asked.contains(&fulfilled) {
-                        other.cancels.push_back(fulfilled);
-                        other.dirty = true;
+                // Only scan peers for cancellation when another peer still holds this block.
+                if self
+                    .unask_peer(position, fulfilled)
+                    .expect("fulfilled request was authorized")
+                    > 0
+                {
+                    for other in &mut self.remotes {
+                        if other.asked.contains(&fulfilled) {
+                            other.cancels.push_back(fulfilled);
+                            other.dirty = true;
+                        }
                     }
                 }
                 return Ok(Some(Event::Block {

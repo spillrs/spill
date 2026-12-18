@@ -1,4 +1,4 @@
-//! Intent reconciliation on one current-thread runtime; every admitted owner is joined.
+//! Intent reconciliation across admitted torrents; every admitted owner is joined.
 use crate::{
     catalog::{self, Catalog, Intent, Row},
     config::Config,

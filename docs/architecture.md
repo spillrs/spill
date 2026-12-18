@@ -25,9 +25,9 @@ owns its lifecycle and transfer state. Its deterministic core takes inputs and
 returns actions; the runtime performs those actions and feeds results back.
 Protocol and scheduling decisions stay in the core, not in transport or storage.
 
-The daemon uses a single-threaded Tokio runtime. Embedded applications supply
-their own current-thread or multithread runtime. Blocking filesystem operations
-and hashing run on Tokio's blocking pool.
+The daemon uses a bounded multi-threaded Tokio runtime (2–4 worker threads).
+Embedded applications supply their own current-thread or multithread runtime.
+Blocking filesystem operations and hashing run on Tokio's blocking pool.
 
 Bounded queues connect peer I/O, transfer state, and the per-torrent writer.
 Backpressure prevents a slow disk or peer from creating an unbounded payload

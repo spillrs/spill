@@ -52,6 +52,7 @@ daemon = [
     "dep:toml",
     "dep:axum",
     "dep:tracing-subscriber",
+    "tokio/rt-multi-thread",
     "tokio/signal",
     "rustix/process",
 ]

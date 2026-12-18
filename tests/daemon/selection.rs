@@ -108,8 +108,17 @@ async fn file_selection_fetches_boundary_bytes_but_not_skipped_pieces() {
             "file_priorities":["normal","normal","normal"]
         }}))
         .await;
-    let row = daemon.state(&id, "seeding").await;
-    assert_eq!(row["verified_bytes"], 12);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let row = daemon.call(json!({"op":"get","id":id})).await;
+            if row["state"] == "seeding" && row["verified_bytes"] == 12 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("expanded selection must fetch missing pieces and return to seeding");
     assert_eq!(
         std::fs::read(root.0.join("downloads/test/b")).unwrap(),
         b"DEFGH"

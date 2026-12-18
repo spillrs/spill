@@ -1,4 +1,4 @@
-//! One user, one Linux and macOS daemon, one current-thread runtime.
+//! One user, one Linux and macOS daemon.
 mod bep46;
 mod catalog;
 mod cli;
@@ -155,10 +155,21 @@ fn main() -> ExitCode {
             }
         };
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
+    let runtime = match &cli.command {
+        cli::Command::Serve(_) => {
+            let workers = std::thread::available_parallelism()
+                .map_or(2, usize::from)
+                .clamp(2, 4);
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(workers)
+                .enable_all()
+                .build()
+        }
+        _ => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build(),
+    }
+    .expect("runtime");
     let code = runtime.block_on(async {
         match cli.command {
             cli::Command::Create(_)

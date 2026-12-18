@@ -363,8 +363,18 @@ impl Shell {
                 .await
                 .expect_err("active storage writer cannot exit successfully"));
         }
+        if self
+            .writer
+            .as_ref()
+            .is_some_and(|w| w.capacity() != self.writes)
+        {
+            self.refresh_capacity()?;
+            if let Some(event) = self.events.pop_front() {
+                return Ok(Some(event));
+            }
+        }
         let storage_work = self.writer.as_ref().is_some_and(|w| w.has_job());
-        let full = self.writer.as_ref().is_some_and(|w| w.capacity() == 0);
+        let full = self.writer.is_some() && self.writes == 0;
         self.peers.pause_reads(full);
         let at = self.wake_at;
         let storage_capacity = self.writer.as_ref().map(Writer::capacity_changed);

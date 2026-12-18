@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""Local reproducible large-piece swarm benchmark (fast seeders + slow stragglers).
+
+Runs entirely on loopback against the real `spill` binary with zero public network
+access, measuring verified throughput, stall intervals, peer utilization, duplicate
+bytes, writer queue occupancy, CPU per MiB, and peak RSS.
+"""
+import argparse
+import asyncio
+import base64
+import hashlib
+import http.server
+import json
+import os
+import pathlib
+import socket
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.parse
+
+from transmission_smoke import bencode, byte_size, control, wait_for, write_config
+
+BLOCK_LEN = 16384
+
+
+def piece_byte(index: int) -> int:
+    return ((index * 37 + 17) & 0xFF) or 1
+
+
+def make_metainfo(size: int, piece_length: int, tracker_url: str) -> tuple[bytes, bytes, int]:
+    """Build v1 metainfo without keeping the full payload resident in Python memory."""
+    hashes = bytearray()
+    remaining = size
+    index = 0
+    chunk_buf = 1024 * 1024
+    while remaining > 0:
+        plen = min(piece_length, remaining)
+        fill = bytes([piece_byte(index)])
+        h = hashlib.sha1()
+        left = plen
+        while left > 0:
+            step = min(chunk_buf, left)
+            h.update(fill * step)
+            left -= step
+        hashes.extend(h.digest())
+        remaining -= plen
+        index += 1
+    info = {
+        b"length": size,
+        b"name": b"bench.bin",
+        b"piece length": piece_length,
+        b"pieces": bytes(hashes),
+    }
+    info_bencoded = bencode(info)
+    info_hash = hashlib.sha1(info_bencoded).digest()
+    torrent = bencode({b"announce": tracker_url.encode(), b"info": info})
+    return torrent, info_hash, index
+
+
+class SeederSwarm:
+    def __init__(self, info_hash: bytes, piece_count: int, piece_length: int,
+                 fast_peers: int, slow_peers: int, fast_rate: int, slow_rate: int, rtt_ms: float):
+        self.info_hash = info_hash
+        self.piece_count = piece_count
+        self.piece_length = piece_length
+        self.fast_peers = fast_peers
+        self.slow_peers = slow_peers
+        self.fast_rate = fast_rate
+        self.slow_rate = slow_rate
+        self.rtt_s = rtt_ms / 1000.0
+        self.ports: list[int] = []
+        self._loop = asyncio.new_event_loop()
+        self._ready = threading.Event()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> list[int]:
+        self._thread.start()
+        self._ready.wait(10)
+        return list(self.ports)
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join(timeout=5)
+
+    def _run(self) -> None:
+        asyncio.set_event_loop(self._loop)
+        self._loop.run_until_complete(self._bind_all())
+        self._ready.set()
+        try:
+            self._loop.run_forever()
+        finally:
+            pending = asyncio.all_tasks(self._loop)
+            for task in pending:
+                task.cancel()
+            if pending:
+                self._loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            self._loop.close()
+
+    async def _bind_all(self) -> None:
+        configs = [(i, self.fast_rate) for i in range(self.fast_peers)] + [
+            (self.fast_peers + i, self.slow_rate) for i in range(self.slow_peers)
+        ]
+        for idx, rate_bps in configs:
+            peer_id = f"-BN0001-{idx:012d}".encode()[:20]
+
+            async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+                             pid=peer_id, rate=rate_bps):
+                await self._serve_peer(reader, writer, pid, rate)
+
+            server = await asyncio.start_server(handle, "127.0.0.1", 0, backlog=16)
+            port = server.sockets[0].getsockname()[1]
+            self.ports.append(port)
+
+    async def _serve_peer(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+                          peer_id: bytes, rate_bps: int) -> None:
+        try:
+            hello = await reader.readexactly(68)
+            if hello[28:48] != self.info_hash:
+                return
+            reserved = bytearray(8)
+            reserved[7] = 0x04  # BEP 6 Fast extension
+            writer.write(b"\x13BitTorrent protocol" + bytes(reserved) + self.info_hash + peer_id)
+            # HaveAll (14) + Unchoke (1)
+            writer.write(struct.pack("!IBIB", 1, 14, 1, 1))
+            await writer.drain()
+
+            # Separate reader and paced sender so pipelined requests overlap across RTT
+            # without accumulating idle burst credit on slow peers.
+            queue: asyncio.Queue[tuple[float, int, int, int] | None] = asyncio.Queue(maxsize=2048)
+
+            async def sender() -> None:
+                next_send = time.monotonic()
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        return
+                    deliver_at, index, begin, req_len = item
+                    now = time.monotonic()
+                    target = deliver_at
+                    if rate_bps > 0:
+                        target = max(target, next_send)
+                    if target > now:
+                        await asyncio.sleep(target - now)
+                    now = time.monotonic()
+                    if rate_bps > 0:
+                        next_send = max(next_send, now) + req_len / rate_bps
+                    block = bytes([piece_byte(index)]) * req_len
+                    header = struct.pack("!IBII", 9 + req_len, 7, index, begin)
+                    writer.write(header)
+                    writer.write(block)
+                    await writer.drain()
+
+            send_task = asyncio.create_task(sender())
+            try:
+                while not self._stop.is_set():
+                    prefix = await reader.readexactly(4)
+                    (length,) = struct.unpack("!I", prefix)
+                    if length == 0:
+                        continue
+                    body = await reader.readexactly(length)
+                    msg_id = body[0]
+                    if msg_id == 6 and length == 13:  # Request
+                        index, begin, req_len = struct.unpack("!III", body[1:13])
+                        if index >= self.piece_count:
+                            continue
+                        deliver_at = time.monotonic() + self.rtt_s
+                        await queue.put((deliver_at, index, begin, req_len))
+            finally:
+                send_task.cancel()
+                try:
+                    await send_task
+                except (asyncio.CancelledError, ConnectionError, OSError):
+                    pass
+        except (asyncio.IncompleteReadError, ConnectionError, asyncio.CancelledError, OSError):
+            pass
+        finally:
+            try:
+                writer.close()
+            except OSError:
+                pass
+
+
+def proc_stats(pid: int) -> tuple[float, int]:
+    """Return (cpu_seconds, vm_hwm_kib) from /proc/<pid>."""
+    ticks = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
+    stat = pathlib.Path(f"/proc/{pid}/stat").read_text()
+    fields = stat[stat.rfind(")") + 2:].split()
+    cpu_s = (int(fields[11]) + int(fields[12])) / ticks
+    hwm_kib = 0
+    for line in pathlib.Path(f"/proc/{pid}/status").read_text().splitlines():
+        if line.startswith("VmHWM:"):
+            hwm_kib = int(line.split()[1])
+            break
+    return cpu_s, hwm_kib
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--size", type=byte_size, default=2 * 1024**3, help="total payload size (default 2GiB)")
+    parser.add_argument("--piece-length", type=byte_size, default=16 * 1024**2, help="piece length (default 16MiB)")
+    parser.add_argument("--fast-peers", type=int, default=8, help="number of fast seeder peers")
+    parser.add_argument("--slow-peers", type=int, default=2, help="number of slow straggler peers")
+    parser.add_argument("--fast-rate", type=byte_size, default=0, help="per-fast-peer byte/s cap (0 = unlimited)")
+    parser.add_argument("--slow-rate", type=byte_size, default=24 * 1024, help="per-slow-peer byte/s cap (default 24KiB)")
+    parser.add_argument("--rtt-ms", type=float, default=0.0, help="simulated pipelined RTT latency in ms")
+    parser.add_argument("--timeout", type=float, default=120.0, help="timeout in seconds")
+    parser.add_argument("--no-utp", action="store_true", help="disable uTP in daemon config")
+    parser.add_argument("--release", action="store_true", help="build target/release/spill first")
+    parser.add_argument("--daemon", type=pathlib.Path, default=pathlib.Path("target/release/spill"))
+    parser.add_argument("--keep", action="store_true", help="keep temporary directory")
+    args = parser.parse_args()
+
+    if args.release:
+        subprocess.run(["cargo", "build", "--release", "--locked"], check=True)
+        args.daemon = pathlib.Path("target/release/spill")
+    if not args.daemon.exists():
+        raise SystemExit(f"daemon binary not found: {args.daemon} (pass --release or --daemon PATH)")
+
+    root = pathlib.Path(tempfile.mkdtemp(prefix="spill-bench-"))
+    ports: list[int] = []
+
+    class TrackerHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path != "/announce":
+                self.send_error(404)
+                return
+            compact = b"".join(socket.inet_aton("127.0.0.1") + struct.pack("!H", p) for p in ports)
+            body = bencode({b"interval": 5, b"complete": len(ports), b"incomplete": 1, b"peers": compact})
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *unused):
+            pass
+
+    tracker = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TrackerHandler)
+    tracker_port = tracker.server_address[1]
+    threading.Thread(target=tracker.serve_forever, daemon=True).start()
+    tracker_url = f"http://127.0.0.1:{tracker_port}/announce"
+
+    torrent_bytes, info_hash, piece_count = make_metainfo(args.size, args.piece_length, tracker_url)
+    torrent_path = root / "bench.torrent"
+    torrent_path.write_bytes(torrent_bytes)
+
+    swarm = SeederSwarm(
+        info_hash, piece_count, args.piece_length,
+        args.fast_peers, args.slow_peers, args.fast_rate, args.slow_rate, args.rtt_ms,
+    )
+    ports.extend(swarm.start())
+
+    state_dir = root / "state"
+    download_dir = root / "downloads"
+    socket_path = root / "control.sock"
+    config_path = root / "spill.toml"
+    state_dir.mkdir()
+    download_dir.mkdir()
+    write_config(
+        config_path,
+        state=state_dir,
+        destination=download_dir,
+        control_socket=socket_path,
+        host="127.0.0.1",
+        trackers=True,
+        dht=False,
+        pex=False,
+        web_seeds=False,
+        utp=not args.no_utp,
+        peer_encryption="allowed",
+    )
+
+    stderr_log = (root / "daemon.log").open("wb")
+    proc = subprocess.Popen(
+        [str(args.daemon), "serve", "--config", str(config_path)],
+        stdout=subprocess.DEVNULL, stderr=stderr_log,
+    )
+    try:
+        wait_for("daemon socket", lambda: socket_path.exists(), 10)
+        wait_for("daemon health", lambda: control(socket_path, "health"), 10)
+        t0 = time.monotonic()
+        added = control(
+            socket_path,
+            "add",
+            metainfo=base64.b64encode(torrent_bytes).decode(),
+        )
+        tid = added["id"]
+
+        samples = []
+        last_progress_at = t0
+        last_verified = 0
+        max_stall_s = 0.0
+        min_free_slots = None
+        max_busy_peers = 0
+        busy_counts = []
+
+        while True:
+            now = time.monotonic()
+            if now - t0 > args.timeout:
+                raise TimeoutError(f"benchmark timed out after {args.timeout}s (verified={last_verified}/{args.size})")
+            row = control(socket_path, "get", id=tid)
+            verified = row["verified_bytes"]
+            downloaded = row["downloaded_bytes"]
+            transfer = row.get("transfer") or {}
+            peers = transfer.get("peers") or []
+            unchoked = [p for p in peers if not p["detail"]["remote_choking"]]
+            busy = [p for p in unchoked if p["detail"]["assigned_requests"] > 0]
+            free_slots = transfer.get("writer_free_slots")
+            if free_slots is not None:
+                min_free_slots = free_slots if min_free_slots is None else min(min_free_slots, free_slots)
+            max_busy_peers = max(max_busy_peers, len(busy))
+            if unchoked:
+                busy_counts.append((len(busy), len(unchoked)))
+
+            if verified > last_verified:
+                last_verified = verified
+                last_progress_at = now
+            else:
+                max_stall_s = max(max_stall_s, now - last_progress_at)
+
+            samples.append({
+                "t": round(now - t0, 3),
+                "verified_bytes": verified,
+                "downloaded_bytes": downloaded,
+                "rate_bps": transfer.get("download_bytes_per_second", 0.0),
+                "unchoked": len(unchoked),
+                "busy": len(busy),
+                "free_slots": free_slots,
+            })
+            if row["completed"] or row["state"] == "seeding":
+                elapsed = now - t0
+                break
+            time.sleep(0.25)
+
+        cpu_s, hwm_kib = proc_stats(proc.pid)
+        final = control(socket_path, "get", id=tid)
+        mib = args.size / (1024 * 1024)
+        verified_mib_s = mib / elapsed
+        dup_bytes = max(0, final["downloaded_bytes"] - args.size)
+        median_busy = sorted(b for b, _ in busy_counts)[len(busy_counts) // 2] if busy_counts else 0
+        summary = {
+            "size_mib": round(mib, 1),
+            "piece_length_mib": round(args.piece_length / (1024 * 1024), 2),
+            "fast_peers": args.fast_peers,
+            "slow_peers": args.slow_peers,
+            "elapsed_s": round(elapsed, 2),
+            "verified_mib_s": round(verified_mib_s, 2),
+            "max_stall_s": round(max_stall_s, 2),
+            "median_busy_peers": median_busy,
+            "max_busy_peers": max_busy_peers,
+            "duplicate_bytes": dup_bytes,
+            "duplicate_pct": round(100.0 * dup_bytes / args.size, 3),
+            "hash_failed_pieces": final["hash_failed_pieces"],
+            "min_writer_free_slots": min_free_slots,
+            "cpu_seconds": round(cpu_s, 3),
+            "cpu_ms_per_mib": round(1000.0 * cpu_s / mib, 2),
+            "peak_rss_mib": round(hwm_kib / 1024.0, 1),
+        }
+        print(json.dumps(summary, indent=2))
+        if args.keep:
+            (root / "result.json").write_text(json.dumps({"summary": summary, "samples": samples}, indent=2))
+            print(f"artifacts: {root}")
+    finally:
+        try:
+            control(socket_path, "shutdown")
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+        stderr_log.close()
+        swarm.stop()
+        tracker.shutdown()
+        if not args.keep:
+            import shutil
+            shutil.rmtree(root, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

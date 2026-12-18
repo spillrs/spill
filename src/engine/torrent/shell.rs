@@ -200,6 +200,9 @@ impl Shell {
         )?;
         self.peers.promote(identity, upgrade);
         self.events.clear();
+        // Metadata resolution used a separate Contacts queue that is now dropped.
+        self.negotiating.clear();
+        self.negotiated.clear();
         self.wake_at = None;
         for action in actions {
             self.apply(action)?;

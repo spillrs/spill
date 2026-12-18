@@ -1157,3 +1157,93 @@ async fn stop_during_layers_and_duplicate_learned_alias_never_prepare_payload() 
     .await
     .expect("joined cancellation and learned alias collision");
 }
+
+#[tokio::test]
+async fn magnet_promotion_ignores_stale_metadata_negotiations() {
+    use tokio::io::AsyncReadExt;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let source_dir = Temp::new();
+        let dest_dir = Temp::new();
+        let payload = vec![42u8; 64 * 1024];
+        std::fs::write(source_dir.0.join("x"), &payload).unwrap();
+        let meta = spill::engine::parse_owned(&crate::payload::seed_metainfo("x", &payload, None))
+            .unwrap();
+
+        let seed = Session::bind(
+            NetworkOptions {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                allow_local_network: true,
+                utp: false,
+                peer_encryption: PeerEncryption::Allowed,
+                ..Default::default()
+            },
+            Limits::default(),
+        )
+        .await
+        .unwrap();
+        let mut seed_opts = TorrentOptions::new(
+            TorrentSource::Metainfo(meta.clone()),
+            Destination::Adopt(source_dir.0.clone()),
+        );
+        seed_opts.settings = settings();
+        let seed_handle = seed.admit(seed_opts).unwrap();
+        seed_handle.wait_complete().await.unwrap();
+
+        let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bootstrap = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (url, tracker) = metadata_peer::tracker(&[
+            stalled.local_addr().unwrap(),
+            bootstrap.local_addr().unwrap(),
+        ])
+        .await;
+        let (stalled_ready, wait_stalled) = tokio::sync::oneshot::channel();
+        let (release_stalled, wait_release) = tokio::sync::oneshot::channel();
+        let stalled_task = tokio::spawn(async move {
+            let (mut socket, _) = stalled.accept().await.unwrap();
+            let mut hello = [0u8; 68];
+            socket.read_exact(&mut hello).await.unwrap();
+            let _ = stalled_ready.send(());
+            let _ = wait_release.await;
+            drop(socket);
+        });
+        let bootstrap_meta = meta.clone();
+        let bootstrap_task = tokio::spawn(async move {
+            wait_stalled.await.unwrap();
+            metadata_peer::serve_full(bootstrap, bootstrap_meta, 4).await;
+        });
+
+        let leech = Session::bind(
+            NetworkOptions {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                allow_local_network: true,
+                utp: false,
+                peer_encryption: PeerEncryption::Allowed,
+                ..Default::default()
+            },
+            Limits::default(),
+        )
+        .await
+        .unwrap();
+        let mut opts = TorrentOptions::new(
+            TorrentSource::Magnet(magnet(&meta, "v1", &url)),
+            Destination::Create(dest_dir.0.clone()),
+        );
+        opts.settings = settings();
+        let handle = leech.admit(opts).unwrap();
+        let resolved = handle.wait_metadata().await.unwrap();
+        assert_eq!(resolved.info_hash(), meta.info_hash());
+        // Close the metadata-phase peer only after promotion to the payload phase.
+        let _ = release_stalled.send(());
+        handle.add_peers(&[seed.local_addr()]).unwrap();
+        handle.wait_complete().await.unwrap();
+        assert_eq!(std::fs::read(dest_dir.0.join("x")).unwrap(), payload);
+
+        leech.shutdown().await.unwrap();
+        seed.shutdown().await.unwrap();
+        stalled_task.abort();
+        bootstrap_task.abort();
+        tracker.abort();
+    })
+    .await
+    .expect("magnet promotion must not panic when metadata-phase handshakes finish later");
+}

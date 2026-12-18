@@ -21,6 +21,7 @@ use tracing::Instrument;
 // proportional to the pending dial cap. Completed attempts retain pending permits.
 const COST: u32 = 2048;
 const PUNCH_LIFETIME: Duration = Duration::from_secs(3);
+const TCP_FALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub(in crate::engine) struct Queue {
     state: Arc<Mutex<State>>,
@@ -85,6 +86,9 @@ impl Queue {
     }
     pub(super) fn set_utp(&self, mux: Option<Arc<Mutex<super::utp::Mux>>>) {
         self.state.lock().unwrap().utp = mux;
+    }
+    pub(in crate::engine) fn utp_enabled(&self) -> bool {
+        self.state.lock().unwrap().utp.is_some()
     }
     pub(in crate::engine) fn client(&self, profile: Profile) -> (Contacts, Client) {
         let state = self.state.lock().unwrap();
@@ -214,6 +218,7 @@ pub(in crate::engine) enum NegotiationOutcome {
 struct Known {
     source: &'static str,
     hash: [u8; 20],
+    tcp_failed: bool,
     utp_failed: bool,
     punch: bool,
     state: ContactState,
@@ -255,7 +260,7 @@ impl Contacts {
             }
             let known = self.known.get_mut(&entry.address).expect("queued contact");
             assert!(!known.punch, "ordinary queued contact marked as punch");
-            if known.utp_failed {
+            if known.tcp_failed || known.utp_failed {
                 known.state = ContactState::Idle;
             } else {
                 self.known.remove(&entry.address);
@@ -269,12 +274,26 @@ impl Contacts {
                 .fetch_sub(removed, Ordering::Relaxed);
         }
     }
+    pub(in crate::engine) fn try_tcp(&self, address: SocketAddr) -> bool {
+        let known = &self.known[&address];
+        if known.punch {
+            return false;
+        }
+        if let Some(transport) = known.transport {
+            return transport == Transport::Tcp;
+        }
+        // Only skip TCP when uTP is enabled and has not also failed for this contact.
+        !(known.tcp_failed && !known.utp_failed && self.queue.utp_enabled())
+    }
     pub(in crate::engine) fn try_utp(&self, address: SocketAddr) -> bool {
         let known = &self.known[&address];
-        known.punch
-            || known
-                .transport
-                .map_or(!known.utp_failed, |transport| transport == Transport::Utp)
+        if known.punch {
+            return true;
+        }
+        if let Some(transport) = known.transport {
+            return transport == Transport::Utp;
+        }
+        !known.utp_failed
     }
     pub(in crate::engine) fn fallback(&self, address: SocketAddr) -> bool {
         let known = &self.known[&address];
@@ -329,6 +348,7 @@ impl Contacts {
             let known = self.known.entry(address).or_insert(Known {
                 source,
                 hash,
+                tcp_failed: false,
                 utp_failed: false,
                 punch: false,
                 state: ContactState::Idle,
@@ -430,7 +450,7 @@ impl Contacts {
                 entry.source = source;
                 return true;
             }
-            if known.utp_failed {
+            if known.tcp_failed || known.utp_failed {
                 known.state = ContactState::Idle;
             } else {
                 self.known.remove(&entry.address);
@@ -490,9 +510,11 @@ impl Contacts {
         &mut self,
         address: SocketAddr,
         transport: Option<Transport>,
+        tcp_failed: bool,
         utp_failed: bool,
     ) {
         let known = self.known.get_mut(&address).expect("dialed contact");
+        known.tcp_failed |= tcp_failed && !known.punch;
         known.utp_failed |= utp_failed && !known.punch;
         known.retried |= known.punch;
         if known.punch {
@@ -562,7 +584,7 @@ impl Contacts {
                 source: "direct",
                 hash,
             });
-        } else if known.utp_failed {
+        } else if known.tcp_failed || known.utp_failed {
             known.state = ContactState::Idle;
         } else {
             self.known.remove(&address);
@@ -591,6 +613,7 @@ pub(in crate::engine) struct ConnectionEvent {
     pub(in crate::engine) id: DialId,
     pub(in crate::engine) address: SocketAddr,
     pub(in crate::engine) result: io::Result<crate::engine::peer_io::Stream>,
+    pub(in crate::engine) tcp_failed: bool,
     pub(in crate::engine) utp_failed: bool,
     pub(in crate::engine) methods: Option<crate::protocol::peer::mse::Methods>,
 }
@@ -617,8 +640,10 @@ impl Client {
     pub(in crate::engine) fn has_work(&self) -> bool {
         !self.tasks.is_empty()
     }
-    pub(in crate::engine) fn transport(&self, try_utp: bool) -> &'static str {
-        if try_utp && self.utp.is_some() {
+    pub(in crate::engine) fn transport(&self, try_tcp: bool, try_utp: bool) -> &'static str {
+        if try_tcp {
+            "tcp"
+        } else if try_utp && self.utp.is_some() {
             "utp"
         } else {
             "tcp"
@@ -627,6 +652,7 @@ impl Client {
     pub(in crate::engine) fn admit(
         &mut self,
         address: SocketAddr,
+        try_tcp: bool,
         try_utp: bool,
         fallback: bool,
         methods: Option<crate::protocol::peer::mse::Methods>,
@@ -642,30 +668,51 @@ impl Client {
         let utp = self.utp.clone().filter(|_| try_utp);
         let span = tracing::trace_span!("dial", dial=?id);
         let dial = async move {
+            let mut tcp_failed = false;
             let mut utp_failed = false;
             let result = async {
-                if let Some(mux) = utp {
-                    match super::utp::Mux::connect(mux, address).await {
-                        Ok(stream) => return Ok(crate::engine::peer_io::Stream::Utp(stream)),
+                if try_tcp {
+                    let timeout = if utp.is_some() && fallback {
+                        TCP_FALLBACK_TIMEOUT
+                    } else {
+                        crate::engine::profile::CONNECT_TIMEOUT
+                    };
+                    match tokio::time::timeout(timeout, TcpStream::connect(address))
+                        .await
+                        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+                    {
+                        Ok(stream) => return Ok(crate::engine::peer_io::Stream::Tcp(stream)),
                         Err(error) => {
-                            tracing::trace!(fallback,kind=?error.kind(),%error,"utp_dial_failed");
-                            utp_failed = matches!(
+                            tracing::trace!(fallback, kind=?error.kind(), %error, "tcp_dial_failed");
+                            tcp_failed = matches!(
                                 error.kind(),
-                                io::ErrorKind::TimedOut | io::ErrorKind::ConnectionReset
+                                io::ErrorKind::TimedOut
+                                    | io::ErrorKind::ConnectionRefused
+                                    | io::ErrorKind::ConnectionReset
                             );
-                            if !fallback {
+                            if utp.is_none() || !fallback {
                                 return Err(error);
                             }
                         }
                     }
                 }
-                tokio::time::timeout(
-                    crate::engine::profile::CONNECT_TIMEOUT,
-                    TcpStream::connect(address),
-                )
-                .await
-                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
-                .map(crate::engine::peer_io::Stream::Tcp)
+                if let Some(mux) = utp {
+                    match super::utp::Mux::connect(mux, address).await {
+                        Ok(stream) => return Ok(crate::engine::peer_io::Stream::Utp(stream)),
+                        Err(error) => {
+                            tracing::trace!(kind=?error.kind(), %error, "utp_dial_failed");
+                            utp_failed = matches!(
+                                error.kind(),
+                                io::ErrorKind::TimedOut | io::ErrorKind::ConnectionReset
+                            );
+                            return Err(error);
+                        }
+                    }
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "no transport enabled for dial",
+                ))
             }
             .await;
             (
@@ -673,6 +720,7 @@ impl Client {
                     id,
                     address,
                     result,
+                    tcp_failed,
                     utp_failed,
                     methods,
                 },

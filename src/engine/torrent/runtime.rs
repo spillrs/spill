@@ -338,7 +338,12 @@ async fn serve(
             event = direct, if !admission.sources.is_empty() => {
                 let event = event?;
                 if let Some(event) = &event && let Some(q) = &mut network.contacts {
-                    q.dial_completed(event.address, event.transport(), event.utp_failed);
+                    q.dial_completed(
+                        event.address,
+                        event.transport(),
+                        event.tcp_failed,
+                        event.utp_failed,
+                    );
                 }
                 admission.direct_event(event, transfer, options, network.contacts.as_mut().expect("online contacts"), progress)?;
                 discovery_dirty = true;

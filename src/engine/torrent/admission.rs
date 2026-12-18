@@ -78,25 +78,27 @@ impl Admission {
             };
             let Some(address) = transfer.contact(entry.address, entry.source == "holepunch")?
             else {
-                queue.dial_completed(entry.address, None, false);
+                queue.dial_completed(entry.address, None, false, false);
                 dials.withdraw();
                 return Ok(());
             };
+            let tcp = queue.try_tcp(address);
             let utp = queue.try_utp(address);
             match dials.admit(
                 address,
+                tcp,
                 utp,
                 queue.fallback(address),
                 queue.methods(address),
             ) {
                 Ok(id) => {
                     self.sources.insert(id, (entry.source, entry.hash));
-                    trace!(dial=?id,source=entry.source,transport=dials.transport(utp),endpoint=?options.log_peer_endpoints.then_some(address),"peer_dial_started");
+                    trace!(dial=?id,source=entry.source,transport=dials.transport(tcp, utp),endpoint=?options.log_peer_endpoints.then_some(address),"peer_dial_started");
                 }
                 Err(error) => {
                     trace!(source=entry.source,kind=?error.kind(),%error,"peer_dial_deferred");
                     transfer.connect_failed(address, false)?;
-                    queue.dial_completed(address, None, false);
+                    queue.dial_completed(address, None, false, false);
                     return Ok(());
                 }
             }
@@ -133,7 +135,7 @@ impl Admission {
             Err(error) => {
                 transfer
                     .connect_failed(event.address, source != "holepunch" && event.utp_failed)?;
-                trace!(dial=?event.id,source,utp_failed=event.utp_failed,kind=?error.kind(),os_code=error.raw_os_error(),%error,"dial_failed");
+                trace!(dial=?event.id,source,tcp_failed=event.tcp_failed,utp_failed=event.utp_failed,kind=?error.kind(),os_code=error.raw_os_error(),%error,"dial_failed");
             }
         }
         Ok(())

@@ -276,85 +276,76 @@ async fn shared_root_ranges_are_disjoint_and_reassigned_after_reject_or_timeout(
 #[tokio::test]
 async fn metadata_resolution_preserves_pending_dials_and_inflight_handshakes() {
     use crate::v2_peer as raw;
-    use spill::protocol::utp::{Kind, Packet};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UdpSocket;
-    async fn reset(socket: &UdpSocket, bytes: &[u8], address: std::net::SocketAddr) {
-        let mut header = Packet::decode(bytes).unwrap().header;
-        assert_eq!(header.kind, Kind::Syn);
-        header.kind = Kind::Reset;
-        let mut reply = Vec::new();
-        Packet {
-            header,
-            sack: None,
-            payload: &[],
-        }
-        .encode(&mut reply);
-        socket.send_to(&reply, address).await.unwrap();
-    }
-    async fn layers(
-        listener: TcpListener,
-        meta: OwnedMetainfo,
-        ready: std::sync::Arc<tokio::sync::Barrier>,
-        id: u8,
-    ) {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        raw::accept(&mut socket, meta.info_hash().v2().unwrap().wire_key(), id).await;
-        ready.wait().await;
-        while let Ok(frame) = raw::frame(&mut socket).await {
-            if let [21, header @ ..] = frame.as_slice() {
-                raw::send(&mut socket, 22, &metadata_peer::hash_reply(&meta, header)).await;
-            }
-        }
-    }
     tokio::time::timeout(Duration::from_secs(15), async {
         let meta = spill::engine::parse_owned(V2).unwrap();
         let bootstrap = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let pending = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let inflight = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let bootstrap_udp = UdpSocket::bind(bootstrap.local_addr().unwrap())
-            .await
+        // Seed a real uTP-capable peer behind a gated UDP-only proxy so its dial stays
+        // pending in `Client::tasks` across metadata resolution, then finishes over uTP.
+        let seed_dir = Temp::new();
+        for (name, length) in ["block", "empty", "odd", "one", "piece", "tail"]
+            .into_iter()
+            .zip([16384, 0, 65659, 1, 32768, 123])
+        {
+            std::fs::create_dir_all(seed_dir.0.join("vectors")).unwrap();
+            std::fs::write(
+                seed_dir.0.join("vectors").join(name),
+                raw::payload(0, length),
+            )
             .unwrap();
-        let pending_udp = UdpSocket::bind(pending.local_addr().unwrap())
-            .await
-            .unwrap();
-        let inflight_udp = UdpSocket::bind(inflight.local_addr().unwrap())
-            .await
-            .unwrap();
+        }
+        let seed = Session::bind(
+            NetworkOptions {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                allow_local_network: true,
+                utp: true,
+                peer_encryption: PeerEncryption::Allowed,
+                ..Default::default()
+            },
+            Limits::default(),
+        )
+        .await
+        .unwrap();
+        let mut seed_opts = TorrentOptions::new(
+            TorrentSource::Metainfo(meta.clone()),
+            Destination::Adopt(seed_dir.0.clone()),
+        );
+        seed_opts.settings = settings();
+        let seed_handle = seed.admit(seed_opts).unwrap();
+        seed_handle.wait_complete().await.unwrap();
+        let seed_addr = seed.local_addr();
+
+        let pending_front = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let pending_back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let pending_addr = pending_front.local_addr().unwrap();
         let (url, tracker) = metadata_peer::tracker(&[
             bootstrap.local_addr().unwrap(),
-            pending.local_addr().unwrap(),
+            pending_addr,
             inflight.local_addr().unwrap(),
         ])
         .await;
         let (syn_seen, syn_wait) = tokio::sync::oneshot::channel();
         let (handshake_seen, handshake_wait) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
-        let pending_reset = tokio::spawn(async move {
-            let mut bytes = [0; 1500];
-            let (n, address) = pending_udp.recv_from(&mut bytes).await.unwrap();
+        let pending_relay = tokio::spawn(async move {
+            let (mut a, mut b) = ([0u8; 2048], [0u8; 2048]);
+            let (n, client) = pending_front.recv_from(&mut a).await.unwrap();
             syn_seen.send(()).unwrap();
             released.await.unwrap();
-            reset(&pending_udp, &bytes[..n], address).await;
-        });
-        let bootstrap_reset = tokio::spawn(async move {
-            syn_wait.await.unwrap();
-            handshake_wait.await.unwrap();
-            let mut bytes = [0; 1500];
+            let _ = pending_back.send_to(&a[..n], seed_addr).await;
             loop {
-                let (n, address) = bootstrap_udp.recv_from(&mut bytes).await.unwrap();
-                reset(&bootstrap_udp, &bytes[..n], address).await;
+                tokio::select! {
+                    Ok((n, _)) = pending_front.recv_from(&mut a) => {
+                        let _ = pending_back.send_to(&a[..n], seed_addr).await;
+                    }
+                    Ok((n, _)) = pending_back.recv_from(&mut b) => {
+                        let _ = pending_front.send_to(&b[..n], client).await;
+                    }
+                }
             }
         });
-        let inflight_reset = tokio::spawn(async move {
-            let mut bytes = [0; 1500];
-            loop {
-                let (n, address) = inflight_udp.recv_from(&mut bytes).await.unwrap();
-                reset(&inflight_udp, &bytes[..n], address).await;
-            }
-        });
-        let ready = std::sync::Arc::new(tokio::sync::Barrier::new(2));
-        let pending_source = tokio::spawn(layers(pending, meta.clone(), ready.clone(), 92));
         let inflight_meta = meta.clone();
         let inflight_source = tokio::spawn(async move {
             let (mut socket, _) = inflight.accept().await.unwrap();
@@ -368,7 +359,6 @@ async fn metadata_resolution_preserves_pending_dials_and_inflight_handshakes() {
             hello[20..28].copy_from_slice(&[0, 0, 0, 0, 0, 0x10, 0, 0]);
             hello[48..].fill(93);
             socket.write_all(&hello).await.unwrap();
-            ready.wait().await;
             while let Ok(frame) = raw::frame(&mut socket).await {
                 if let [21, header @ ..] = frame.as_slice() {
                     raw::send(
@@ -380,7 +370,12 @@ async fn metadata_resolution_preserves_pending_dials_and_inflight_handshakes() {
                 }
             }
         });
-        let bootstrap_source = tokio::spawn(metadata_peer::serve_full(bootstrap, meta.clone(), 4));
+        let bootstrap_meta = meta.clone();
+        let bootstrap_source = tokio::spawn(async move {
+            syn_wait.await.unwrap();
+            handshake_wait.await.unwrap();
+            metadata_peer::serve_full(bootstrap, bootstrap_meta, 4).await;
+        });
         let session = Session::bind(
             NetworkOptions {
                 listen: "127.0.0.1:0".parse().unwrap(),
@@ -405,11 +400,9 @@ async fn metadata_resolution_preserves_pending_dials_and_inflight_handshakes() {
         assert_eq!(resolved.info_hash(), meta.info_hash());
         assert!(handle.outcome().await.cleanup_complete);
         session.shutdown().await.unwrap();
-        pending_reset.await.unwrap();
-        pending_source.await.unwrap();
-        inflight_source.await.unwrap();
-        bootstrap_reset.abort();
-        inflight_reset.abort();
+        pending_relay.abort();
+        seed.shutdown().await.unwrap();
+        inflight_source.abort();
         tracker.abort();
     })
     .await

@@ -627,9 +627,9 @@ async fn queued_punch_upgrades_keep_priority_and_restore_original_dials_after_ex
             send(&mut relay.socket, b"\x01d8:msg_typei0e5:piecei0ee").await;
             while !frame(&mut relay.socket).await.starts_with(&[20, 1]) {}
             if expire {
-                // Two unanswered uTP attempts hold the permit beyond the punch lease.
+                // Unanswered uTP attempt holds the permit beyond the punch lease;
+                // once expired, the restored ordinary dial connects over TCP first.
                 reset(&ordinary).await;
-                reset(&punch).await;
                 let (socket, _) = tcp.accept().await.unwrap();
                 drop(socket);
             } else {

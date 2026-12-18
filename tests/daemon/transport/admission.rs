@@ -212,16 +212,27 @@ async fn utp_mux_capacity_is_reclaimed_and_does_not_poison_contacts() {
     })
     .await
     .expect("the mux budget is exhausted before releasing tracker peers");
+    // Close the TCP listener so the full-mux dial falls back to uTP and hits the local mux cap.
+    drop(target);
     gate.notify_one();
-    let (mut fallback, _) = tokio::time::timeout(Duration::from_secs(3), target.accept())
-        .await
-        .unwrap()
-        .unwrap();
-    fallback.read_exact(&mut frame).await.unwrap();
-    let (mut reply, _) = Handshake::decode(&frame).unwrap();
-    reply.peer_id = [97; 20];
-    fallback.write_all(&reply.encode()).await.unwrap();
-    wait_transport(&daemon, &id, "tcp").await;
+    // Wait until the announced contact has actually been dialed and failed against the full mux.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let row = daemon.call(json!({"op":"get","id":id})).await;
+            let health = daemon.call(json!({"op":"health"})).await;
+            let exchanges = row["transfer"]["trackers"][0]["exchanges"]
+                .as_u64()
+                .unwrap_or(0);
+            let queued = health["network"]["queued_contacts"].as_u64().unwrap();
+            let pending = health["network"]["pending_dials"].as_u64().unwrap();
+            if exchanges >= 1 && queued == 0 && pending == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("full-mux fallback dial must execute before mux reclamation");
     for i in 0..mux_limit {
         header.kind = Kind::Reset;
         header.connection_id = 1001 + i * 2;
@@ -249,7 +260,6 @@ async fn utp_mux_capacity_is_reclaimed_and_does_not_poison_contacts() {
     header.kind = Kind::Reset;
     header.connection_id = 5003;
     client.send_to(&encode(header, &[]), address).await.unwrap();
-    drop(fallback);
     tokio::time::sleep_until(filled + Duration::from_secs(31)).await;
     daemon.call(json!({"op":"reannounce","id":id})).await;
     let (n, _) = tokio::time::timeout(Duration::from_secs(5), udp_target.recv_from(&mut bytes))

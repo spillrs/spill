@@ -62,12 +62,39 @@ async fn established(handle: &mut TorrentHandle, encryption: &str, transport: &s
     }
 }
 
+async fn udp_only_relay(
+    target: std::net::SocketAddr,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let front = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = front.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut client = None;
+        let (mut a, mut b) = ([0u8; 2048], [0u8; 2048]);
+        loop {
+            tokio::select! {
+                Ok((n, src)) = front.recv_from(&mut a) => {
+                    client = Some(src);
+                    let _ = back.send_to(&a[..n], target).await;
+                }
+                Ok((n, _)) = back.recv_from(&mut b) => {
+                    if let Some(dst) = client {
+                        let _ = front.send_to(&b[..n], dst).await;
+                    }
+                }
+            }
+        }
+    });
+    (addr, task)
+}
+
 #[tokio::test]
 async fn encrypted_transfers_cover_policies_transports_and_plaintext_to_mse_retry() {
     use PeerEncryption::{Allowed, Preferred, Required};
     tokio::time::timeout(Duration::from_secs(60), async {
         for (utp, seed_policy, leech_policy) in [
             (false, Required, Allowed),
+            (true, Required, Allowed),
             (true, Required, Preferred),
             (false, Preferred, Required),
         ] {
@@ -84,7 +111,13 @@ async fn encrypted_transfers_cover_policies_transports_and_plaintext_to_mse_retr
             leech_options.settings.download_limit = 32 * 1024;
             let mut seed_handle = seed.admit(seed_options).unwrap();
             seed_handle.wait_complete().await.unwrap();
-            leech_options.initial_peers.push(seed.local_addr());
+            let (peer_addr, relay) = if utp {
+                let (addr, task) = udp_only_relay(seed.local_addr()).await;
+                (addr, Some(task))
+            } else {
+                (seed.local_addr(), None)
+            };
+            leech_options.initial_peers.push(peer_addr);
             let mut leech_handle = leech.admit(leech_options).unwrap();
             let transport = if utp { "utp" } else { "tcp" };
             tokio::join!(
@@ -95,6 +128,9 @@ async fn encrypted_transfers_cover_policies_transports_and_plaintext_to_mse_retr
             assert_eq!(std::fs::read(destination.0.join("x")).unwrap(), payload);
             seed.shutdown().await.unwrap();
             leech.shutdown().await.unwrap();
+            if let Some(relay) = relay {
+                relay.abort();
+            }
         }
     })
     .await
@@ -236,7 +272,13 @@ async fn encrypted_v2_magnet_routes_to_a_hybrid_seed() {
                 .admit(options(meta.clone(), Destination::Adopt(source.0.clone())))
                 .unwrap();
             seed_handle.wait_complete().await.unwrap();
-            let (url, tracker) = crate::metadata_peer::tracker(&[seed.local_addr()]).await;
+            let (peer_addr, relay) = if utp {
+                let (addr, task) = udp_only_relay(seed.local_addr()).await;
+                (addr, Some(task))
+            } else {
+                (seed.local_addr(), None)
+            };
+            let (url, tracker) = crate::metadata_peer::tracker(&[peer_addr]).await;
             let magnet = Magnet::parse(
                 &format!(
                     "magnet:?xt=urn:btmh:1220{}&tr={url}",
@@ -263,6 +305,9 @@ async fn encrypted_v2_magnet_routes_to_a_hybrid_seed() {
             }
             leech.shutdown().await.unwrap();
             seed.shutdown().await.unwrap();
+            if let Some(relay) = relay {
+                relay.abort();
+            }
             tracker.abort();
             assert!(tracker.await.unwrap_err().is_cancelled());
         }

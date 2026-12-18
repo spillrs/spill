@@ -54,9 +54,17 @@ impl Transport {
         let dual_stack = address.is_ipv6() && address.ip().is_unspecified();
         super::configure_v6(&socket, address)?;
         let families = [address.is_ipv4() || dual_stack, address.is_ipv6()];
-        // The default kernel buffer can be smaller than one uTP receive window
-        // once per-datagram kernel overhead is included.
-        socket.set_recv_buffer_size(2 * 1024 * 1024)?;
+        // Request larger kernel UDP buffers when permitted so bursty uTP/DHT traffic does not drop.
+        for size in [4 * 1024 * 1024, 2 * 1024 * 1024] {
+            if socket.set_recv_buffer_size(size).is_ok() {
+                break;
+            }
+        }
+        for size in [4 * 1024 * 1024, 2 * 1024 * 1024] {
+            if socket.set_send_buffer_size(size).is_ok() {
+                break;
+            }
+        }
         socket.set_nonblocking(true)?;
         socket.bind(&address.into())?;
         let socket = Arc::new(UdpSocket::from_std(socket.into())?);

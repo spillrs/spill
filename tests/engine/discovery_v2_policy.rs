@@ -123,12 +123,34 @@ async fn hybrid_pex_shares_legacy_and_v2_contacts_with_recipients_in_either_mode
                 web_seeds: false,
                 ..Default::default()
             };
-            let SocketAddr::V4(address) = session.local_addr() else {
+            // Relay UDP-only so TCP-first dialing falls back to uTP for this peer.
+            let front = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let relay_addr = front.local_addr().unwrap();
+            let target_addr = session.local_addr();
+            let relay = tokio::spawn(async move {
+                let mut client = None;
+                let (mut a, mut b) = ([0u8; 2048], [0u8; 2048]);
+                loop {
+                    tokio::select! {
+                        Ok((n, src)) = front.recv_from(&mut a) => {
+                            client = Some(src);
+                            let _ = back.send_to(&a[..n], target_addr).await;
+                        }
+                        Ok((n, _)) = back.recv_from(&mut b) => {
+                            if let Some(dst) = client {
+                                let _ = front.send_to(&b[..n], dst).await;
+                            }
+                        }
+                    }
+                }
+            });
+            let SocketAddr::V4(address) = relay_addr else {
                 unreachable!()
             };
             utp_options.initial_peers.extend([
                 SocketAddr::new(address.ip().to_ipv6_mapped().into(), address.port()),
-                session.local_addr(),
+                relay_addr,
             ]);
             utp_options.diagnostics = true;
             let mut utp_handle = utp_source.admit(utp_options).unwrap();
@@ -183,6 +205,7 @@ async fn hybrid_pex_shares_legacy_and_v2_contacts_with_recipients_in_either_mode
             }
             utp_handle.stop().await.unwrap();
             utp_source.shutdown().await.unwrap();
+            relay.abort();
             handle.stop().await.unwrap();
             session.shutdown().await.unwrap();
         }

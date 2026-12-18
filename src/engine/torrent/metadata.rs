@@ -217,13 +217,14 @@ impl crate::engine::torrent::Network {
                     && dials.ready()
                 {
                     let Some(entry)=contacts.candidate(|a, _|shell.rejects_contact(a), |a| shell.contact_priority(a))else{dials.withdraw();break};
-                    let Some(address)=shell.contact(entry.address, false)?else{contacts.dial_completed(entry.address,None,false);break};
+                    let Some(address)=shell.contact(entry.address, false)?else{contacts.dial_completed(entry.address,None,false,false);break};
+                    let tcp = contacts.try_tcp(address);
                     let utp = contacts.try_utp(address);
-                    match dials.admit(address, utp, contacts.fallback(address), contacts.methods(address)) {
-                        Ok(id) => tracing::trace!(dial=?id,phase="metadata",source=entry.source,transport=dials.transport(utp),endpoint=?options.log_peer_endpoints.then_some(address),"peer_dial_started"),
+                    match dials.admit(address, tcp, utp, contacts.fallback(address), contacts.methods(address)) {
+                        Ok(id) => tracing::trace!(dial=?id,phase="metadata",source=entry.source,transport=dials.transport(tcp, utp),endpoint=?options.log_peer_endpoints.then_some(address),"peer_dial_started"),
                         Err(error) => {
                             tracing::trace!(phase="metadata",source=entry.source,kind=?error.kind(),%error,"peer_dial_deferred");
-                            shell.connect_failed(address, false)?;contacts.dial_completed(address,None,false);break;
+                            shell.connect_failed(address, false)?;contacts.dial_completed(address,None,false,false);break;
                         }
                     }
                     dial_keys.insert(address, (entry.hash, entry.source));
@@ -285,7 +286,7 @@ impl crate::engine::torrent::Network {
                         if let Some(event)=event? {
                             let _dial = tracing::trace_span!("dial",dial=?event.id).entered();
                             let (key, source) = dial_keys.remove(&event.address).expect("metadata dial key");
-                            contacts.dial_completed(event.address,event.transport(),event.utp_failed);
+                            contacts.dial_completed(event.address,event.transport(),event.tcp_failed,event.utp_failed);
                             match event.result {
                                 Ok(socket)=>{
                                     if !shell.has_metadata_peer_capacity() {

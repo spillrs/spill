@@ -18,10 +18,13 @@ if using LSD; it does not need router port forwarding.
 
 ## Peer transports
 
-spill accepts TCP and uTP (BEP 29) peer connections. Outbound connections try
-uTP first, then TCP if uTP does not answer within three seconds. A remote uTP
-timeout or reset is remembered for that cached contact; subsequent ordinary
-dials use TCP directly. TCP and uTP are not raced.
+spill accepts TCP and uTP (BEP 29) peer connections. Ordinary outbound
+connections try TCP first (with a five-second timeout when uTP fallback is
+available), then fall back to uTP if TCP fails. A remote TCP failure is
+remembered for that cached contact so subsequent ordinary dials use uTP
+directly while uTP has not also failed; a remote uTP timeout or reset is
+remembered separately and keeps TCP-only retries on that contact while enabling
+a BEP 55 holepunch opportunity. TCP and uTP are not raced.
 
 uTP uses LEDBAT delay-based congestion control, intended to yield bandwidth to
 other traffic. Selective acknowledgements and retransmission recover reordered
@@ -37,7 +40,7 @@ UDP on the listen port to accept both peer transports. IPv6 uTP requires an
 IPv6 or dual-stack listener; an IPv4-only listener cannot send IPv6 uTP.
 A dual-stack (`[::]`) listener supports both IPv4 and IPv6 uTP.
 
-A full local uTP connection budget causes that dial to use TCP, without marking
+A full local uTP connection budget fails that uTP fallback without marking
 the remote as uTP-incompatible. Only a uTP connect timeout or reset is remembered
 as a remote failure. During clean daemon shutdown, uTP gets up to one second to
 acknowledge FINs before remaining connections are reset.

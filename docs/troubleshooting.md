@@ -96,12 +96,16 @@ limit through your system administration policy before restarting spill.
 A client command can't reach the control socket.
 
 - Is the daemon running? For the Linux user service, run
-  `systemctl --user status spill`; for the macOS launchd agent, run
+  `systemctl --user status spill`; for the Linux system service, run
+  `systemctl status spill`; for the macOS launchd agent, run
   `launchctl print gui/$(id -u)/rs.spill.daemon`.
-- Is the client using the same socket as the daemon? Set `SPILL_SOCKET` or pass
-  `--socket PATH` if the config sets `control_socket`.
-- For the Linux system service, run client commands as the `spill` user (the socket is mode
-  `0600`): `sudo -u spill spill --socket /run/spill/control.sock list`.
+- Is the client using the same socket as the daemon? On Linux, client commands
+  check the user socket first and fall back to `/run/spill/control.sock`. Set
+  `SPILL_SOCKET` or pass `--socket PATH` if the config sets a different
+  `control_socket`.
+- Getting `Permission denied` on `/run/spill/control.sock`? Add your user to the
+  `spill` group (`sudo usermod -aG spill "$USER"`) and start a new login session,
+  or run `sudo -u spill spill --socket /run/spill/control.sock list`.
 
 ## The daemon won't start
 

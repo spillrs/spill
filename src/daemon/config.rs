@@ -105,6 +105,9 @@ fn state_dir() -> PathBuf {
 fn state_dir() -> PathBuf {
     home().join(".local/state/spill")
 }
+#[cfg(not(target_os = "macos"))]
+pub const SYSTEM_SOCKET: &str = "/run/spill/control.sock";
+
 #[cfg(target_os = "macos")]
 pub fn socket() -> PathBuf {
     state_dir().join("spill.sock")
@@ -116,6 +119,24 @@ pub fn socket() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".local/state/spill"))
         .join("spill.sock")
+}
+#[cfg(target_os = "macos")]
+pub fn client_socket() -> PathBuf {
+    socket()
+}
+#[cfg(not(target_os = "macos"))]
+pub fn client_socket() -> PathBuf {
+    let user = socket();
+    match std::fs::symlink_metadata(&user) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        _ => return user,
+    }
+    let system = PathBuf::from(SYSTEM_SOCKET);
+    match std::fs::symlink_metadata(&system) {
+        Ok(_) => system,
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => system,
+        Err(_) => user,
+    }
 }
 #[cfg(target_os = "macos")]
 pub fn default_config_path() -> PathBuf {

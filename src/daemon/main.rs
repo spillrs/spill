@@ -377,7 +377,6 @@ async fn serve(
         #[cfg(not(target_os = "macos"))]
         let _ = raised;
     }
-    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
     std::fs::create_dir_all(&config.state_dir).map_err(|e| {
         io::Error::new(
             e.kind(),
@@ -462,7 +461,21 @@ async fn serve(
         }
         std::fs::remove_file(&config.control_socket)?;
     }
-    let listener = tokio::net::UnixListener::bind(&config.control_socket).map_err(|e| {
+    // System service socket allows group access (0660); personal sockets stay owner-only (0600).
+    #[cfg(not(target_os = "macos"))]
+    let socket_mode = if config.control_socket == std::path::Path::new(config::SYSTEM_SOCKET) {
+        0o660
+    } else {
+        0o600
+    };
+    #[cfg(target_os = "macos")]
+    let socket_mode = 0o600;
+    // Bind under a temporary restrictive umask so the socket is never exposed before chmod.
+    let previous_umask =
+        rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o777 & !socket_mode));
+    let listener = tokio::net::UnixListener::bind(&config.control_socket);
+    rustix::process::umask(previous_umask);
+    let listener = listener.map_err(|e| {
         io::Error::new(
             e.kind(),
             format!(
@@ -473,7 +486,7 @@ async fn serve(
     })?;
     std::fs::set_permissions(
         &config.control_socket,
-        std::fs::Permissions::from_mode(0o600),
+        std::fs::Permissions::from_mode(socket_mode),
     )?;
     let db = catalog::Catalog::open(&config.state_dir.join("catalog.sqlite"))
         .map_err(io::Error::other)?;
@@ -539,7 +552,7 @@ async fn serve(
     tokio::pin!(interrupted);
     let web_url = config
         .web_listen
-        .map_or_else(|| "disabled".to_owned(), |addr| format!("http://{addr}"));
+        .map_or_else(|| "disabled".to_owned(), setup::display_web_url);
     tracing::info!(
         control_socket = %config.control_socket.display(),
         download_dir = %config.download_dir.display(),

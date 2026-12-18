@@ -85,7 +85,8 @@ restarts. Hover over a table total for its exact byte count. See
   header (including when SSH forwards a different local port) to prevent DNS
   rebinding. When explicitly bound to a non-loopback address (for example
   `0.0.0.0:8080` or a LAN/VPN IP), any valid `Host` header is accepted and the
-  daemon logs a startup warning.
+  daemon logs a startup warning; note that this also disables the loopback
+  `Host`-header DNS-rebinding check for browsers that can reach that address.
 - If `Origin` is present it must match `http://{Host}` or `https://{Host}`.
   Disallowed `Host`/`Origin` requests receive HTTP `403`.
 - Every API request must carry the `X-Spill-Token` header. The page embeds a

@@ -154,7 +154,7 @@ pub fn run_service(args: &ServiceArgs, json: bool, color: clap::ColorChoice) -> 
                 enable_service(&unit_path, &loaded.state_dir)?;
                 true
             };
-            let web_url = loaded.web_listen.map(|addr| format!("http://{addr}"));
+            let web_url = loaded.web_listen.map(display_web_url);
             if json {
                 println!(
                     "{}",
@@ -192,8 +192,18 @@ pub fn run_service(args: &ServiceArgs, json: bool, color: clap::ColorChoice) -> 
                     paint.dim("Downloads:"),
                     paint.cyan(loaded.download_dir.display())
                 );
-                if let Some(url) = &web_url {
-                    println!("{:<24}{}", paint.dim("Web UI:"), paint.cyan(url));
+                if let (Some(addr), Some(url)) = (loaded.web_listen, &web_url) {
+                    let suffix = if addr.ip().is_unspecified() {
+                        " (also reachable over the network)"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "{:<24}{}{}",
+                        paint.dim("Web UI:"),
+                        paint.cyan(url),
+                        paint.dim(suffix)
+                    );
                 }
                 if started {
                     println!(
@@ -278,6 +288,14 @@ fn resolve_config_path(config: Option<&Path>) -> io::Result<PathBuf> {
     }
 }
 
+pub(crate) fn display_web_url(addr: std::net::SocketAddr) -> String {
+    if addr.ip().is_unspecified() {
+        format!("http://localhost:{}", addr.port())
+    } else {
+        format!("http://{addr}")
+    }
+}
+
 fn write_file(path: &Path, content: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -329,7 +347,6 @@ fn render_service(exe: &Path, config_path: &Path, _state_dir: &Path) -> String {
          SyslogIdentifier=spill\n\
          SyslogLevelPrefix=true\n\
          ExecStart={} serve --config {}\n\
-         UMask=0077\n\
          Restart=on-failure\n\
          RestartSec=10\n\
          TimeoutStopSec=120\n\
@@ -401,8 +418,6 @@ fn render_service(exe: &Path, config_path: &Path, state_dir: &Path) -> String {
                  <string>--config</string>\n\
                  <string>{}</string>\n\
              </array>\n\
-             <key>Umask</key>\n\
-             <integer>63</integer>\n\
              <key>RunAtLoad</key>\n\
              <true/>\n\
              <key>KeepAlive</key>\n\

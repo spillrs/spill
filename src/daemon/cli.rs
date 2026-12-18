@@ -538,10 +538,12 @@ impl Error {
 }
 pub async fn query(path: &Path, request: &Request) -> Result<Response, Error> {
     let mut stream = tokio::net::UnixStream::connect(path).await.map_err(|e| {
-        Error::Transport(
-            format!("{}: {e}", path.display()),
-            Some("Start the daemon with `spill serve` or pass `--socket`."),
-        )
+        let hint = if e.kind() == std::io::ErrorKind::PermissionDenied {
+            "Check socket permissions (for the system service, add your user to the `spill` group) or pass `--socket`."
+        } else {
+            "Start the daemon with `spill serve` or pass `--socket`."
+        };
+        Error::Transport(format!("{}: {e}", path.display()), Some(hint))
     })?;
     let mut bytes =
         serde_json::to_vec(request).map_err(|e| Error::Transport(e.to_string(), None))?;
@@ -1760,7 +1762,7 @@ pub async fn run(
     let err_paint = Paint::stderr(color);
     let socket = socket
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(config::socket);
+        .unwrap_or_else(config::client_socket);
     match command {
         Operation::Add {
             sources,

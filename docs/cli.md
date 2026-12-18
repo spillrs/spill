@@ -30,8 +30,9 @@ for filters.
 Client commands talk to a running daemon over its Unix socket. Without `--socket`
 (or the `SPILL_SOCKET` environment variable), client commands use:
 
-- Linux: `$XDG_RUNTIME_DIR/spill.sock`, falling back to
-  `~/.local/state/spill/spill.sock`.
+- Linux: `$XDG_RUNTIME_DIR/spill.sock` (or `~/.local/state/spill/spill.sock`
+  when `XDG_RUNTIME_DIR` is unset), falling back to `/run/spill/control.sock`
+  when no user socket is present.
 - macOS: `~/Library/Application Support/spill/spill.sock`.
 
 Pass `--socket` (or export `SPILL_SOCKET`) if your config sets a different

@@ -246,21 +246,28 @@ Then install the unit and config:
 
 ```sh
 sudo useradd --system --user-group --home /var/lib/spill --shell /usr/sbin/nologin spill
+sudo usermod -aG spill "$USER"
+sudo install -d -m 2775 -o spill -g spill /var/lib/spill-downloads
 sudo install -d -m 0755 /etc/spill
 sudo install -m 0644 deploy/spill.toml /etc/spill/spill.toml
 sudo install -m 0644 deploy/spill.service /etc/systemd/system/spill.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now spill
-sudo -u spill spill --socket /run/spill/control.sock list
+# After starting a new login session for the spill group membership:
+spill list
 ```
 
-The system unit expects `/usr/local/bin/spill`. Install the binary there first;
-a user-local script or Cargo binary is not accessible under its `ProtectHome`
-sandbox. If you change `download_dir` outside `/var/lib/spill`, list it in
-`ReadWritePaths`. Set `SPILL_SOCKET=/run/spill/control.sock` to avoid passing
-`--socket` on every command. Because spill is single-user, `spill serve` enforces
-umask `0077` in code (downloaded files are created `0600` and directories `0700`
-owned by `spill`, regardless of systemd `UMask=`).
+The system unit expects `/usr/local/bin/spill`. Install the binary there first.
+It keeps private daemon state in `/var/lib/spill` (`0700`) and shared downloads
+in `/var/lib/spill-downloads` (`2775`), sets `RuntimeDirectoryMode=0750` and
+`UMask=0002`, and binds `/run/spill/control.sock` with mode `0660` (`spill:spill`).
+Downloaded files are created mode `0664` (directories `0775`) so members of the
+`spill` group can access them immediately. Client commands on Linux fall back to
+`/run/spill/control.sock` automatically when no user socket is present, so members
+of the `spill` group can run `spill` directly without `sudo` or `--socket`.
+If you point `download_dir` at another directory (such as `/mnt/...`, `/srv/...`,
+or a directory under `/home`), grant the `spill` user or group write access on it
+(for example `sudo chgrp spill DIR && sudo chmod 2775 DIR`).
 
 ## Open the port
 
@@ -277,6 +284,22 @@ Stop the daemon before upgrading and back up its state directory. On startup,
 spill checks the catalog schema version and automatically applies pending
 migrations before loading torrents. Schema changes and their version updates
 commit together; a failed migration rolls back and stops startup.
+
+Upgrading the binary does not rewrite existing service files or modify permissions
+on previously downloaded files:
+
+- Linux user service: regenerate `~/.config/systemd/user/spill.service` (for example to drop an older `UMask=0077`) and restart the running unit:
+
+  ```sh
+  spill service install
+  systemctl --user restart spill
+  ```
+
+- macOS LaunchAgent: re-run `spill service install` to regenerate and reload `~/Library/LaunchAgents/rs.spill.daemon.plist`.
+- System services: update `/etc/systemd/system/spill.service` from `deploy/spill.service`
+  (or keep your package-managed unit), then run `sudo systemctl daemon-reload && sudo systemctl restart spill`.
+  Existing `/etc/spill/spill.toml` paths are preserved.
+- Existing downloads keep their original permissions; spill never recursively `chmod`s existing data.
 
 Schema version 1 is the supported baseline. Unversioned nonempty catalogs and
 catalogs newer than the binary supports are rejected. If startup reports

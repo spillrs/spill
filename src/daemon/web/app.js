@@ -4,6 +4,29 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt
 const icon = name => `<svg aria-hidden="true"><use href="#${name}"/></svg>`;
 const booleanValue = (value, yes = 'Yes', no = 'No') => `<span class="boolean-value ${value ? 'yes' : 'no'}">${icon(value ? 'check' : 'close')}${esc(value ? yes : no)}</span>`;
 const trimNumber = (n, decimals = 4) => Number.isFinite(n) ? String(Number(n.toFixed(decimals))) : '0';
+async function copyText(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {}
+  }
+  const active = document.activeElement;
+  const host = active?.closest('dialog') || document.body;
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.style.cssText = 'position:fixed;top:0;left:-9999px;opacity:0';
+  host.appendChild(area);
+  area.focus({preventScroll: true});
+  area.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } finally {
+    area.remove();
+    if (active && typeof active.focus === 'function') active.focus({preventScroll: true});
+  }
+  if (!ok) throw new Error('copy failed');
+}
 function hasSelectionInside(element) {
   const sel = window.getSelection();
   if (!sel || sel.isCollapsed || !sel.toString()) return false;
@@ -578,7 +601,7 @@ $('.tabs').onkeydown = e => {
 $('#detail-body').onclick = e => {
   const copy = e.target.closest('[data-copy]');
   if (copy) {
-    navigator.clipboard.writeText(copy.dataset.copy).then(() => {
+    copyText(copy.dataset.copy).then(() => {
       copy.textContent = 'Copied';
       setTimeout(() => { copy.textContent = 'Copy'; }, 1500);
     }).catch(() => notify('Could not copy to clipboard.'));

@@ -44,7 +44,7 @@ $('#logs-follow').onchange = e => {
 };
 $('#copy-logs').onclick = async () => {
   clearTimeout(logCopyTimer);
-  try { await navigator.clipboard.writeText($('#logs-output').textContent); $('#logs-copy-status').textContent = 'Copied.'; }
+  try { await copyText($('#logs-output').textContent); $('#logs-copy-status').textContent = 'Copied.'; }
   catch { $('#logs-copy-status').textContent = 'Could not copy. Select the text and copy it manually.'; }
   logCopyTimer = setTimeout(() => { $('#logs-copy-status').textContent = ''; }, 3000);
 };

@@ -1,8 +1,8 @@
 #[cfg(target_os = "macos")]
 use crate::common::multifile_metainfo;
-use crate::common::{BIN, Daemon, DaemonConfig};
+use crate::common::{BIN, Daemon, DaemonConfig, WebSeed, metainfo};
 use crate::payload::{Temp, seed_metainfo};
-use std::time::Duration;
+use std::{os::unix::fs::PermissionsExt, time::Duration};
 
 #[tokio::test]
 async fn invalid_configuration_is_rejected_before_runtime_start() {
@@ -329,6 +329,68 @@ async fn live_bandwidth_caps_preserve_omitted_values_and_reset_on_restart() {
     assert_eq!(
         daemon.call(json!({"op":"health"})).await["bandwidth"],
         json!({"download_limit":12345,"upload_limit":67890})
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn daemon_respects_inherited_umask_for_payloads_while_keeping_private_socket_and_state() {
+    let root = Temp::new();
+    let source = WebSeed::new().await;
+    DaemonConfig::default().write(&root.0);
+    let child = tokio::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "umask 0002 && exec \"$@\"",
+            "spill",
+            BIN,
+            "serve",
+            "--config",
+        ])
+        .arg(root.0.join("config.toml"))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut daemon = Daemon {
+        child,
+        socket: root.0.join("control.sock"),
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !daemon.socket.exists() {
+            assert!(daemon.child.try_wait().unwrap().is_none());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Personal sockets stay 0600 and state_dir stays 0700 even under umask 0002,
+    // while downloaded payloads inherit the process umask (0664).
+    assert_eq!(
+        std::fs::metadata(&daemon.socket)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(root.0.join("state"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    let id = daemon.add(&metainfo(Some(&source.url)), None).await;
+    daemon.state(&id, "seeding").await;
+    assert_eq!(
+        std::fs::metadata(root.0.join("downloads/x"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o664
     );
     daemon.stop().await;
 }

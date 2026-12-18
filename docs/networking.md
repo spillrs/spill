@@ -460,7 +460,7 @@ Set session-wide `peer_encryption` in daemon configuration:
 closes or resets during negotiation. The retry uses the transport that connected;
 malformed negotiation and timeouts do not trigger a retry. Once MSE succeeds,
 a close during the subsequent BitTorrent handshake does not trigger plaintext
-fallback. This is separate from the initial uTP-to-TCP connection fallback.
+fallback. This is separate from the initial TCP-to-uTP connection fallback.
 `required` never downgrades. When responding to MSE, both `allowed` and `preferred`
 select RC4 if the peer offers it.
 

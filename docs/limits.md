@@ -96,8 +96,8 @@ when the connection closes or disables PEX.
   with 100,000 files. The daemon raises its soft descriptor limit at startup on
   Linux to the hard limit. On macOS it uses the smaller of the hard limit and
   `kern.maxfilesperproc`; see [Troubleshooting](troubleshooting.md#macos-file-descriptor-limit).
-- **Threads**: one async thread runs the daemon; disk I/O and hashing run on a
-  blocking thread pool.
+- **Threads**: 2–4 async worker threads run the daemon; disk I/O and hashing
+  run on a blocking thread pool.
 
 ## Measured baselines
 

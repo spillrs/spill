@@ -112,8 +112,8 @@ or retains PII; see [Bootstrap routers and privacy](networking.md#bootstrap-rout
 
 Uploads read verified blocks on request and rely on the OS file cache. Each running
 torrent reserves `write_queue_bytes` (16 MiB by default) for queued writes. The shared UDP
-socket requests a 2 MiB kernel receive buffer for uTP bursts; the OS may cap or
-adjust that size. Each uTP peer has at most 256 KiB of queued/unacknowledged
+socket requests 4 MiB kernel receive and send buffers (falling back to 2 MiB)
+for uTP and DHT bursts; the OS may cap or adjust those sizes. Each uTP peer has at most 256 KiB of queued/unacknowledged
 send data and 256 KiB of receive/reassembly data. Of the receive budget,
 192 KiB is advertised and 64 KiB is reserved to fill reassembly gaps.
 

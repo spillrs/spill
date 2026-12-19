@@ -111,11 +111,11 @@ class ControlError(RuntimeError):
         super().__init__(response.get("error") or response)
 
 
-def control(path, op, **arguments):
+def control(path, op, *, timeout=None, **arguments):
     """The daemon's public newline-delimited JSON protocol, without adapters."""
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(
-            120
+            timeout if timeout is not None else 120
             if op in ("publish", "refresh_subscription")
             else 60
             if op in ("add", "set", "pause", "remove", "shutdown", "unpublish")

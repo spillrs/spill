@@ -5,7 +5,7 @@ use crate::protocol::metainfo::{FileKind, OwnedMetainfo};
 use rustix::fs::{
     AtFlags, FileType, FlockOperation, Mode, OFlags, flock, openat, statat, unlinkat,
 };
-use std::{ffi::OsStr, fs::File, io};
+use std::{ffi::OsStr, fs::File, io, sync::Arc};
 
 mod verify;
 use verify::{check_canceled, verify_content_cancellable};
@@ -22,7 +22,9 @@ use paths::PayloadPaths;
 
 /// Planned final paths of data files before a destination is provisioned.
 pub fn planned_paths(meta: &OwnedMetainfo) -> io::Result<Vec<String>> {
-    Ok(PayloadPaths::new(meta)?.binding(meta, false).paths)
+    Ok(Arc::unwrap_or_clone(
+        PayloadPaths::new(meta)?.binding(meta, false).paths,
+    ))
 }
 
 /// Opaque provisioned payload authority, consumed by torrent admission.
@@ -41,7 +43,7 @@ pub struct DestinationBinding {
     read_only: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     adopt_partial: bool,
-    paths: Vec<String>,
+    paths: Arc<Vec<String>>,
 }
 impl PayloadPaths {
     fn binding(&self, meta: &OwnedMetainfo, read_only: bool) -> DestinationBinding {
@@ -54,7 +56,8 @@ impl PayloadPaths {
                 .zip(meta.layout().files())
                 .filter(|(_, entry)| entry.kind() == FileKind::Data)
                 .map(|(path, _)| String::from_utf8(path.clone()).expect("normalized payload path"))
-                .collect(),
+                .collect::<Vec<_>>()
+                .into(),
         }
     }
 }

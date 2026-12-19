@@ -78,7 +78,7 @@ clap = { version = "4.6.7", features = ["derive", "env"], optional = true }
 clap_complete = { version = "4.6", optional = true }
 sha1 = { version = "0.11", default-features = false }
 sha2 = { version = "0.11", default-features = false }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 thiserror = "2"
 # Embedders choose their subscriber; the daemon installs independently filtered outputs.
 tracing = { version = "0.1", default-features = false, features = ["std"] }

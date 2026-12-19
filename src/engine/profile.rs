@@ -90,7 +90,7 @@ impl Profile {
     };
 }
 
-pub const MAX_META: usize = 128 * 1024 * 1024;
+pub const MAX_META: usize = 512 * 1024 * 1024;
 /// Bencode budgets for metainfo creation, parsing and inspection.
 pub const META_LIMITS: crate::protocol::bencode::Limits = crate::protocol::bencode::Limits {
     max_input_len: MAX_META,
@@ -100,7 +100,7 @@ pub const META_LIMITS: crate::protocol::bencode::Limits = crate::protocol::benco
     max_nodes: 25 * MAX_FILES,
     max_depth: 64,
 };
-pub(in crate::engine) const MAX_PIECES: u32 = 1 << 20;
+pub(in crate::engine) const MAX_PIECES: u32 = 1 << 21;
 pub const BLOCK_LEN: u32 = 16 * 1024;
 pub(in crate::engine) const MAX_REQUEST_QUEUE: usize = 32;
 pub(in crate::engine) const WEB_SEED_MAX_REQUESTS: usize = 256;

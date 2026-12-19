@@ -79,12 +79,12 @@ pub async fn fetch(source: &str, allow_local_network: bool) -> io::Result<Vec<u8
                 .content_length()
                 .is_some_and(|length| length > MAX_META as u64)
             {
-                return Err(invalid("metainfo exceeds 128 MiB"));
+                return Err(invalid("metainfo exceeds 512 MiB"));
             }
             let mut bytes = Vec::new();
             while let Some(chunk) = response.chunk().await.map_err(transport)? {
                 if bytes.len() + chunk.len() > MAX_META {
-                    return Err(invalid("metainfo exceeds 128 MiB"));
+                    return Err(invalid("metainfo exceeds 512 MiB"));
                 }
                 bytes.extend_from_slice(&chunk);
             }

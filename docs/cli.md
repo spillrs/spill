@@ -89,7 +89,7 @@ IDs; `list` text mode displays a 12-character prefix for compact columns.
 | `recheck ID...` | Verify every piece against the data on disk, then leave the torrent paused. Use after moving or editing files, or after an unclean power loss. |
 | `reannounce ID... \| --all` | Announce to the tracker again as soon as the tracker's `min interval` allows. Fails if trackers are disabled or the torrent is not running. A magnet still resolving metadata announces again once resolution finishes. |
 | `add-peers ID ADDR...` | Queue direct peer endpoints (`IP:PORT`) for a running public torrent without restarting it. Rejected for private or non-running torrents; the runtime filters duplicates/disallowed endpoints and ignores direct peers once wanted content is complete. |
-| `remove ID... [--delete-payload]` | Remove one or more torrents. Files are kept unless `--delete-payload` is given; reports whether created payload was deleted or adopted files were kept. See [Torrents](torrents.md#removing-torrents). |
+| `remove ID... [--delete-payload]` | Remove one or more torrents. With `--delete-payload`, the CLI waits up to 10 minutes per torrent and reports whether created payload was deleted or adopted files were kept. Otherwise files are kept. See [Torrents](torrents.md#removing-torrents). |
 
 ### Mutable feeds (BEP 46)
 
@@ -284,7 +284,7 @@ valid `xs=urn:btpk:` keeps `kind: "magnet"` and attaches `public_key`, optional
 `salt`, and `dht_target`. The existing magnet parser skips
 invalid tracker hints. Inspection never contacts trackers or peers, reads payload,
 adds a torrent, or connects to the daemon. Metainfo uses the protocol parser's
-128 MiB input budget; successful inspection does not guarantee daemon admission
+512 MiB input budget; successful inspection does not guarantee daemon admission
 under the engine's stricter [limits](limits.md). Non-UTF-8 text is displayed with
 replacement characters; hashes always use the original info bytes. Control
 characters are JSON-escaped. Output can contain private tracker passkeys: redact
@@ -527,7 +527,7 @@ Requests use `op` plus the same fields as the commands (`id`, `values`,
 on `list` or `status` omits `settings.file_priorities` and per-peer, tracker,
 DHT, web-seed, and storage telemetry arrays while keeping progress, rates,
 active peer counts, and warnings. For `add`, `metainfo` is the
-`.torrent` file as a standard base64 string (at most 128 MiB decoded); give
+`.torrent` file as a standard base64 string (at most 512 MiB decoded); give
 exactly one of `metainfo`, `magnet`, or `url`. Optional `settings` is an object
 of per-torrent overrides merged with daemon defaults; `paused` defaults to false.
 Settings are validated before the torrent is saved or started. Private metainfo

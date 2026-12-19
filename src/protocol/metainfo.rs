@@ -80,6 +80,10 @@ impl<'a> Metainfo<'a> {
     /// expanded path components are also bounded by `max_nodes`.
     pub fn parse(input: &'a [u8], limits: Limits) -> Result<Self, Error> {
         let document = bencode::decode(input, limits).map_err(Error::Bencode)?;
+        Self::from_document(document, limits)
+    }
+
+    fn from_document(document: Node<'a>, limits: Limits) -> Result<Self, Error> {
         dictionary(&document, "metainfo")?;
         let info = required(&document, "info")?;
         dictionary(info, "info")?;
@@ -92,10 +96,10 @@ impl<'a> Metainfo<'a> {
         if info.get(b"file tree").is_some() || document.get(b"piece layers").is_some() {
             return Err(Error::UnsupportedVersion);
         }
-        Self::v1(document)
+        Self::v1(document, limits)
     }
 
-    fn v1(document: Node<'a>) -> Result<Self, Error> {
+    fn v1(document: Node<'a>, limits: Limits) -> Result<Self, Error> {
         let info = required(&document, "info")?;
         let name = bytes(required(info, "name")?, "name")?;
         component(name)?;
@@ -124,10 +128,7 @@ impl<'a> Metainfo<'a> {
                 let Value::List(entries) = list.value() else {
                     return Err(Error::InvalidField("files"));
                 };
-                if entries.is_empty() {
-                    return Err(Error::EmptyFiles);
-                }
-                for entry in entries {
+                let mut append = |entry: &Node<'a>| {
                     dictionary(entry, "files entry")?;
                     let Value::List(parts) = required(entry, "path")?.value() else {
                         return Err(Error::InvalidField("path"));
@@ -141,7 +142,24 @@ impl<'a> Metainfo<'a> {
                     if path.is_empty() {
                         return Err(Error::InvalidField("path"));
                     }
-                    add_file(&mut files, &mut total_length, entry, path)?;
+                    add_file(&mut files, &mut total_length, entry, path)
+                };
+                if entries.is_empty() {
+                    let raw = list.raw_bytes().expect("decoded files list");
+                    let mut rest = &raw[1..raw.len() - 1];
+                    if rest.is_empty() {
+                        return Err(Error::EmptyFiles);
+                    }
+                    while !rest.is_empty() {
+                        let (entry, n) =
+                            bencode::decode_prefix(rest, limits).expect("validated file entry");
+                        append(&entry)?;
+                        rest = &rest[n..];
+                    }
+                } else {
+                    for entry in entries {
+                        append(entry)?;
+                    }
                 }
                 let mut paths: Vec<_> = files
                     .iter()

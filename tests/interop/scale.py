@@ -5,6 +5,7 @@ import base64
 import hashlib
 import http.server
 import json
+import os
 import pathlib
 import sqlite3
 import socket
@@ -29,7 +30,7 @@ def main():
     parser.add_argument("--artifacts", type=pathlib.Path, help="fresh directory; otherwise beneath target/interop/")
     parser.add_argument("--allow-tmpfs", action="store_true")
     parser.add_argument("--keep", action="store_true", help="retain payloads and catalog entries after success")
-    parser.add_argument("--files", type=int, default=60_001, help="many-files total count (1..500000)")
+    parser.add_argument("--files", type=int, default=60_001, help="many-files total count (1..2000000)")
     parser.add_argument("--nonempty", type=int, default=1, help="many-files payloads of 256 KiB each")
     parser.add_argument("--soak-seconds", type=float, default=60, help="completed multi-torrent soak duration")
     parser.add_argument("--timeout", type=float, default=300, help="seconds per completion/restart stage")
@@ -37,7 +38,7 @@ def main():
     parser.add_argument("--dead-udp-tracker", action="store_true", help="include a local UDP tracker that receives requests but never replies")
     parser.set_defaults(host="127.0.0.1")
     args = parser.parse_args()
-    if not 1 <= args.nonempty <= args.files <= 500_000 or args.soak_seconds < 0 or args.timeout <= 0:
+    if not 1 <= args.nonempty <= args.files <= 2_000_000 or args.soak_seconds < 0 or args.timeout <= 0:
         parser.error("invalid file count, soak duration or timeout")
     if args.release:
         subprocess.run(["cargo", "build", "--release", "--locked"], check=True)
@@ -206,14 +207,22 @@ def main():
                         b"pieces": piece_hash * (size // args.piece_length)}
                 documents.append((name, {b"info": info, b"url-list": f"http://127.0.0.1:{server.server_port}/{name}".encode()}))
         else:
-            entries = [{b"path": [f"empty-{i:05}".encode()], b"length": 0} for i in range(args.files - args.nonempty)]
-            entries.extend({b"path": [pathlib.Path(name).name.encode()], b"length": size} for name, size in sizes.items())
+            entries = [{b"path": [pathlib.Path(name).name.encode()], b"length": size} for name, size in sizes.items()]
             info = {b"name": b"many-files", b"files": entries, b"piece length": len(CHUNK), b"pieces": piece_hash * args.nonempty}
             documents = [("many-files", {b"info": info, b"url-list": f"http://127.0.0.1:{server.server_port}/".encode()})]
         for name, document in documents:
             if blackhole:
                 document[b"announce"] = f"udp://127.0.0.1:{blackhole.getsockname()[1]}/announce".encode()
             meta = bencode(document)
+            if not multi:
+                # Insert empty files without keeping millions of Python dictionaries alive.
+                start = meta.index(b"5:filesl") + len(b"5:filesl")
+                data = bytearray(meta[:start])
+                for i in range(args.files - args.nonempty):
+                    path = f"empty-{i:05}".encode()
+                    data.extend(b"d6:lengthi0e4:pathl%d:%see" % (len(path), path))
+                data.extend(meta[start:])
+                meta = data
             (root / f"{name}.torrent").write_bytes(meta)
             ids.append(control(socket_path, "add", metainfo=base64.b64encode(meta).decode("ascii"))["id"])
         all_seeding("download")
@@ -225,9 +234,12 @@ def main():
             assert sha256_file(root / "downloads" / name) == expected.hexdigest(), name
         result["all_sha256_match"] = True
         if not multi:
-            entries = list((root / "downloads/many-files").iterdir())
-            assert len(entries) == args.files
-            assert all(path.stat().st_size == sizes.get(f"many-files/{path.name}", 0) for path in entries)
+            count = 0
+            with os.scandir(root / "downloads/many-files") as entries:
+                for entry in entries:
+                    assert entry.stat().st_size == sizes.get(f"many-files/{entry.name}", 0)
+                    count += 1
+            assert count == args.files
             result["checkpoint"] = checkpoint(ids[0])
         before_requests = requests
         soak_started = time.monotonic()
@@ -261,7 +273,7 @@ def main():
             result["restart_checkpoint"] = checkpoint(ids[0])
         if not args.keep:
             for torrent_id in ids:
-                control(socket_path, "remove", id=torrent_id, delete_payload=True)
+                control(socket_path, "remove", id=torrent_id, delete_payload=True, timeout=args.timeout)
             assert control(socket_path, "list")["torrents"] == []
             assert list((root / "downloads").iterdir()) == []
             result["payload_and_catalog_cleanup"] = True

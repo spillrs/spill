@@ -81,16 +81,10 @@ impl<'a> Metainfo<'a> {
             .map_err(|_| Error::PieceCount)?;
         // Repeated roots share outer layers but still expand to per-piece
         // commitments. Bound that expansion before allocating it.
-        let mut roots = BTreeMap::new();
-        for file in files
-            .iter()
-            .filter(|file| file.length != 0 && file.kind == FileKind::Data)
-        {
-            roots.insert(
-                file.pieces_root.expect("v2 file root"),
-                file.length.div_ceil(u64::from(piece_length)),
-            );
+        for length in root_lengths.values_mut() {
+            *length = length.div_ceil(u64::from(piece_length));
         }
+        let roots = root_lengths;
         let mut tree_nodes = 0;
         for mut count in roots.values().copied() {
             while count > 1 {
@@ -188,19 +182,20 @@ impl<'a> Metainfo<'a> {
         }
         let info_bytes = info.raw_bytes().expect("decoded info span");
         let v2 = InfoHashV2::from_info_bytes(info_bytes);
-        let (info_hash, piece_hashes) = if hybrid {
-            let v1 = Self::v1(document.clone())?;
+        let private = info
+            .get(b"private")
+            .is_some_and(|node| matches!(node.value(), Value::Integer(1)));
+        let (document, info_hash, piece_hashes) = if hybrid {
+            let v1 = Self::v1(document, limits)?;
             validate_hybrid(&v1.layout, &mut layout)?;
             (
+                v1.document,
                 TorrentIdentity::Hybrid(v1.info_hash.v1().expect("v1 parser"), v2),
                 v1.piece_hashes,
             )
         } else {
-            (TorrentIdentity::V2(v2), &info_bytes[..0])
+            (document, TorrentIdentity::V2(v2), &info_bytes[..0])
         };
-        let private = info
-            .get(b"private")
-            .is_some_and(|node| matches!(node.value(), Value::Integer(1)));
         Ok(Self {
             document,
             info_bytes,

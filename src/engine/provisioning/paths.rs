@@ -6,7 +6,7 @@ use super::{
 use crate::protocol::metainfo::{FileKind, Layout, OwnedMetainfo};
 use rustix::fs::{AtFlags, Mode, RenameFlags, mkdirat, renameat_with, statat, unlinkat};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     ffi::OsStr,
     fs::File,
     io,
@@ -22,6 +22,9 @@ pub(super) fn safe_name(raw: &[u8]) -> io::Result<Vec<u8>> {
     use sha1::{Digest, Sha1};
     if raw.is_empty() || raw == b"." || raw == b".." || raw.iter().any(|b| matches!(b, 0 | b'/')) {
         return Err(invalid("unsafe payload path component"));
+    }
+    if raw.len() <= NAME_BYTES && !raw.contains(&b':') && !raw.contains(&b'\\') && raw.is_ascii() {
+        return Ok(raw.to_vec());
     }
     let mut text = String::with_capacity(raw.len());
     for chunk in raw.utf8_chunks() {
@@ -66,7 +69,7 @@ pub(super) fn safe_name(raw: &[u8]) -> io::Result<Vec<u8>> {
 
 pub(super) struct PartialLeases {
     files: Vec<Option<Payload>>,
-    seen: BTreeSet<(u64, u64)>,
+    seen: HashSet<(u64, u64)>,
 }
 
 /// Validated on-disk paths, built once and indexed for file observations.
@@ -111,10 +114,11 @@ impl PayloadPaths {
         Ok(Self { paths })
     }
     fn validate<'a>(paths: impl Iterator<Item = &'a [u8]> + Clone) -> io::Result<()> {
-        let mut unique = BTreeSet::new();
+        let mut unique = HashSet::with_capacity(paths.size_hint().1.unwrap_or(0));
         for path in paths.clone() {
             if path.is_empty()
-                || path.len() > MAX_PATH
+                || path.len() + 5 > MAX_PATH
+                || filename(path).len() + 5 > 255
                 || path.split(|&b| b == b'/').count() > MAX_DEPTH
             {
                 return Err(invalid("payload path exceeds length/depth policy"));
@@ -126,16 +130,17 @@ impl PayloadPaths {
                 return Err(invalid("duplicate payload path"));
             }
         }
-        let partials: Vec<Vec<u8>> = paths.clone().map(|p| [p, b".part"].concat()).collect();
-        for partial in &partials {
-            component(filename(partial).as_bytes())?;
-            if partial.len() > MAX_PATH || !unique.insert(partial.as_slice()) {
+        // Check virtual .part names without materializing a second set of paths.
+        let partial = |path: &[u8]| {
+            path.strip_suffix(b".part")
+                .is_some_and(|p| unique.contains(p))
+        };
+        for path in paths {
+            if partial(path) {
                 return Err(invalid("partial payload path collision"));
             }
-        }
-        for &path in &unique {
             for (index, &byte) in path.iter().enumerate() {
-                if byte == b'/' && unique.contains(&path[..index]) {
+                if byte == b'/' && (unique.contains(&path[..index]) || partial(&path[..index])) {
                     return Err(invalid("payload file/directory collision"));
                 }
             }
@@ -182,7 +187,8 @@ impl PayloadPaths {
         large: bool,
     ) -> io::Result<Vec<Option<Payload>>> {
         let mut files = Vec::with_capacity(self.paths.len());
-        let mut seen = BTreeSet::new();
+        let mut seen = HashSet::with_capacity(self.paths.len());
+        let mut last = None;
         for (path, entry) in self.paths.iter().zip(layout.files()) {
             let opened = (|| {
                 if entry.kind() != FileKind::Data {
@@ -190,8 +196,8 @@ impl PayloadPaths {
                 }
                 // A crash may lose unsynced directory entries. Bound downloads
                 // can recreate missing files; their new fingerprint forces recheck.
-                let parent = parent(payload, path, true)?;
-                let existing = stored_name(&parent, path)?;
+                let parent = batch_parent(&mut last, payload, path, true)?;
+                let existing = stored_name(parent, path)?;
                 if create && existing.is_some() {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
@@ -206,7 +212,7 @@ impl PayloadPaths {
                         filename(path).to_owned()
                     }
                 });
-                let file = open_file_mode(&parent, &name, missing, Mode::from_raw_mode(0o666))?;
+                let file = open_file_mode(parent, &name, missing, Mode::from_raw_mode(0o666))?;
                 let meta = file.metadata()?;
                 if !seen.insert((meta.dev(), meta.ino())) {
                     return Err(invalid("payload files alias on this filesystem"));
@@ -217,7 +223,7 @@ impl PayloadPaths {
                 }
                 if missing {
                     if let Err(error) = file.set_len(entry.length()) {
-                        let _ = unlinkat(&parent, name.as_os_str(), AtFlags::empty());
+                        let _ = unlinkat(parent, name.as_os_str(), AtFlags::empty());
                         return Err(error);
                     }
                 } else if !create
@@ -253,19 +259,20 @@ impl PayloadPaths {
         large: bool,
     ) -> io::Result<PartialLeases> {
         let mut leased = Vec::with_capacity(self.paths.len());
-        let mut seen = BTreeSet::new();
+        let mut seen = HashSet::new();
+        let mut last = None;
         for (path, entry) in self.paths.iter().zip(layout.files()) {
             let opened = (|| {
                 if entry.kind() != FileKind::Data {
                     return Ok(None);
                 }
-                let Some(parent) = optional_parent(root, path)? else {
+                let Some(parent) = optional_parent(&mut last, root, path)? else {
                     return Ok(None);
                 };
-                let Some(name) = stored_name(&parent, path)? else {
+                let Some(name) = stored_name(parent, path)? else {
                     return Ok(None);
                 };
-                let file = open_file_mode(&parent, &name, false, Mode::from_raw_mode(0o666))?;
+                let file = open_file_mode(parent, &name, false, Mode::from_raw_mode(0o666))?;
                 let meta = file.metadata()?;
                 if meta.nlink() > 1 {
                     return Err(invalid("partial adoption refuses hard-linked files"));
@@ -364,12 +371,21 @@ impl PayloadPaths {
         root: &File,
         layout: &Layout<'_>,
     ) -> io::Result<()> {
+        // All multi-file paths share the torrent root.
+        if layout.is_multi_file() {
+            let first = self.paths[0].split(|&b| b == b'/').next().unwrap();
+            match open_directory(root, OsStr::from_bytes(first)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                result => drop(result?),
+            }
+        }
+        let mut last = None;
         for (path, file) in self.paths.iter().zip(layout.files()) {
             if file.kind() == FileKind::Padding {
                 continue;
             }
-            if let Some(parent) = optional_parent(root, path)?
-                && stored_name(&parent, path)?.is_some()
+            if let Some(parent) = optional_parent(&mut last, root, path)?
+                && stored_name(parent, path)?.is_some()
             {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -390,20 +406,21 @@ impl PayloadPaths {
     ) -> io::Result<Option<Vec<Option<Payload>>>> {
         let large = Self::large(layout);
         let mut files = Vec::with_capacity(self.paths.len());
+        let mut last = None;
         for (path, entry) in self.paths.iter().zip(layout.files()) {
             if entry.kind() != FileKind::Data {
                 files.push(None);
                 continue;
             }
-            let parent = match parent(root, path, false) {
+            let parent = match batch_parent(&mut last, root, path, false) {
                 Ok(parent) => parent,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(e),
             };
-            if stored_name(&parent, path)?.as_deref() != Some(filename(path)) {
+            if stored_name(parent, path)?.as_deref() != Some(filename(path)) {
                 return Ok(None);
             }
-            let file = read_only_file(&parent, filename(path), true)?;
+            let file = read_only_file(parent, filename(path), true)?;
             if check_file(&file, entry.length()).is_err() {
                 return Ok(None);
             }
@@ -470,14 +487,15 @@ impl PayloadPaths {
         let large = self.paths.len() > super::file::PIN_LIMIT;
         let _directory = self.lease_directory(payload, false, large)?;
         let mut leases = Vec::new();
+        let mut last = None;
         // Validate all surviving payloads before any deletion. Missing parents
         // are permitted only for interrupted cleanup; symlinks are never followed.
         for path in &self.paths {
-            if let Some(parent) = optional_parent(payload, path)? {
-                let Some(name) = stored_name(&parent, path)? else {
+            if let Some(parent) = optional_parent(&mut last, payload, path)? {
+                let Some(name) = stored_name(parent, path)? else {
                     continue;
                 };
-                match read_only_file(&parent, &name, false) {
+                match read_only_file(parent, &name, false) {
                     Ok(file) => {
                         super::lock(&file)?;
                         if !large {
@@ -490,16 +508,17 @@ impl PayloadPaths {
             }
         }
         let mut directories = BTreeSet::new();
+        last = None;
         for path in &self.paths {
-            if let Some(parent) = optional_parent(payload, path)?
-                && let Some(name) = stored_name(&parent, path)?
+            if let Some(parent) = optional_parent(&mut last, payload, path)?
+                && let Some(name) = stored_name(parent, path)?
             {
                 if large {
-                    let file = read_only_file(&parent, &name, false)?;
+                    let file = read_only_file(parent, &name, false)?;
                     super::lock(&file)?;
-                    remove_file(&parent, name)?;
+                    remove_file(parent, name)?;
                 } else {
-                    remove_file(&parent, name)?;
+                    remove_file(parent, name)?;
                 }
             }
             for (index, &byte) in path.iter().enumerate() {
@@ -510,8 +529,8 @@ impl PayloadPaths {
         }
         // Lexicographic reverse order visits descendants before their parents.
         for path in directories.into_iter().rev() {
-            if let Some(parent) = optional_parent(payload, path)? {
-                match unlinkat(&parent, filename(path), AtFlags::REMOVEDIR) {
+            if let Some(parent) = optional_parent(&mut last, payload, path)? {
+                match unlinkat(parent, filename(path), AtFlags::REMOVEDIR) {
                     Ok(()) | Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTEMPTY) => {}
                     Err(error) => return Err(error.into()),
                 }
@@ -527,7 +546,9 @@ fn read_only_file(parent: &File, name: &OsStr, follow_symlinks: bool) -> io::Res
         flags |= rustix::fs::OFlags::NOFOLLOW;
     }
     let file: File = rustix::fs::openat(parent, name, flags, Mode::empty())?.into();
-    check_file(&file, file.metadata()?.len())?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid("destination requires regular files"));
+    }
     Ok(file)
 }
 fn partial_name(path: &[u8]) -> std::ffi::OsString {
@@ -563,6 +584,19 @@ fn component(bytes: &[u8]) -> io::Result<()> {
 fn filename(path: &[u8]) -> &OsStr {
     OsStr::from_bytes(path.rsplit(|&b| b == b'/').next().expect("validated path"))
 }
+// Consecutive siblings need only one descriptor-relative directory walk.
+fn batch_parent<'a, 'p>(
+    last: &'a mut Option<(&'p [u8], File)>,
+    root: &File,
+    path: &'p [u8],
+    create: bool,
+) -> io::Result<&'a File> {
+    let prefix = &path[..path.len() - filename(path).len()];
+    if last.as_ref().is_none_or(|(prev, _)| *prev != prefix) {
+        *last = Some((prefix, parent(root, path, create)?));
+    }
+    Ok(&last.as_ref().unwrap().1)
+}
 fn parent(directory: &File, path: &[u8], create: bool) -> io::Result<File> {
     let mut parent = directory.try_clone()?;
     let mut components = path.split(|&b| b == b'/').peekable();
@@ -582,8 +616,12 @@ fn parent(directory: &File, path: &[u8], create: bool) -> io::Result<File> {
     }
     Ok(parent)
 }
-fn optional_parent(directory: &File, path: &[u8]) -> io::Result<Option<File>> {
-    match parent(directory, path, false) {
+fn optional_parent<'a, 'p>(
+    last: &'a mut Option<(&'p [u8], File)>,
+    directory: &File,
+    path: &'p [u8],
+) -> io::Result<Option<&'a File>> {
+    match batch_parent(last, directory, path, false) {
         Ok(parent) => Ok(Some(parent)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),

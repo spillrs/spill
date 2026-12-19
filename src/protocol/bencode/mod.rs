@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, fmt};
 mod decode;
 mod encode;
 
+pub(crate) use decode::decode_deferred;
 pub use decode::{decode, decode_prefix};
 pub use encode::encode;
 

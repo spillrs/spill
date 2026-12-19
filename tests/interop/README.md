@@ -434,7 +434,7 @@ python3 tests/interop/scale.py multi-torrent --allow-network --release \
 # Provisioning/checkpoint workloads: default 60,001 files or the admitted limit.
 python3 tests/interop/scale.py many-files --allow-network --release
 python3 tests/interop/scale.py many-files --allow-network --release --files 300000 --nonempty 64
-python3 tests/interop/scale.py many-files --allow-network --release --files 500000 --nonempty 64
+python3 tests/interop/scale.py many-files --allow-network --release --files 2000000 --nonempty 64
 
 # Peer-wire swarm in either transport.
 python3 tests/interop/swarm.py --allow-network --host LAN_IP --release

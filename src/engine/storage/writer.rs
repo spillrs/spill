@@ -434,9 +434,12 @@ impl Writer {
                             live.complete(index);
                             if passed && !has(&progress.verified, index) {
                                 set(&mut progress.verified, index);
-                                for file in files.changed(&meta, index) {
+                                let complete = files.changed(&meta, index);
+                                if !complete.is_empty() {
                                     let storage = storage.clone();
-                                    crate::engine::run_blocking(inline, move || storage.finish_file(file)).await?;
+                                    crate::engine::run_blocking(inline, move || {
+                                        complete.into_iter().try_for_each(|file| storage.finish_file(file))
+                                    }).await?;
                                 }
                             }
                             progress.dirty = true;

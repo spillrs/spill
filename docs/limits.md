@@ -6,14 +6,14 @@ Torrents beyond these limits are refused when added.
 
 | Limit | Value |
 |---|---|
-| `.torrent` / metadata size | 128 MiB |
-| Bencode nodes in metainfo (including dictionary keys) | 12,500,000 |
-| Pieces per torrent | 1,048,576 |
+| `.torrent` / metadata size | 512 MiB |
+| Bencode nodes in metainfo (including dictionary keys) | 50,000,000 |
+| Pieces per torrent | 2,097,152 |
 | Piece size | 512 MiB |
-| Data files per torrent (excluding padding) | 500,000 |
+| Data files per torrent (excluding padding) | 2,000,000 |
 
 V2 expanded piece commitments, cached proof-tree nodes above the piece layer,
-and expanded paths share a separate 128 MiB admission budget. Proof trees are
+and expanded paths share a separate 512 MiB admission budget. Proof trees are
 cached per file root on first use. Long paths and hybrid layouts can hit the
 metadata limits before the file count limit.
 Magnet size admission includes its trackers and required piece layers and runs

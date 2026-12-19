@@ -503,6 +503,7 @@ async fn large_partial_reopens_files_across_download_verification_and_restart() 
     let meta = spill::engine::parse_owned(&bytes).unwrap();
     spill::engine::provisioning::verify(&output, &meta).unwrap();
     std::fs::remove_file(dir.join("empty")).unwrap();
+    assert!(spill::engine::provisioning::verify(&output, &meta).is_err());
     let mut daemon = Daemon::start_config(&root.0).await;
     daemon.state(id, "seeding").await;
     assert_eq!(std::fs::metadata(dir.join("empty")).unwrap().len(), 0);

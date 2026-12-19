@@ -189,8 +189,7 @@ impl PayloadPaths {
     ) -> io::Result<Vec<Option<Payload>>> {
         let count = self.paths.len();
         let seen = Mutex::new(HashSet::with_capacity(count));
-        let mut files: Vec<_> = (0..count).map(|_| None).collect();
-        let open = |start: usize, batch: &mut [Option<Payload>]| -> io::Result<()> {
+        let open = |start: usize, batch: &mut [Option<Payload>]| -> io::Result<bool> {
             let mut last = None;
             for (index, slot) in batch.iter_mut().enumerate() {
                 let path = &self.paths[start + index];
@@ -248,11 +247,23 @@ impl PayloadPaths {
                     )
                 })?;
             }
-            Ok(())
+            Ok(true)
         };
-        if large && !create {
+        Ok(self
+            .open_batches(large && !create, open)?
+            .expect("writable files"))
+    }
+    fn open_batches(
+        &self,
+        parallel: bool,
+        open: impl Fn(usize, &mut [Option<Payload>]) -> io::Result<bool> + Sync,
+    ) -> io::Result<Option<Vec<Option<Payload>>>> {
+        let count = self.paths.len();
+        let mut files: Vec<_> = (0..count).map(|_| None).collect();
+        let complete = if parallel {
             // Keep siblings together for parent reuse and preserve layout order.
-            std::thread::scope(|scope| -> io::Result<()> {
+            let open = &open;
+            std::thread::scope(|scope| -> io::Result<bool> {
                 let size = count.div_ceil(4);
                 let mut batches = files.chunks_mut(size);
                 let first = batches.next().unwrap();
@@ -263,16 +274,20 @@ impl PayloadPaths {
                             .spawn_scoped(scope, move || open((i + 1) * size, batch))?,
                     );
                 }
-                open(0, first)?;
-                for worker in workers {
-                    worker.join().unwrap()?;
+                if !open(0, first)? {
+                    return Ok(false);
                 }
-                Ok(())
-            })?;
+                for worker in workers {
+                    if !worker.join().unwrap()? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            })?
         } else {
-            open(0, &mut files)?;
-        }
-        Ok(files)
+            open(0, &mut files)?
+        };
+        Ok(complete.then_some(files))
     }
     /// Check every pre-existing payload file under the directory lease before a
     /// writable binding is recorded. Refuses symlinks, non-regular files,
@@ -427,37 +442,52 @@ impl PayloadPaths {
         layout: &Layout<'_>,
         lease: bool,
     ) -> io::Result<Option<Vec<Option<Payload>>>> {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         let large = Self::large(layout);
-        let mut files = Vec::with_capacity(self.paths.len());
-        let mut last = None;
-        for (path, entry) in self.paths.iter().zip(layout.files()) {
-            if entry.kind() != FileKind::Data {
-                files.push(None);
-                continue;
+        // Only stop later batches: an earlier path may determine the error.
+        let stop = AtomicUsize::new(self.paths.len());
+        let scan = |start: usize, batch: &mut [Option<Payload>]| {
+            let mut last = None;
+            for (i, slot) in batch.iter_mut().enumerate() {
+                if start > stop.load(Relaxed) {
+                    return Ok(false);
+                }
+                let path = &self.paths[start + i];
+                let entry = &layout.files()[start + i];
+                if entry.kind() != FileKind::Data {
+                    continue;
+                }
+                let parent = match batch_parent(&mut last, root, path, false) {
+                    Ok(parent) => parent,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                    Err(e) => return Err(e),
+                };
+                if stored_name(parent, path)?.as_deref() != Some(filename(path)) {
+                    return Ok(false);
+                }
+                let file = read_only_file(parent, filename(path), true)?;
+                if check_file(&file, entry.length()).is_err() {
+                    return Ok(false);
+                }
+                if lease {
+                    super::lock_shared(&file)?;
+                }
+                *slot = Some(if large {
+                    Payload::new(file, true, false)?
+                } else {
+                    let identity = Identity::from_metadata(&file.metadata()?);
+                    Payload::Seed(file, identity)
+                });
             }
-            let parent = match batch_parent(&mut last, root, path, false) {
-                Ok(parent) => parent,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(e),
-            };
-            if stored_name(parent, path)?.as_deref() != Some(filename(path)) {
-                return Ok(None);
+            Ok(true)
+        };
+        self.open_batches(large, |start, batch| {
+            let result = scan(start, batch);
+            if !matches!(result, Ok(true)) {
+                stop.fetch_min(start, Relaxed);
             }
-            let file = read_only_file(parent, filename(path), true)?;
-            if check_file(&file, entry.length()).is_err() {
-                return Ok(None);
-            }
-            if lease {
-                super::lock_shared(&file)?;
-            }
-            files.push(Some(if large {
-                Payload::new(file, true, false)?
-            } else {
-                let identity = Identity::from_metadata(&file.metadata()?);
-                Payload::Seed(file, identity)
-            }));
-        }
-        Ok(Some(files))
+            result
+        })
     }
     pub(super) fn large(layout: &Layout<'_>) -> bool {
         layout

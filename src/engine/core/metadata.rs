@@ -1,4 +1,4 @@
-//! BEP 9 resolves hybrids immediately; v2-only payload needs authenticated layers.
+//! BEP 9 metadata and authenticated BEP 52 piece layers.
 use super::*;
 use crate::protocol::{
     metainfo::InfoMetainfo,
@@ -26,6 +26,7 @@ pub(super) struct Fetch {
     pub(super) hash: TorrentIdentity,
     info: Option<InfoMetainfo>,
     discovery_bytes: usize,
+    require_piece_layers: bool,
     layers: BTreeMap<[u8; 32], BTreeMap<u32, Vec<u8>>>,
     peers: HashMap<ConnectionId, Peer>,
     attached: HashMap<ConnectionId, PeerAttachment>,
@@ -39,6 +40,7 @@ impl Torrent {
         hash: TorrentIdentity,
         limits: Profile,
         discovery_bytes: usize,
+        require_piece_layers: bool,
         bandwidth: bandwidth::Throttle,
         listen_ports: [u16; 2],
     ) -> io::Result<Self> {
@@ -53,6 +55,7 @@ impl Torrent {
             hash,
             info: None,
             discovery_bytes,
+            require_piece_layers,
             layers: BTreeMap::new(),
             peers: HashMap::new(),
             attached: HashMap::new(),
@@ -184,10 +187,7 @@ impl Fetch {
             Input::PeerConnected { id, handshake } => {
                 let attached = self.attached.remove(&id);
                 let attachment = attached.unwrap_or_default();
-                let identity = self
-                    .info
-                    .as_ref()
-                    .map_or(self.hash, InfoMetainfo::info_hash);
+                let identity = self.hash;
                 let v2 = identity
                     .v2()
                     .is_some_and(|v2| v2.wire_key() == handshake.info_hash);
@@ -337,7 +337,8 @@ impl Fetch {
             }
         });
         if let Some(info) = &self.info {
-            if info.info_hash().v1().is_some() {
+            if self.hash.v2().is_none() || (!self.require_piece_layers && self.hash.v1().is_some())
+            {
                 actions.push(Action::MetadataProgress {
                     hash_bytes: 0,
                     hash_total_bytes: 0,
@@ -394,6 +395,20 @@ impl Fetch {
                     .map(|(root, ranges)| (root, ranges.into_values().flatten().collect()))
                     .collect();
                 return info.complete(&layers).map(Some).map_err(invalid_data);
+            }
+            if let TorrentIdentity::Hybrid(_, v2) = self.hash {
+                // A v1 handshake cannot carry BEP 52 hash requests. Retry those
+                // endpoints with the authenticated v2 key, keeping any v2 peers.
+                self.hash = TorrentIdentity::V2(v2);
+                let mut retry = Vec::new();
+                self.peers.retain(|&id, peer| {
+                    if !peer.v2 {
+                        retry.extend(peer.attachment.endpoint.filter(|a| a.port() != 0));
+                        actions.push(Action::Disconnect { id });
+                    }
+                    peer.v2
+                });
+                actions.push(Action::MetadataV2(info.info_hash(), retry));
             }
             let idle: Vec<_> = self
                 .peers

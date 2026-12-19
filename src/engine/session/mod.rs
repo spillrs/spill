@@ -14,9 +14,11 @@ pub(in crate::engine) mod udp;
 pub(in crate::engine) mod utp;
 use crate::engine::{
     profile::Profile,
+    settings::TorrentSettings,
     storage::writer::{RECHECK_CONCURRENCY, UPLOAD_READ_CONCURRENCY},
     torrent::{
-        Destination, Network, Networking, RunPolicy, TorrentHandle, TorrentOptions, TorrentSource,
+        Destination, Inspection, Network, Networking, RunPolicy, TorrentHandle, TorrentOptions,
+        TorrentSource,
     },
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,6 +70,31 @@ fn bind_tcp(address: SocketAddr) -> io::Result<TcpListener> {
     socket.listen(1024)?;
     TcpListener::from_std(socket.into())
 }
+/// Metadata-only magnet resolution with [`Session::inspect_with`].
+#[derive(Clone, Debug)]
+pub struct InspectOptions {
+    pub magnet: Magnet,
+    pub profile: Profile,
+    pub settings: TorrentSettings,
+    /// Peers to dial in addition to enabled discovery sources.
+    pub initial_peers: Vec<SocketAddr>,
+    /// Wait for authenticated BEP 52 piece layers on hybrids. Defaults to
+    /// false so v1-only peers suffice. V2-only torrents always require layers.
+    pub require_piece_layers: bool,
+}
+
+impl InspectOptions {
+    pub fn new(magnet: Magnet) -> Self {
+        Self {
+            magnet,
+            profile: Profile::default(),
+            settings: TorrentSettings::default(),
+            initial_peers: Vec::new(),
+            require_piece_layers: false,
+        }
+    }
+}
+
 /// Explicit consent and persisted state for the session-owned DHT node.
 #[derive(Clone, Debug)]
 pub struct DhtOptions {
@@ -77,6 +104,7 @@ pub struct DhtOptions {
 }
 use crate::protocol::{
     identity::TorrentIdentity,
+    magnet::Magnet,
     peer::{HANDSHAKE_LEN, Handshake},
 };
 use std::{
@@ -289,10 +317,9 @@ impl Drop for Retirement {
 impl Retirement {
     pub(in crate::engine) fn resolve(
         &self,
-        meta: &crate::protocol::metainfo::OwnedMetainfo,
+        identity: TorrentIdentity,
         serving: bool,
     ) -> io::Result<()> {
-        let identity = meta.info_hash();
         let primary = self.hash.wire_key();
         let registry = self
             .registry
@@ -798,45 +825,61 @@ impl Session {
             .map(|owner| owner.handle.clone())
             .collect()
     }
-    /// Resolve magnet metadata without creating payload files. The returned
-    /// handle supports metadata observation and joined cleanup, not content completion.
+    /// Resolve magnet metadata without downloading payload. Hybrid metainfo
+    /// may have pending piece layers. Use [`Self::inspect_with`] to require them.
+    /// The handle supports metadata observation and joined cleanup, not content completion.
     pub fn inspect(
         &self,
-        magnet: crate::protocol::magnet::Magnet,
+        magnet: Magnet,
         profile: Profile,
-        settings: crate::engine::settings::TorrentSettings,
+        settings: TorrentSettings,
     ) -> io::Result<TorrentHandle> {
         self.inspect_with_peers(magnet, profile, settings, Vec::new())
     }
-    /// Resolve magnet metadata without creating payload files, dialing
+    /// Like [`Self::inspect`], dialing
     /// `initial_peers` in addition to enabled discovery sources.
     pub fn inspect_with_peers(
         &self,
-        magnet: crate::protocol::magnet::Magnet,
+        magnet: Magnet,
         profile: Profile,
-        settings: crate::engine::settings::TorrentSettings,
+        settings: TorrentSettings,
         initial_peers: Vec<SocketAddr>,
     ) -> io::Result<TorrentHandle> {
+        self.inspect_with(InspectOptions {
+            profile,
+            settings,
+            initial_peers,
+            ..InspectOptions::new(magnet)
+        })
+    }
+    /// Resolve magnet metadata without downloading payload, using the supplied
+    /// discovery settings and piece layer requirements.
+    pub fn inspect_with(&self, inspect: InspectOptions) -> io::Result<TorrentHandle> {
         let mut options = TorrentOptions::new(
-            TorrentSource::Magnet(magnet),
+            TorrentSource::Magnet(inspect.magnet),
             Destination::Open(Default::default()),
         );
-        options.profile = profile;
-        options.settings = settings;
-        options.initial_peers = initial_peers;
-        self.admit_execution(options, true)
+        options.profile = inspect.profile;
+        options.settings = inspect.settings;
+        options.initial_peers = inspect.initial_peers;
+        let inspection = if inspect.require_piece_layers {
+            Inspection::RequirePieceLayers
+        } else {
+            Inspection::Metadata
+        };
+        self.admit_execution(options, inspection)
     }
     /// Reserve a torrent slot and writer-queue budget; preparation proceeds asynchronously.
     /// Returns `WouldBlock` when budgets are exhausted and `InvalidInput` for
     /// invalid options, duplicate torrents, or a closed session. Finished executions
     /// retire automatically; stopped handles cannot control a later replacement.
     pub fn admit(&self, options: TorrentOptions) -> io::Result<TorrentHandle> {
-        self.admit_execution(options, false)
+        self.admit_execution(options, Inspection::None)
     }
     fn admit_execution(
         &self,
         options: TorrentOptions,
-        inspection: bool,
+        inspection: Inspection,
     ) -> io::Result<TorrentHandle> {
         options.validate()?;
         let shared = &self.shared;

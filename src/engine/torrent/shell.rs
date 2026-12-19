@@ -21,6 +21,7 @@ pub(in crate::engine) struct Shell {
     events: VecDeque<Event>,
     metadata: Option<OwnedMetainfo>,
     metadata_progress: Option<(u64, u64)>,
+    pub(super) metadata_v2: Option<(TorrentIdentity, Vec<std::net::SocketAddr>)>,
     wake_at: Option<Instant>,
     changes: crate::engine::bandwidth::Changes,
     peer_hints: Vec<Vec<std::net::SocketAddr>>,
@@ -113,6 +114,7 @@ impl Shell {
             events: VecDeque::new(),
             metadata: None,
             metadata_progress: None,
+            metadata_v2: None,
             wake_at: None,
             changes,
             peer_hints: Vec::new(),
@@ -133,11 +135,13 @@ impl Shell {
             negotiated: Vec::new(),
         })
     }
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::engine) fn magnet(
         hash: TorrentIdentity,
         peer_id: [u8; 20],
         profile: Profile,
         discovery_bytes: usize,
+        require_piece_layers: bool,
         network: &super::Network,
         bandwidth: crate::engine::bandwidth::Throttle,
         dht: Option<&crate::engine::session::dht::Handle>,
@@ -147,6 +151,7 @@ impl Shell {
             hash,
             profile,
             discovery_bytes,
+            require_piece_layers,
             bandwidth.clone(),
             [
                 *network.advertised_port.borrow(),
@@ -290,6 +295,10 @@ impl Shell {
             Action::Completed => self.events.push_back(Event::Complete),
             Action::Stalled(reason) => self.events.push_back(Event::Stalled(reason)),
             Action::Observed(event) => self.events.push_back(event),
+            Action::MetadataV2(hybrid, retry) => {
+                self.peers.set_identity(self.core.info_hash(), false);
+                self.metadata_v2 = Some((hybrid, retry));
+            }
             Action::MetadataProgress {
                 hash_bytes,
                 hash_total_bytes,

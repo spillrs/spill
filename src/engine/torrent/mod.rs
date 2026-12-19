@@ -27,6 +27,13 @@ use tokio::{
 };
 use tracing::Instrument;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::engine) enum Inspection {
+    None,
+    Metadata,
+    RequirePieceLayers,
+}
+
 /// Validated metainfo or a parsed magnet whose metadata the engine will resolve.
 #[derive(Clone, Debug)]
 pub enum TorrentSource {
@@ -651,7 +658,7 @@ impl TorrentHandle {
         rechecks: Arc<tokio::sync::Semaphore>,
         upload_reads: Arc<tokio::sync::Semaphore>,
         retirement: crate::engine::session::Retirement,
-        inspection: bool,
+        inspection: Inspection,
     ) -> (Self, tokio::sync::oneshot::Sender<()>) {
         let hash = options.source.info_hash();
         let metainfo = match &options.source {
@@ -770,7 +777,7 @@ impl TorrentHandle {
                 hash,
                 metadata: metadata_receiver,
                 recovery,
-                inspection,
+                inspection: inspection != Inspection::None,
                 bandwidth: live_bandwidth,
                 reannounce,
                 file_priorities: file_priorities_tx,

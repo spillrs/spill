@@ -380,6 +380,19 @@ impl Contacts {
         }
         Ok(())
     }
+    pub(in crate::engine) fn retry_metadata(
+        &mut self,
+        hash: [u8; 20],
+        peers: &[SocketAddr],
+    ) -> io::Result<()> {
+        // Direct peers already have a delayed retry queued after negotiation.
+        for entry in &mut self.entries {
+            if peers.contains(&entry.address) {
+                entry.due = Instant::now();
+            }
+        }
+        self.add(hash, peers, "metadata")
+    }
     pub(in crate::engine) fn add_direct(
         &mut self,
         hash: [u8; 20],

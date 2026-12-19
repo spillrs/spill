@@ -194,6 +194,7 @@ pub(in crate::engine) enum Action {
     Stalled(Stall),
     Observed(Event),
     MetadataResolved(OwnedMetainfo),
+    MetadataV2(TorrentIdentity, Vec<SocketAddr>),
     MetadataProgress {
         hash_bytes: u64,
         hash_total_bytes: u64,

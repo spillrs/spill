@@ -45,7 +45,7 @@ pub(super) struct Context {
     pub seeding_since: Arc<observation::SeedingTimer>,
     pub metadata: watch::Sender<Metadata>,
     pub recovery: Arc<std::sync::Mutex<Option<RecoveryState>>>,
-    pub inspection: bool,
+    pub inspection: Inspection,
     pub retirement: crate::engine::session::Retirement,
 }
 
@@ -98,6 +98,8 @@ pub(super) async fn run(
                 .resolve(
                     &mut resources.metadata,
                     magnet,
+                    (context.inspection == Inspection::RequirePieceLayers)
+                        .then_some(&context.retirement),
                     &options,
                     context.bandwidth.clone(),
                     &mut context.direct_peers,
@@ -114,12 +116,13 @@ pub(super) async fn run(
                 other => other?,
             };
             assert!(magnet.info_hash().matches_info_bytes(meta.info_bytes()));
-            let serving = options.run != RunPolicy::Recheck && !context.inspection;
+            let serving =
+                options.run != RunPolicy::Recheck && context.inspection == Inspection::None;
             if !serving {
                 resources.metadata.drain().await?;
                 context.networking = Networking::Recheck;
             }
-            context.retirement.resolve(&meta, serving)?;
+            context.retirement.resolve(meta.info_hash(), serving)?;
             if options.settings.file_priorities.is_empty()
                 && let Some(ranges) = magnet.select_only()
             {
@@ -159,7 +162,7 @@ pub(super) async fn run(
         s.progress.layers_pending = meta.layers_pending();
         s.progress.total_bytes = meta.layout().total_length();
     });
-    if context.inspection {
+    if context.inspection != Inspection::None {
         context
             .status
             .send_modify(|s| s.progress.exit = Some(TorrentExit::MetadataResolved));

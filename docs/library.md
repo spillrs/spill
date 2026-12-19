@@ -130,7 +130,18 @@ future executions; the library does not persist rate changes.
   passive inbound TCP/uTP handshake counts, public subsets and last-public ages,
   plus LSD readiness, announce/receive counts and its last error.
 - `Session::inspect` resolves magnet metadata without creating payload files;
-  await `handle.wait_metadata().await`.
+  await `handle.wait_metadata().await`. Like `Session::inspect_with_peers`,
+  it can return hybrid metainfo with `layers_pending()` set. To wait for
+  authenticated [piece layers](v2.md#magnets) without downloading payload:
+
+  ```rust
+  let mut opts = spill::engine::InspectOptions::new(magnet);
+  opts.require_piece_layers = true;
+  let handle = session.inspect_with(opts)?;
+  let meta = handle.wait_metadata().await?;
+  assert!(!meta.layers_pending());
+  ```
+
 - `Session::dht_get_mutable` and `Session::dht_put_mutable` read and store
   Ed25519-signed BEP 44 mutable items over the session's DHT (returning
   `ErrorKind::Unsupported` when `NetworkOptions::dht` is `None`). Sign values

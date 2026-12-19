@@ -95,7 +95,7 @@ fn open_file_mode(
     name: impl AsRef<OsStr>,
     create: bool,
     mode: Mode,
-) -> io::Result<File> {
+) -> io::Result<(File, std::fs::Metadata)> {
     let name = name.as_ref();
     if !create {
         let stat = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
@@ -111,10 +111,12 @@ fn open_file_mode(
         flags
     };
     let file: File = openat(directory, name, flags, mode)?.into();
-    if !file.metadata()?.is_file() {
+    lock(&file)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Err(invalid("destination requires regular files"));
     }
-    Ok(file)
+    Ok((file, meta))
 }
 fn remove_file(directory: &File, name: impl AsRef<OsStr>) -> io::Result<()> {
     match unlinkat(directory, name.as_ref(), AtFlags::empty()) {

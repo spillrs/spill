@@ -26,12 +26,15 @@ pub(super) enum Payload {
     Empty(Identity),
 }
 impl Payload {
+    pub(super) fn reopen(meta: &std::fs::Metadata, partial: bool) -> Self {
+        Self::Reopen {
+            identity: Mutex::new(Identity::from_metadata(meta)),
+            partial,
+        }
+    }
     pub(super) fn new(file: File, large: bool, partial: bool) -> io::Result<Self> {
         Ok(if large {
-            Self::Reopen {
-                identity: Mutex::new(Identity::from_metadata(&file.metadata()?)),
-                partial,
-            }
+            Self::reopen(&file.metadata()?, partial)
         } else {
             Self::Pinned(file)
         })

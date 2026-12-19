@@ -18,12 +18,20 @@ const CACHE_SLOTS: usize = 32;
 pub(super) enum Payload {
     Pinned(File),
     Seed(File, Identity),
-    Reopen(Mutex<Identity>),
+    Reopen {
+        identity: Mutex<Identity>,
+        partial: bool,
+    },
+    // Already at its final name, with no payload bytes or truncation to sync.
+    Empty(Identity),
 }
 impl Payload {
-    pub(super) fn new(file: File, large: bool) -> io::Result<Self> {
+    pub(super) fn new(file: File, large: bool, partial: bool) -> io::Result<Self> {
         Ok(if large {
-            Self::Reopen(Mutex::new(Identity::from_metadata(&file.metadata()?)))
+            Self::Reopen {
+                identity: Mutex::new(Identity::from_metadata(&file.metadata()?)),
+                partial,
+            }
         } else {
             Self::Pinned(file)
         })
@@ -35,7 +43,8 @@ impl Payload {
                 identity.check(file)?;
                 Ok(*identity)
             }
-            Self::Reopen(identity) => Ok(*identity.lock().unwrap()),
+            Self::Reopen { identity, .. } => Ok(*identity.lock().unwrap()),
+            Self::Empty(identity) => Ok(*identity),
         }
     }
 }
@@ -111,9 +120,9 @@ impl FileStorage {
     ) -> io::Result<()> {
         let files = &self.files;
         let identity = match &files.entries[index] {
-            None => return Ok(()),
+            None | Some(Payload::Empty(_)) => return Ok(()),
             Some(Payload::Pinned(file) | Payload::Seed(file, _)) => return op(file),
-            Some(Payload::Reopen(identity)) => identity,
+            Some(Payload::Reopen { identity, .. }) => identity,
         };
         let mut slot = files.cache[index % CACHE_SLOTS].lock().unwrap();
         let mut identity = identity.lock().unwrap();
@@ -262,6 +271,12 @@ impl FileStorage {
         if self.read_only || self.meta.layout().files()[file as usize].kind() != FileKind::Data {
             return Ok(());
         }
+        if matches!(
+            self.files.entries[file as usize],
+            Some(Payload::Reopen { partial: false, .. })
+        ) {
+            return Ok(());
+        }
         let paths = self.files.paths.as_ref().expect("writable paths");
         let root = self.files.payload_root.as_ref().expect("writable root");
         // Serialize the .part rename with cache misses looking up either name.
@@ -272,12 +287,10 @@ impl FileStorage {
     }
     /// Completion-only durability barrier. Periodic and shutdown resume saves
     /// deliberately do not sync payload data; read-only adopted seeds need no sync.
-    pub(in crate::engine) fn sync_data(&self) -> io::Result<()> {
-        if !self.read_only {
-            for index in 0..self.files.entries.len() {
-                self.with_file(index, false, File::sync_data)
-                    .map_err(|error| file_error(error, "sync", index))?;
-            }
+    pub(in crate::engine) fn sync_data(&self, files: std::ops::Range<usize>) -> io::Result<()> {
+        for index in files {
+            self.with_file(index, false, File::sync_data)
+                .map_err(|error| file_error(error, "sync", index))?;
         }
         Ok(())
     }

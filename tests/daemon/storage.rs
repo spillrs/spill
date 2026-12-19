@@ -462,10 +462,17 @@ async fn large_partial_reopens_files_across_download_verification_and_restart() 
     let dir = output.join("test");
     std::fs::create_dir_all(&dir).unwrap();
     let names: Vec<_> = (0..545).map(|i| format!("file-{i}")).collect();
-    let files: Vec<_> = names
+    let mut files: Vec<_> = names
         .iter()
         .map(|name| (name.as_str(), &b"data"[..], false))
         .collect();
+    files.extend([
+        ("empty", &b""[..], false),
+        ("truncate", &b""[..], false),
+        ("partial", &b""[..], false),
+    ]);
+    std::fs::write(dir.join("truncate"), b"old").unwrap();
+    std::fs::write(dir.join("partial.part"), b"").unwrap();
     for name in &names[1..544] {
         std::fs::write(dir.join(name), b"data").unwrap();
     }
@@ -495,8 +502,10 @@ async fn large_partial_reopens_files_across_download_verification_and_restart() 
     daemon.stop().await;
     let meta = spill::engine::parse_owned(&bytes).unwrap();
     spill::engine::provisioning::verify(&output, &meta).unwrap();
+    std::fs::remove_file(dir.join("empty")).unwrap();
     let mut daemon = Daemon::start_config(&root.0).await;
     daemon.state(id, "seeding").await;
+    assert_eq!(std::fs::metadata(dir.join("empty")).unwrap().len(), 0);
     assert_eq!(source.requests.lock().unwrap().len(), 2);
     daemon
         .call(json!({"op":"remove","id":id,"delete_payload":true}))

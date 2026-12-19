@@ -1079,7 +1079,7 @@ async fn resume_recovery_and_offline_recheck_verify_v2_disk_content() {
         handle.wait_complete().await.unwrap();
         handle.stop().await.unwrap();
         let saved = handle.recovery().unwrap();
-        assert_eq!(&saved.resume.as_ref().unwrap()[..8], b"SPILLR01");
+        assert_eq!(&saved.resume.as_ref().unwrap()[..8], b"SPILLS01");
         session.shutdown().await.unwrap();
         seed.shutdown().await.unwrap();
         let session = self::session().await;
@@ -1119,6 +1119,7 @@ async fn resume_recovery_and_offline_recheck_verify_v2_disk_content() {
         recovered.stop().await.unwrap();
         session.shutdown().await.unwrap();
         let saved = recovered.recovery().unwrap();
+        assert_eq!(&saved.resume.as_ref().unwrap()[..8], b"SPILLS01");
         let mut bytes = std::fs::read(root.0.join("vectors/odd")).unwrap();
         bytes[0] ^= 1;
         std::fs::write(root.0.join("vectors/odd"), bytes).unwrap();
@@ -1147,6 +1148,10 @@ async fn resume_recovery_and_offline_recheck_verify_v2_disk_content() {
                 handle.stop().await.unwrap();
             }
             assert_eq!(handle.snapshot().progress.verified_pieces, 5);
+            assert_eq!(
+                &handle.recovery().unwrap().resume.unwrap()[..8],
+                b"SPILLR01"
+            );
             session.shutdown().await.unwrap();
         }
     })

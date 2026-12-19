@@ -1,5 +1,8 @@
 //! Validated byte paths, opened one component at a time beneath a caller-owned directory.
-use super::{check_file, file::Payload, invalid, open_directory, open_file_mode, remove_file};
+use super::{
+    check_file, file::Payload, invalid, open_directory, open_file_mode, remove_file,
+    seed_files::Identity,
+};
 use crate::protocol::metainfo::{FileKind, Layout, OwnedMetainfo};
 use rustix::fs::{AtFlags, Mode, RenameFlags, mkdirat, renameat_with, statat, unlinkat};
 use std::{
@@ -94,19 +97,22 @@ impl PayloadPaths {
             paths.push(path);
         }
         // Virtual padding names are not filesystem authority and may repeat.
-        Self::validated(
+        Self::validate(
             paths
                 .iter()
                 .zip(meta.layout().files())
                 .filter(|(_, file)| file.kind() == FileKind::Data)
-                .map(|(path, _)| path.clone())
-                .collect(),
+                .map(|(path, _)| path.as_slice()),
         )?;
         Ok(Self { paths })
     }
     pub(super) fn validated(paths: Vec<Vec<u8>>) -> io::Result<Self> {
+        Self::validate(paths.iter().map(Vec::as_slice))?;
+        Ok(Self { paths })
+    }
+    fn validate<'a>(paths: impl Iterator<Item = &'a [u8]> + Clone) -> io::Result<()> {
         let mut unique = BTreeSet::new();
-        for path in &paths {
+        for path in paths.clone() {
             if path.is_empty()
                 || path.len() > MAX_PATH
                 || path.split(|&b| b == b'/').count() > MAX_DEPTH
@@ -116,28 +122,25 @@ impl PayloadPaths {
             for part in path.split(|&b| b == b'/') {
                 component(part)?;
             }
-            if !unique.insert(path.as_slice()) {
+            if !unique.insert(path) {
                 return Err(invalid("duplicate payload path"));
             }
         }
-        let partials: Vec<Vec<u8>> = paths
-            .iter()
-            .map(|p| [p.as_slice(), b".part"].concat())
-            .collect();
+        let partials: Vec<Vec<u8>> = paths.clone().map(|p| [p, b".part"].concat()).collect();
         for partial in &partials {
             component(filename(partial).as_bytes())?;
             if partial.len() > MAX_PATH || !unique.insert(partial.as_slice()) {
                 return Err(invalid("partial payload path collision"));
             }
         }
-        for path in paths.iter().chain(&partials) {
+        for &path in &unique {
             for (index, &byte) in path.iter().enumerate() {
                 if byte == b'/' && unique.contains(&path[..index]) {
                     return Err(invalid("payload file/directory collision"));
                 }
             }
         }
-        Ok(Self { paths })
+        Ok(())
     }
     // A large writer cannot keep an advisory lock on every inode. Smaller
     // writers share the directory lock and retain their individual leases.
@@ -209,6 +212,9 @@ impl PayloadPaths {
                     return Err(invalid("payload files alias on this filesystem"));
                 }
                 super::lock(&file)?;
+                if large && entry.length() == 0 && meta.len() == 0 && name == filename(path) {
+                    return Ok(Some(Payload::Empty(Identity::from_metadata(&meta))));
+                }
                 if missing {
                     if let Err(error) = file.set_len(entry.length()) {
                         let _ = unlinkat(&parent, name.as_os_str(), AtFlags::empty());
@@ -226,7 +232,7 @@ impl PayloadPaths {
                 } else {
                     check_file(&file, entry.length())?;
                 }
-                Payload::new(file, large).map(Some)
+                Payload::new(file, large, name != filename(path)).map(Some)
             })();
             files.push(opened.map_err(|error: io::Error| {
                 io::Error::new(
@@ -268,7 +274,7 @@ impl PayloadPaths {
                     return Err(invalid("payload files alias on this filesystem"));
                 }
                 super::lock(&file)?;
-                Payload::new(file, large).map(Some)
+                Payload::new(file, large, name != filename(path)).map(Some)
             })();
             leased.push(opened.map_err(|error: io::Error| {
                 io::Error::new(
@@ -298,12 +304,13 @@ impl PayloadPaths {
                     return Ok(None);
                 }
                 if let Some(existing) = existing {
-                    let file = match existing {
-                        Payload::Pinned(file) => file,
-                        Payload::Seed(..) => unreachable!("writable adoption"),
-                        Payload::Reopen(identity) => {
-                            self.open_writable(payload, path, *identity.lock().unwrap())?
-                        }
+                    let (file, partial) = match existing {
+                        Payload::Pinned(file) => (file, false),
+                        Payload::Seed(..) | Payload::Empty(_) => unreachable!("writable adoption"),
+                        Payload::Reopen { identity, partial } => (
+                            self.open_writable(payload, path, identity.into_inner().unwrap())?,
+                            partial,
+                        ),
                     };
                     let meta = file.metadata()?;
                     if meta.nlink() > 1 {
@@ -311,8 +318,10 @@ impl PayloadPaths {
                     }
                     if meta.len() != entry.length() {
                         file.set_len(entry.length())?;
+                    } else if large && entry.length() == 0 && !partial {
+                        return Ok(Some(Payload::Empty(Identity::from_metadata(&meta))));
                     }
-                    return Payload::new(file, large).map(Some);
+                    return Payload::new(file, large, partial).map(Some);
                 }
                 let parent = parent(payload, path, true)?;
                 if stored_name(&parent, path)?.is_some() {
@@ -332,11 +341,14 @@ impl PayloadPaths {
                     return Err(invalid("payload files alias on this filesystem"));
                 }
                 super::lock(&file)?;
+                if large && entry.length() == 0 {
+                    return Ok(Some(Payload::Empty(Identity::from_metadata(&meta))));
+                }
                 if let Err(error) = file.set_len(entry.length()) {
                     let _ = unlinkat(&parent, name.as_os_str(), AtFlags::empty());
                     return Err(error);
                 }
-                Payload::new(file, large).map(Some)
+                Payload::new(file, large, entry.length() > 0).map(Some)
             })();
             files.push(opened.map_err(|error: io::Error| {
                 io::Error::new(
@@ -399,9 +411,9 @@ impl PayloadPaths {
                 super::lock_shared(&file)?;
             }
             files.push(Some(if large {
-                Payload::new(file, true)?
+                Payload::new(file, true, false)?
             } else {
-                let identity = super::seed_files::Identity::from_metadata(&file.metadata()?);
+                let identity = Identity::from_metadata(&file.metadata()?);
                 Payload::Seed(file, identity)
             }));
         }
@@ -419,7 +431,7 @@ impl PayloadPaths {
         &self,
         root: &File,
         path: &[u8],
-        identity: super::seed_files::Identity,
+        identity: Identity,
     ) -> io::Result<File> {
         let parent = parent(root, path, false)?;
         let name = stored_name(&parent, path)?.ok_or_else(|| invalid("missing payload file"))?;

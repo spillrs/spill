@@ -22,7 +22,7 @@ use paths::PayloadPaths;
 
 /// Planned final paths of data files before a destination is provisioned.
 pub fn planned_paths(meta: &OwnedMetainfo) -> io::Result<Vec<String>> {
-    Ok(DestinationBinding::new(meta, false)?.paths)
+    Ok(PayloadPaths::new(meta)?.binding(meta, false).paths)
 }
 
 /// Opaque provisioned payload authority, consumed by torrent admission.
@@ -43,26 +43,22 @@ pub struct DestinationBinding {
     adopt_partial: bool,
     paths: Vec<String>,
 }
-impl DestinationBinding {
-    pub(in crate::engine) fn new(meta: &OwnedMetainfo, read_only: bool) -> io::Result<Self> {
-        let all = PayloadPaths::new(meta)?;
-        Ok(Self {
+impl PayloadPaths {
+    fn binding(&self, meta: &OwnedMetainfo, read_only: bool) -> DestinationBinding {
+        DestinationBinding {
             read_only,
             adopt_partial: false,
-            paths: all
+            paths: self
                 .paths
-                .into_iter()
+                .iter()
                 .zip(meta.layout().files())
                 .filter(|(_, entry)| entry.kind() == FileKind::Data)
-                .map(|(path, _)| String::from_utf8(path).expect("normalized payload path"))
+                .map(|(path, _)| String::from_utf8(path.clone()).expect("normalized payload path"))
                 .collect(),
-        })
+        }
     }
-    pub(in crate::engine) fn new_adopt_partial(meta: &OwnedMetainfo) -> io::Result<Self> {
-        let mut binding = Self::new(meta, false)?;
-        binding.adopt_partial = true;
-        Ok(binding)
-    }
+}
+impl DestinationBinding {
     pub fn is_read_only(&self) -> bool {
         self.read_only
     }

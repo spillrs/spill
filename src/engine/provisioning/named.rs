@@ -80,17 +80,18 @@ pub(in crate::engine) fn open_cancellable(
     record: impl FnOnce(&DestinationBinding) -> io::Result<()>,
     canceled: impl Fn() -> bool,
 ) -> io::Result<FileStorage> {
-    if let Some(sink) = adopt_complete_cancellable(root.try_clone()?, meta, &canceled)? {
+    check_canceled(&canceled)?;
+    if !root.metadata()?.is_dir() {
+        return Err(invalid("output is not a directory"));
+    }
+    let paths = PayloadPaths::new(meta)?;
+    if let Some(files) = paths.complete_files(&root, meta.layout(), true)? {
+        let binding = paths.binding(meta, true);
+        let sink = finish_read_only(root, paths, meta, files, binding, true, &canceled)?;
         record(sink.binding())?;
         return Ok(sink);
     }
-    let lock = create_lock(&root)?;
-    let _guard = lock.lock().unwrap();
-    check_canceled(&canceled)?;
-    PayloadPaths::new(meta)?.reject_existing(&root, meta.layout())?;
-    let binding = DestinationBinding::new(meta, false)?;
-    record(&binding)?;
-    open_bound(root, meta, None, true, &canceled)
+    create_at(root, meta, paths, record, canceled)
 }
 
 pub(in crate::engine) fn create(
@@ -99,12 +100,24 @@ pub(in crate::engine) fn create(
     record: impl FnOnce(&DestinationBinding) -> io::Result<()>,
     canceled: impl Fn() -> bool,
 ) -> io::Result<FileStorage> {
+    create_at(root, meta, PayloadPaths::new(meta)?, record, canceled)
+}
+
+fn create_at(
+    root: File,
+    meta: &OwnedMetainfo,
+    paths: PayloadPaths,
+    record: impl FnOnce(&DestinationBinding) -> io::Result<()>,
+    canceled: impl Fn() -> bool,
+) -> io::Result<FileStorage> {
     let lock = create_lock(&root)?;
     let _guard = lock.lock().unwrap();
     check_canceled(&canceled)?;
-    PayloadPaths::new(meta)?.reject_existing(&root, meta.layout())?;
-    record(&DestinationBinding::new(meta, false)?)?;
-    open_bound(root, meta, None, true, &canceled)
+    paths.reject_existing(&root, meta.layout())?;
+    let binding = paths.binding(meta, false);
+    record(&binding)?;
+    check_canceled(&canceled)?;
+    open_writable(root, meta, paths, binding, true)
 }
 
 /// Opt-in writable adoption of an existing partial folder: checks every
@@ -124,7 +137,7 @@ pub(in crate::engine) fn adopt_partial_cancellable(
     if !root.metadata()?.is_dir() {
         return Err(invalid("output is not a directory"));
     }
-    adopt_partial(root, meta, record, canceled, true)
+    adopt_partial(root, meta, record, canceled, None)
 }
 
 /// Resume an interrupted partial adoption whose writable binding was recorded
@@ -145,8 +158,7 @@ pub(in crate::engine) fn resume_adopt_partial(
     if !binding.is_adopt_partial() {
         return Err(invalid("binding is not a partial adoption"));
     }
-    check_binding(meta, Some(binding), false)?;
-    adopt_partial(root, meta, record, canceled, false)
+    adopt_partial(root, meta, record, canceled, Some(binding))
 }
 
 fn adopt_partial(
@@ -154,25 +166,30 @@ fn adopt_partial(
     meta: &OwnedMetainfo,
     record: impl Fn(&DestinationBinding) -> io::Result<()>,
     canceled: impl Fn() -> bool,
-    initial: bool,
+    pending: Option<&DestinationBinding>,
 ) -> io::Result<FileStorage> {
     let paths = PayloadPaths::new(meta)?;
+    let mut binding = paths.binding(meta, false);
+    if let Some(pending) = pending {
+        check_binding(&binding, pending)?;
+    }
     let large = PayloadPaths::large(meta.layout());
     let mut directory = paths.lease_directory(&root, false, large)?;
     let leases = paths.lease_existing_for_adopt_partial(&root, meta.layout(), large)?;
     check_canceled(&canceled)?;
-    if initial {
-        record(&DestinationBinding::new_adopt_partial(meta)?)?;
+    if pending.is_none() {
+        binding.adopt_partial = true;
+        record(&binding)?;
+        binding.adopt_partial = false;
     }
     if directory.is_none() {
         directory = paths.lease_directory(&root, true, large)?;
     }
     let files = paths.finish_adopt_partial(&root, meta.layout(), leases, large)?;
-    let finalized = DestinationBinding::new(meta, false)?;
-    record(&finalized)?;
+    record(&binding)?;
     Ok(
         FileStorage::named(meta.clone(), files, root, paths, directory, false)
-            .with_binding(finalized, None),
+            .with_binding(binding, None),
     )
 }
 
@@ -192,7 +209,8 @@ pub(in crate::engine) fn adopt_complete_cancellable(
         paths.reject_existing(&root, meta.layout())?;
         return Ok(None);
     };
-    finish_read_only(root, paths, meta, files, None, true, &canceled).map(Some)
+    let binding = paths.binding(meta, true);
+    finish_read_only(root, paths, meta, files, binding, true, &canceled).map(Some)
 }
 
 /// Reopen an existing binding without hashing. This does NOT grant piece
@@ -204,34 +222,35 @@ pub(in crate::engine) fn reopen_for_recovery(
     binding: &DestinationBinding,
     canceled: impl Fn() -> bool,
 ) -> io::Result<FileStorage> {
-    open_bound(root, meta, Some(binding), false, &canceled)
-}
-
-fn open_bound(
-    root: File,
-    meta: &OwnedMetainfo,
-    binding: Option<&DestinationBinding>,
-    verify: bool,
-    canceled: &dyn Fn() -> bool,
-) -> io::Result<FileStorage> {
-    check_canceled(canceled)?;
+    check_canceled(&canceled)?;
     if !root.metadata()?.is_dir() {
         return Err(invalid("output is not a directory"));
     }
     let paths = PayloadPaths::new(meta)?;
-    if binding.is_some_and(DestinationBinding::is_read_only) {
+    let expected = paths.binding(meta, binding.is_read_only());
+    check_binding(&expected, binding)?;
+    if binding.is_read_only() {
         let files = paths
             .complete_files(&root, meta.layout(), true)?
             .ok_or_else(|| invalid("seed payload is incomplete"))?;
-        return finish_read_only(root, paths, meta, files, binding, verify, canceled);
+        return finish_read_only(root, paths, meta, files, expected, false, &canceled);
     }
-    let record = check_binding(meta, binding, false)?;
+    open_writable(root, meta, paths, expected, false)
+}
+
+fn open_writable(
+    root: File,
+    meta: &OwnedMetainfo,
+    paths: PayloadPaths,
+    binding: DestinationBinding,
+    create: bool,
+) -> io::Result<FileStorage> {
     let large = PayloadPaths::large(meta.layout());
     let directory = paths.lease_directory(&root, true, large)?;
-    let files = paths.files_at(&root, meta.layout(), binding.is_none(), large)?;
+    let files = paths.files_at(&root, meta.layout(), create, large)?;
     Ok(
         FileStorage::named(meta.clone(), files, root, paths, directory, false)
-            .with_binding(record, None),
+            .with_binding(binding, None),
     )
 }
 
@@ -240,12 +259,11 @@ fn finish_read_only(
     paths: PayloadPaths,
     meta: &OwnedMetainfo,
     files: Vec<Option<file::Payload>>,
-    binding: Option<&DestinationBinding>,
+    binding: DestinationBinding,
     verify: bool,
     canceled: &dyn Fn() -> bool,
 ) -> io::Result<FileStorage> {
     check_canceled(canceled)?;
-    let record = check_binding(meta, binding, true)?;
     let directory = paths.lease_directory(&root, false, false)?;
     let verified_resume = if verify {
         verify_content_cancellable(meta, &root, &paths, &files, true, canceled)?;
@@ -265,22 +283,13 @@ fn finish_read_only(
     };
     Ok(
         FileStorage::named(meta.clone(), files, root, paths, directory, true)
-            .with_binding(record, verified_resume),
+            .with_binding(binding, verified_resume),
     )
 }
 
-fn check_binding(
-    meta: &OwnedMetainfo,
-    binding: Option<&DestinationBinding>,
-    read_only: bool,
-) -> io::Result<DestinationBinding> {
-    let expected = DestinationBinding::new(meta, read_only)?;
-    if let Some(binding) = binding {
-        if binding.is_read_only() != expected.is_read_only() || binding.paths() != expected.paths()
-        {
-            return Err(invalid("download destination paths changed"));
-        }
-        return Ok(binding.clone());
+fn check_binding(expected: &DestinationBinding, binding: &DestinationBinding) -> io::Result<()> {
+    if binding.is_read_only() != expected.is_read_only() || binding.paths() != expected.paths() {
+        return Err(invalid("download destination paths changed"));
     }
-    Ok(expected)
+    Ok(())
 }

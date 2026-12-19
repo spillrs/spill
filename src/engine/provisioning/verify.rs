@@ -21,7 +21,7 @@ pub(super) fn verify_content_cancellable(
             let opened;
             let file = match &files[cur] {
                 Some(file::Payload::Seed(file, _)) => Some(file),
-                Some(file::Payload::Reopen(identity)) => {
+                Some(file::Payload::Reopen { identity, .. }) => {
                     opened = paths.open_seed_file(root, cur)?;
                     if lease {
                         lock_shared(&opened)?;
@@ -29,7 +29,9 @@ pub(super) fn verify_content_cancellable(
                     identity.lock().unwrap().check(&opened)?;
                     Some(&opened)
                 }
-                Some(file::Payload::Pinned(_)) => unreachable!("read-only verification"),
+                Some(file::Payload::Pinned(_) | file::Payload::Empty(_)) => {
+                    unreachable!("read-only verification")
+                }
                 None => None,
             };
             let mut remaining = segment.length;
@@ -45,7 +47,7 @@ pub(super) fn verify_content_cancellable(
                 hash.update(chunk);
                 remaining -= count as u64;
             }
-            if let Some(file::Payload::Reopen(identity)) = &files[cur] {
+            if let Some(file::Payload::Reopen { identity, .. }) = &files[cur] {
                 identity.lock().unwrap().check(file.expect("opened seed"))?;
             }
         }

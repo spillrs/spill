@@ -231,7 +231,8 @@ impl RemoteDestination {
                 }
             }
             let target = Arc::clone(&storage);
-            tokio::task::spawn_blocking(move || target.sync_data())
+            let files = 0..meta.layout().files().len();
+            tokio::task::spawn_blocking(move || target.sync_data(files))
                 .await
                 .map_err(io::Error::other)??;
             Ok(())

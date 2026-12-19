@@ -24,8 +24,8 @@ impl WebSeeds {
         meta: &OwnedMetainfo,
         allow_local_network: bool,
     ) -> io::Result<Self> {
-        let document = meta.decode_document();
-        let values: Vec<_> = match document.get(b"url-list").map(|n| n.value()) {
+        let list = meta.url_list();
+        let values: Vec<_> = match list.as_ref().map(|n| n.value()) {
             None => Vec::new(),
             Some(Value::Bytes(bytes)) => vec![*bytes],
             Some(Value::List(list)) => list

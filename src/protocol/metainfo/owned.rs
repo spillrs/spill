@@ -33,6 +33,9 @@ struct Index {
     info: Range<usize>,
     name: Range<usize>,
     hashes: Range<usize>,
+    announce: Option<Range<usize>>,
+    announce_list: Option<Range<usize>>,
+    url_list: Option<Range<usize>>,
     info_hash: TorrentIdentity,
     v2_hashes: Vec<[u8; 32]>,
     layers_pending: bool,
@@ -288,10 +291,21 @@ impl OwnedMetainfo {
             .expect("immutable validated metainfo document")
     }
 
+    // Discovery and status queries must not rebuild the entire file tree.
+    fn field(&self, range: &Option<Range<usize>>) -> Option<Node<'_>> {
+        range.as_ref().map(|range| {
+            bencode::decode(&self.data.source[range.clone()], self.data.limits)
+                .expect("validated metainfo field")
+        })
+    }
+
+    pub(crate) fn url_list(&self) -> Option<Node<'_>> {
+        self.field(&self.data.index.url_list)
+    }
+
     /// Tracker tiers from `announce-list` (BEP 12), falling back to `announce`.
     pub fn tracker_tiers(&self) -> Vec<Vec<Vec<u8>>> {
-        let document = self.decode_document();
-        if let Some(list) = document.get(b"announce-list")
+        if let Some(list) = self.field(&self.data.index.announce_list)
             && let bencode::Value::List(tiers) = list.value()
         {
             return tiers
@@ -309,8 +323,7 @@ impl OwnedMetainfo {
                 })
                 .collect();
         }
-        document
-            .get(b"announce")
+        self.field(&self.data.index.announce)
             .and_then(|url| match url.value() {
                 bencode::Value::Bytes(bytes) => Some(vec![vec![bytes.to_vec()]]),
                 _ => None,
@@ -333,6 +346,7 @@ fn encode_layers(source: &mut Vec<u8>, layers: &std::collections::BTreeMap<[u8; 
 impl Index {
     fn new(source: &[u8], parsed: Metainfo<'_>) -> Self {
         let Metainfo {
+            document,
             info_bytes,
             info_hash,
             name,
@@ -341,9 +355,16 @@ impl Index {
             v2_hashes,
             layers_pending,
             layout,
-            ..
         } = parsed;
+        let field = |key: &[u8]| {
+            document
+                .get(key)
+                .map(|node| span(source, node.raw_bytes().expect("decoded field")))
+        };
         Self {
+            announce: field(b"announce"),
+            announce_list: field(b"announce-list"),
+            url_list: field(b"url-list"),
             info: span(source, info_bytes),
             name: span(source, name),
             hashes: span(source, piece_hashes),

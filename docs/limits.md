@@ -93,7 +93,8 @@ when the connection closes or disables PEX.
   payload files per session, plus one shared directory handle per distinct output
   root. During verification, recovery and downloads, torrents with up to 512
   data files keep those files open. Larger torrents cache up to 32 payload
-  handles per torrent and check file identity when reopening a file. Large
+  handles per torrent and check file identity when reopening a file. At
+  completion, the writer can sync up to 16 batches concurrently. Large
   writable torrents require exclusive use of their top-level torrent directory
   until seeding or shutdown. The daemon raises its soft descriptor limit at startup on
   Linux to the hard limit. On macOS it uses the smaller of the hard limit and

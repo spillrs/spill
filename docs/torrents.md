@@ -186,7 +186,10 @@ in files that changed are hashed again. A crash therefore costs at most the
 unsaved progress plus rehashing the files that were being written.
 
 Like other clients, spill does not sync data to disk on every write. It syncs
-a torrent's files once, when the download completes, before marking it complete.
+payload data when the download completes, before marking it complete. A full
+checkpoint records that the sync finished. Restarting with matching file
+fingerprints can then skip another sync. Older checkpoints still load and
+go through the completion barrier.
 After a power loss during a download, data written in the last moments may be
 lost without changing the files' fingerprint; a `recheck` finds and repairs it.
 

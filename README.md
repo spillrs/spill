@@ -2,10 +2,9 @@
 
 A BitTorrent engine and daemon for modern swarms.
 
-Full BitTorrent v2 (BEP 52), hybrid, and classic v1 support—from large datasets,
-model weights, S3-backed mirrors, and Ed25519-signed mutable feeds (BEP 46) to
-everyday transfers and private swarms. Run spill as a single-user daemon on
-Linux and macOS, or embed the engine directly in a Rust application.
+Full BitTorrent v2, hybrid, and classic v1 support—from large datasets, model
+weights, and S3-backed mirrors to everyday transfers. Run spill as a single-user
+daemon on Linux and macOS, or embed the engine directly in a Rust application.
 
 The [user guide](https://spill.rs/docs/) covers the latest published release.
 Documentation for this checkout lives in [`docs/`](docs/index.md).

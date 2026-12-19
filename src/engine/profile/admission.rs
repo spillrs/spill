@@ -1,28 +1,15 @@
 //! Metainfo parsing and fixed admission policy.
-use super::{AdmissionError, AdmissionLimit};
-use crate::protocol::{
-    bencode,
-    metainfo::{Layout, Metainfo, MetainfoView, OwnedMetainfo},
-};
-
-fn metainfo_limits() -> bencode::Limits {
-    bencode::Limits {
-        max_input_len: super::MAX_META,
-        max_string_len: super::MAX_META,
-        max_output_len: super::MAX_META,
-        max_nodes: 2_000_000,
-        max_depth: 64,
-    }
-}
+use super::{AdmissionError, AdmissionLimit, META_LIMITS};
+use crate::protocol::metainfo::{Layout, Metainfo, MetainfoView, OwnedMetainfo};
 
 pub fn parse<'a>(bytes: &'a [u8]) -> Result<Metainfo<'a>, AdmissionError> {
-    let meta = Metainfo::parse(bytes, metainfo_limits()).map_err(AdmissionError::Metainfo)?;
+    let meta = Metainfo::parse(bytes, META_LIMITS).map_err(AdmissionError::Metainfo)?;
     validate_metainfo(meta.view())?;
     Ok(meta)
 }
 
 pub fn parse_owned(bytes: &[u8]) -> Result<OwnedMetainfo, AdmissionError> {
-    let meta = OwnedMetainfo::parse(bytes, metainfo_limits()).map_err(AdmissionError::Metainfo)?;
+    let meta = OwnedMetainfo::parse(bytes, META_LIMITS).map_err(AdmissionError::Metainfo)?;
     validate_metainfo(meta.view())?;
     Ok(meta)
 }
@@ -30,7 +17,7 @@ pub fn parse_owned(bytes: &[u8]) -> Result<OwnedMetainfo, AdmissionError> {
 pub(in crate::engine) fn parse_info(
     bytes: &[u8],
 ) -> Result<crate::protocol::metainfo::InfoMetainfo, AdmissionError> {
-    let info = crate::protocol::metainfo::InfoMetainfo::parse(bytes, metainfo_limits())
+    let info = crate::protocol::metainfo::InfoMetainfo::parse(bytes, META_LIMITS)
         .map_err(AdmissionError::Metainfo)?;
     validate_layout(info.layout())?;
     Ok(info)

@@ -455,6 +455,57 @@ async fn adopt_partial_reuses_verified_files_repairs_truncated_and_fetches_missi
 }
 
 #[tokio::test]
+async fn large_partial_reopens_files_across_download_verification_and_restart() {
+    use base64::{Engine, prelude::BASE64_STANDARD};
+    let root = Temp::new();
+    let output = root.0.join("downloads");
+    let dir = output.join("test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let names: Vec<_> = (0..545).map(|i| format!("file-{i}")).collect();
+    let files: Vec<_> = names
+        .iter()
+        .map(|name| (name.as_str(), &b"data"[..], false))
+        .collect();
+    for name in &names[1..544] {
+        std::fs::write(dir.join(name), b"data").unwrap();
+    }
+    let source = WebSeed::files(
+        &[("/test/file-0", b"data"), ("/test/file-544", b"data")],
+        false,
+    )
+    .await;
+    let bytes = multifile_metainfo(&source.url, &files);
+    let mut daemon = Daemon::start(&root.0, DaemonConfig::default()).await;
+    let add = json!({
+        "op":"add", "metainfo":BASE64_STANDARD.encode(&bytes),
+        "output_dir":output, "adopt_partial":true
+    });
+    let shared = std::fs::File::open(&dir).unwrap();
+    rustix::fs::flock(&shared, rustix::fs::FlockOperation::NonBlockingLockShared).unwrap();
+    let blocked = daemon.call(add.clone()).await;
+    daemon.failed(blocked["id"].as_str().unwrap()).await;
+    drop(shared);
+    let removed = daemon
+        .call(json!({"op":"remove","id":blocked["id"],"delete_payload":true}))
+        .await;
+    assert_eq!(removed["deleted_payload"], false);
+    let row = daemon.call(add).await;
+    let id = row["id"].as_str().unwrap();
+    daemon.state(id, "seeding").await;
+    daemon.stop().await;
+    let meta = spill::engine::parse_owned(&bytes).unwrap();
+    spill::engine::provisioning::verify(&output, &meta).unwrap();
+    let mut daemon = Daemon::start_config(&root.0).await;
+    daemon.state(id, "seeding").await;
+    assert_eq!(source.requests.lock().unwrap().len(), 2);
+    daemon
+        .call(json!({"op":"remove","id":id,"delete_payload":true}))
+        .await;
+    assert!(!dir.exists());
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn failed_adopt_partial_on_locked_file_grants_no_delete_authority() {
     use base64::{Engine, prelude::BASE64_STANDARD};
     let root = Temp::new();

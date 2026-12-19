@@ -1,51 +1,53 @@
 //! Bounded, cancellable verification of existing payloads for read-only adoption.
 use super::*;
-use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
 
 pub(super) fn verify_content_cancellable(
     meta: &OwnedMetainfo,
-    files: &mut [Option<File>],
+    root: &File,
+    paths: &PayloadPaths,
+    files: &[Option<file::Payload>],
+    lease: bool,
     canceled: &dyn Fn() -> bool,
 ) -> io::Result<()> {
     use crate::protocol::metainfo::hash::PieceHasher;
     let mut bytes = vec![0; 64 * 1024];
-    let entries = meta.layout().files();
-    let mut file_idx = 0usize;
-    let mut file_offset = 0u64;
     for piece in 0..meta.layout().piece_count() {
         check_canceled(canceled)?;
         let range = meta.layout().piece_range(piece).expect("piece range");
         let mut hash = PieceHasher::new(meta, piece);
-        while file_idx < entries.len() && file_offset + entries[file_idx].length() <= range.start {
-            file_offset += entries[file_idx].length();
-            file_idx += 1;
-        }
-        let mut cur = file_idx;
-        let mut offset = file_offset;
-        while cur < entries.len() && offset < range.end {
-            let entry = &entries[cur];
-            let a = range.start.max(offset);
-            let b = range.end.min(offset + entry.length());
-            if a < b {
-                if let Some(file) = files[cur].as_mut() {
-                    file.seek(SeekFrom::Start(a - offset))?;
-                }
-                let mut remaining = b - a;
-                while remaining != 0 {
-                    check_canceled(canceled)?;
-                    let count = remaining.min(bytes.len() as u64) as usize;
-                    let chunk = &mut bytes[..count];
-                    if let Some(file) = files[cur].as_mut() {
-                        file.read_exact(chunk)?;
-                    } else {
-                        chunk.fill(0);
+        for segment in meta.layout().segments(range).expect("piece range") {
+            let cur = segment.file_index;
+            let opened;
+            let file = match &files[cur] {
+                Some(file::Payload::Seed(file, _)) => Some(file),
+                Some(file::Payload::Reopen(identity)) => {
+                    opened = paths.open_seed_file(root, cur)?;
+                    if lease {
+                        lock_shared(&opened)?;
                     }
-                    hash.update(chunk);
-                    remaining -= count as u64;
+                    identity.lock().unwrap().check(&opened)?;
+                    Some(&opened)
                 }
+                Some(file::Payload::Pinned(_)) => unreachable!("read-only verification"),
+                None => None,
+            };
+            let mut remaining = segment.length;
+            while remaining != 0 {
+                check_canceled(canceled)?;
+                let count = remaining.min(bytes.len() as u64) as usize;
+                let chunk = &mut bytes[..count];
+                if let Some(file) = file {
+                    file.read_exact_at(chunk, segment.file_offset + segment.length - remaining)?;
+                } else {
+                    chunk.fill(0);
+                }
+                hash.update(chunk);
+                remaining -= count as u64;
             }
-            offset += entry.length();
-            cur += 1;
+            if let Some(file::Payload::Reopen(identity)) = &files[cur] {
+                identity.lock().unwrap().check(file.expect("opened seed"))?;
+            }
         }
         check_canceled(canceled)?;
         if !hash

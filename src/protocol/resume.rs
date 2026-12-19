@@ -7,7 +7,7 @@ use std::io;
 
 const MAGIC: &[u8; 8] = b"SPILLR01";
 /// The file backend records 40 bytes per data file, excluding virtual padding.
-pub const MAX_FILES: usize = 100_000;
+pub const MAX_FILES: usize = 500_000;
 const MAX_FINGERPRINT: usize = 40 * MAX_FILES;
 /// Last checkpoint's display-only counts; fingerprint validation is still required
 /// before trusting any piece for download or upload admission.

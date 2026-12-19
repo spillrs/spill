@@ -1,5 +1,5 @@
 //! Validated byte paths, opened one component at a time beneath a caller-owned directory.
-use super::{check_file, invalid, open_directory, open_file_mode, remove_file};
+use super::{check_file, file::Payload, invalid, open_directory, open_file_mode, remove_file};
 use crate::protocol::metainfo::{FileKind, Layout, OwnedMetainfo};
 use rustix::fs::{AtFlags, Mode, RenameFlags, mkdirat, renameat_with, statat, unlinkat};
 use std::{
@@ -62,7 +62,7 @@ pub(super) fn safe_name(raw: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 pub(super) struct PartialLeases {
-    files: Vec<Option<File>>,
+    files: Vec<Option<Payload>>,
     seen: BTreeSet<(u64, u64)>,
 }
 
@@ -139,12 +139,45 @@ impl PayloadPaths {
         }
         Ok(Self { paths })
     }
-    pub(in crate::engine) fn files_at(
+    // A large writer cannot keep an advisory lock on every inode. Smaller
+    // writers share the directory lock and retain their individual leases.
+    pub(super) fn lease_directory(
+        &self,
+        root: &File,
+        create: bool,
+        large: bool,
+    ) -> io::Result<Option<File>> {
+        let Some(path) = self.paths.first() else {
+            return Ok(None);
+        };
+        let Some(end) = path.iter().position(|&b| b == b'/') else {
+            return Ok(None);
+        };
+        let name = OsStr::from_bytes(&path[..end]);
+        if create {
+            match mkdirat(root, name, Mode::from_raw_mode(0o777)) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let dir = match open_directory(root, name) {
+            Err(error) if !create && error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        if large {
+            super::lock(&dir)?
+        } else {
+            super::lock_shared(&dir)?
+        }
+        Ok(Some(dir))
+    }
+    pub(super) fn files_at(
         &self,
         payload: &File,
         layout: &Layout<'_>,
         create: bool,
-    ) -> io::Result<Vec<Option<File>>> {
+        large: bool,
+    ) -> io::Result<Vec<Option<Payload>>> {
         let mut files = Vec::with_capacity(self.paths.len());
         let mut seen = BTreeSet::new();
         for (path, entry) in self.paths.iter().zip(layout.files()) {
@@ -193,7 +226,7 @@ impl PayloadPaths {
                 } else {
                     check_file(&file, entry.length())?;
                 }
-                Ok(Some(file))
+                Payload::new(file, large).map(Some)
             })();
             files.push(opened.map_err(|error: io::Error| {
                 io::Error::new(
@@ -204,13 +237,14 @@ impl PayloadPaths {
         }
         Ok(files)
     }
-    /// Open and exclusively lock every pre-existing payload file before a
+    /// Check every pre-existing payload file under the directory lease before a
     /// writable binding is recorded. Refuses symlinks, non-regular files,
     /// hard-linked files (`nlink > 1`), and aliased inodes.
     pub(super) fn lease_existing_for_adopt_partial(
         &self,
         root: &File,
         layout: &Layout<'_>,
+        large: bool,
     ) -> io::Result<PartialLeases> {
         let mut leased = Vec::with_capacity(self.paths.len());
         let mut seen = BTreeSet::new();
@@ -234,7 +268,7 @@ impl PayloadPaths {
                     return Err(invalid("payload files alias on this filesystem"));
                 }
                 super::lock(&file)?;
-                Ok(Some(file))
+                Payload::new(file, large).map(Some)
             })();
             leased.push(opened.map_err(|error: io::Error| {
                 io::Error::new(
@@ -255,22 +289,30 @@ impl PayloadPaths {
         payload: &File,
         layout: &Layout<'_>,
         mut leases: PartialLeases,
-    ) -> io::Result<Vec<Option<File>>> {
+        large: bool,
+    ) -> io::Result<Vec<Option<Payload>>> {
         let mut files = Vec::with_capacity(self.paths.len());
         for ((path, entry), existing) in self.paths.iter().zip(layout.files()).zip(leases.files) {
             let opened = (|| {
                 if entry.kind() != FileKind::Data {
                     return Ok(None);
                 }
-                if let Some(file) = existing {
+                if let Some(existing) = existing {
+                    let file = match existing {
+                        Payload::Pinned(file) => file,
+                        Payload::Seed(..) => unreachable!("writable adoption"),
+                        Payload::Reopen(identity) => {
+                            self.open_writable(payload, path, *identity.lock().unwrap())?
+                        }
+                    };
                     let meta = file.metadata()?;
-                    if !meta.is_file() {
-                        return Err(invalid("destination requires regular files"));
+                    if meta.nlink() > 1 {
+                        return Err(invalid("partial adoption refuses hard-linked files"));
                     }
                     if meta.len() != entry.length() {
                         file.set_len(entry.length())?;
                     }
-                    return Ok(Some(file));
+                    return Payload::new(file, large).map(Some);
                 }
                 let parent = parent(payload, path, true)?;
                 if stored_name(&parent, path)?.is_some() {
@@ -294,7 +336,7 @@ impl PayloadPaths {
                     let _ = unlinkat(&parent, name.as_os_str(), AtFlags::empty());
                     return Err(error);
                 }
-                Ok(Some(file))
+                Payload::new(file, large).map(Some)
             })();
             files.push(opened.map_err(|error: io::Error| {
                 io::Error::new(
@@ -328,11 +370,13 @@ impl PayloadPaths {
         }
         Ok(())
     }
-    pub(in crate::engine) fn complete_files(
+    pub(super) fn complete_files(
         &self,
         root: &File,
         layout: &Layout<'_>,
-    ) -> io::Result<Option<Vec<Option<File>>>> {
+        lease: bool,
+    ) -> io::Result<Option<Vec<Option<Payload>>>> {
+        let large = Self::large(layout);
         let mut files = Vec::with_capacity(self.paths.len());
         for (path, entry) in self.paths.iter().zip(layout.files()) {
             if entry.kind() != FileKind::Data {
@@ -351,21 +395,55 @@ impl PayloadPaths {
             if check_file(&file, entry.length()).is_err() {
                 return Ok(None);
             }
-            files.push(Some(file));
+            if lease {
+                super::lock_shared(&file)?;
+            }
+            files.push(Some(if large {
+                Payload::new(file, true)?
+            } else {
+                let identity = super::seed_files::Identity::from_metadata(&file.metadata()?);
+                Payload::Seed(file, identity)
+            }));
         }
         Ok(Some(files))
+    }
+    pub(super) fn large(layout: &Layout<'_>) -> bool {
+        layout
+            .files()
+            .iter()
+            .filter(|f| f.kind() == FileKind::Data)
+            .count()
+            > super::file::PIN_LIMIT
+    }
+    pub(super) fn open_writable(
+        &self,
+        root: &File,
+        path: &[u8],
+        identity: super::seed_files::Identity,
+    ) -> io::Result<File> {
+        let parent = parent(root, path, false)?;
+        let name = stored_name(&parent, path)?.ok_or_else(|| invalid("missing payload file"))?;
+        let file = open_file_mode(&parent, name, false, Mode::empty())?;
+        super::lock(&file)?;
+        identity.check(&file)?;
+        Ok(file)
     }
     pub(super) fn open_seed_file(&self, root: &File, index: usize) -> io::Result<File> {
         let path = &self.paths[index];
         read_only_file(&parent(root, path, false)?, filename(path), true)
     }
-    pub(in crate::engine) fn finish_at(&self, payload: &File, index: u32) -> io::Result<()> {
+    pub(super) fn finish_at(&self, payload: &File, index: u32, opened: &File) -> io::Result<()> {
         let path = self
             .paths
             .get(index as usize)
             .ok_or_else(|| invalid("invalid file"))?;
         let parent = parent(payload, path, false)?;
         if stored_name(&parent, path)?.as_deref() == Some(partial_name(path).as_os_str()) {
+            let stat = statat(&parent, partial_name(path), AtFlags::SYMLINK_NOFOLLOW)?;
+            let meta = rustix::fs::fstat(opened)?;
+            if stat.st_dev != meta.st_dev || stat.st_ino != meta.st_ino {
+                return Err(invalid("partial payload changed before rename"));
+            }
             renameat_with(
                 &parent,
                 partial_name(path),
@@ -377,6 +455,8 @@ impl PayloadPaths {
         Ok(())
     }
     pub(in crate::engine) fn remove_at(&self, payload: &File) -> io::Result<()> {
+        let large = self.paths.len() > super::file::PIN_LIMIT;
+        let _directory = self.lease_directory(payload, false, large)?;
         let mut leases = Vec::new();
         // Validate all surviving payloads before any deletion. Missing parents
         // are permitted only for interrupted cleanup; symlinks are never followed.
@@ -388,7 +468,9 @@ impl PayloadPaths {
                 match read_only_file(&parent, &name, false) {
                     Ok(file) => {
                         super::lock(&file)?;
-                        leases.push(file);
+                        if !large {
+                            leases.push(file);
+                        }
                     }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error),
@@ -400,7 +482,13 @@ impl PayloadPaths {
             if let Some(parent) = optional_parent(payload, path)?
                 && let Some(name) = stored_name(&parent, path)?
             {
-                remove_file(&parent, name)?;
+                if large {
+                    let file = read_only_file(&parent, &name, false)?;
+                    super::lock(&file)?;
+                    remove_file(&parent, name)?;
+                } else {
+                    remove_file(&parent, name)?;
+                }
             }
             for (index, &byte) in path.iter().enumerate() {
                 if byte == b'/' {

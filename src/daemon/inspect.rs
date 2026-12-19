@@ -2,7 +2,7 @@
 use crate::encoding::{hex_bytes, hex_key};
 use serde_json::{Value, json};
 use spill::protocol::{
-    bencode::{Limits, Node, Value as Bencode},
+    bencode::{Node, Value as Bencode},
     identity::TorrentIdentity,
     magnet::{self, Magnet, MutableMagnet},
     metainfo::{FileKind, Metainfo},
@@ -67,7 +67,7 @@ pub fn run(args: &Arguments, json: bool, color: clap::ColorChoice) -> io::Result
         } else {
             Box::new(std::fs::File::open(&args.source)?)
         };
-        let limits = Limits::default();
+        let limits = spill::engine::profile::META_LIMITS;
         let mut bytes = Vec::new();
         input
             .take(limits.max_input_len as u64 + 1)

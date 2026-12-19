@@ -43,6 +43,12 @@ pub(super) struct Identity {
     pub(super) fingerprint: [u8; 40],
 }
 impl Identity {
+    pub(super) fn check(self, file: &File) -> io::Result<()> {
+        if Self::from_metadata(&file.metadata()?) != self {
+            return Err(io::Error::other("payload changed; recheck required"));
+        }
+        Ok(())
+    }
     pub(super) fn from_metadata(m: &Metadata) -> Self {
         let mut fingerprint = [0; 40];
         for (slot, value) in fingerprint.as_chunks_mut::<8>().0.iter_mut().zip([

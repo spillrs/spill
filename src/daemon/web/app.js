@@ -791,7 +791,7 @@ $('#add-form').onsubmit = e => {
       if (files.length) {
         for (const file of files) {
           try {
-            if (!file.size || file.size > 16*1024*1024) throw new Error('Torrent file must be nonempty and at most 16 MiB.');
+            if (!file.size || file.size > 128*1024*1024) throw new Error('Torrent file must be nonempty and at most 128 MiB.');
             const options = new URLSearchParams();
             if (output_dir) options.set('output_dir',output_dir);
             if (remote) options.set('remote','true');

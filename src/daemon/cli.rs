@@ -1396,7 +1396,7 @@ fn build_add_request(
                 .map_err(|e| Error::Usage(format!("{source}: {e}")))?;
         }
         if bytes.len() > spill::engine::profile::MAX_META {
-            return Err(Error::Usage("metainfo exceeds 16 MiB".into()));
+            return Err(Error::Usage("metainfo exceeds 128 MiB".into()));
         }
         (Some(bytes), None, None)
     };

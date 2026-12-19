@@ -662,7 +662,7 @@ impl Control {
                         identity
                     }
                     (Some(_), None) => {
-                        return Err(Error::Invalid("metainfo exceeds 16 MiB".into()));
+                        return Err(Error::Invalid("metainfo exceeds 128 MiB".into()));
                     }
                     _ => unreachable!("add source validated before dispatch"),
                 };

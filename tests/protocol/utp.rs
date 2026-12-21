@@ -120,7 +120,11 @@ fn close_reason_and_unknown_extensions_are_skipped() {
 #[test]
 fn round_trips_append_to_caller_buffer() {
     for kind in [Kind::Data, Kind::Fin, Kind::State, Kind::Reset, Kind::Syn] {
-        for sack in [None, Some([0xff, 0, 0, 0].as_slice())] {
+        for sack in [
+            None,
+            Some([0xff, 0, 0, 0].as_slice()),
+            Some([0xaa; 64].as_slice()),
+        ] {
             for payload in [b"".as_slice(), b"data", &[0xff; 1200]] {
                 let packet = Packet {
                     header: Header {
@@ -220,6 +224,8 @@ fn sequence_and_timestamp_wrap() {
     assert!(seq_less(12, 13));
     assert_eq!(seq_diff(0, 0xffff), 1);
     assert_eq!(seq_diff(0xffff, 0), -1);
+    assert_eq!(seq_diff(511, 0xffff), 512);
+    assert_eq!(seq_diff(0xffff, 511), -512);
     assert_eq!(seq_diff(10, 8), 2);
     assert_eq!(timestamp_diff(7, u32::MAX - 2), 10);
     assert_eq!(timestamp_diff(10, 10), 0);

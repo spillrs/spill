@@ -235,8 +235,9 @@ async fn utp_reassembly_leaves_room_for_the_missing_datagram() {
     header.connection_id += 1;
     header.ack_nr = state.header.seq_nr.wrapping_sub(1);
     // Libtorrent/libutp can send larger payloads than Spill's 1200-byte ceiling.
-    // Hold back the first datagram while the reassembly buffer fills.
-    for seq in 9..210 {
+    // Hold back the first datagram while 416 * 1452 = 604,032 B (> 576 KiB RECEIVE_CAP)
+    // fills the 512 KiB reassembly window and must leave the reserved 64 KiB intact.
+    for seq in 9..425u16 {
         header.seq_nr = seq;
         socket
             .send_to(&encode(header, &[0; 1452]), address)
@@ -250,6 +251,10 @@ async fn utp_reassembly_leaves_room_for_the_missing_datagram() {
         assert_eq!(packet.header.ack_nr, 7);
         if seq == 9 {
             assert_eq!(packet.sack.unwrap()[0] & 1, 1);
+        }
+        if seq == 300 {
+            // Distance 293 -> SACK bit 291 -> byte 36, bit 3 (> 256 packet offset).
+            assert_eq!(packet.sack.unwrap()[36] & (1 << 3), 1 << 3);
         }
     }
     let mut first = [0; 1452];

@@ -267,6 +267,8 @@ pub(in crate::engine) struct Torrent {
     asked_counts: HashMap<(u32, u32, u32), u16>,
     single_asked: requests::Asked,
     endgame_candidates: Vec<(BlockRequest, ConnectionId)>,
+    endgame_peers: Vec<(u64, usize, usize)>,
+    endgame_grace: Option<Instant>,
     write_capacity: usize,
     writing: HashMap<u32, usize>,
     reads: Vec<Read>,
@@ -394,6 +396,8 @@ impl Torrent {
             asked_counts: HashMap::new(),
             single_asked: requests::Asked::default(),
             endgame_candidates: Vec::new(),
+            endgame_peers: Vec::new(),
+            endgame_grace: None,
             write_capacity: 0,
             writing: HashMap::new(),
             reads: Vec::new(),
@@ -734,6 +738,7 @@ impl Torrent {
             .chain(self.punches.iter().map(|p| p.deadline))
             .chain(self.choker.deadline())
             .chain(self.rate_deadline)
+            .chain(self.endgame_grace.filter(|&due| due > self.now))
             .chain((!self.remotes.is_empty()).then_some(self.turnover_due))
             .min();
         if self.rate_waiting() {

@@ -325,22 +325,38 @@ impl Torrent {
         Ok(())
     }
     pub(super) fn schedule_endgame(&mut self) -> io::Result<()> {
+        const ENDGAME_GRACE: Duration = Duration::from_millis(250);
         // Stalled duplicates must not block unrelated endgame requests.
         if !self.picker.endgame() || self.single_asked.is_empty() {
+            self.endgame_grace = None;
             return Ok(());
         }
-        let any_ready = self.remotes.iter().any(|remote| {
-            if !ready(remote) || remote.web_seed || remote.output_blocked {
-                return false;
+        self.endgame_peers.clear();
+        let mut max_busy_rate = 0u64;
+        for (peer, remote) in self.remotes.iter().enumerate() {
+            if !ready(remote) || remote.web_seed {
+                continue;
             }
             let window = remote.download_rate.window(
                 crate::engine::profile::BLOCK_LEN,
                 remote.extensions.request_queue,
             );
-            remote.asked.len() < window
+            let rate = remote
+                .download_rate
+                .recent_rate(self.now, !remote.asked.is_empty());
+            if !remote.output_blocked
+                && remote.asked.len() < window
                 && remote.asked.len() + remote.kept.len() < peer::MAX_REQUESTS
-        });
-        if !any_ready {
+            {
+                self.endgame_peers.push((rate, peer, window));
+            } else if rate > max_busy_rate {
+                max_busy_rate = rate;
+            }
+        }
+        if self.endgame_peers.is_empty() {
+            if self.endgame_grace.is_some_and(|due| self.now < due) {
+                self.endgame_grace = None;
+            }
             return Ok(());
         }
         // Build duplicate-eligible candidates once per pass from single-copy requests.
@@ -361,20 +377,20 @@ impl Torrent {
             }
         }
         if self.endgame_candidates.is_empty() {
+            self.endgame_grace = None;
             return Ok(());
         }
-        for peer in 0..self.remotes.len() {
+        // Prefer peers with recent useful download throughput so silent or slow peers
+        // at lower slot indices do not consume the sole endgame duplicate copy.
+        self.endgame_peers
+            .sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let grace_active = self.endgame_grace.is_none_or(|due| self.now < due);
+        let mut deferred = false;
+        for index in 0..self.endgame_peers.len() {
             if self.endgame_candidates.is_empty() {
                 break;
             }
-            let remote = &self.remotes[peer];
-            if !ready(remote) || remote.web_seed || remote.output_blocked {
-                continue;
-            }
-            let window = remote.download_rate.window(
-                crate::engine::profile::BLOCK_LEN,
-                remote.extensions.request_queue,
-            );
+            let (peer_rate, peer, window) = self.endgame_peers[index];
             let mut cursor = 0;
             while cursor < self.endgame_candidates.len()
                 && self.remotes[peer].asked.len() < window
@@ -391,14 +407,63 @@ impl Torrent {
                     cursor += 1;
                     continue;
                 }
+                // Briefly defer handing the sole duplicate to an unproven or much slower
+                // peer while a proven eligible alternative is momentarily window-full or
+                // outbound-queue backpressured. Skip scanning once grace has expired or
+                // when no faster busy peer exists.
+                let proven_busy = grace_active
+                    && max_busy_rate > 0
+                    && (peer_rate == 0 || max_busy_rate >= peer_rate.saturating_mul(4))
+                    && self.remotes.iter().any(|alt| {
+                        if alt.connection == owner
+                            || alt.connection == remote.connection
+                            || !ready(alt)
+                            || alt.web_seed
+                            || !eligible(alt, request.index)
+                            || alt.asked.contains(&request)
+                            || alt.kept.iter().any(|(r, _)| *r == request)
+                        {
+                            return false;
+                        }
+                        let alt_window = alt.download_rate.window(
+                            crate::engine::profile::BLOCK_LEN,
+                            alt.extensions.request_queue,
+                        );
+                        if !alt.output_blocked
+                            && alt.asked.len() < alt_window
+                            && alt.asked.len() + alt.kept.len() < peer::MAX_REQUESTS
+                        {
+                            return false;
+                        }
+                        let alt_rate = alt
+                            .download_rate
+                            .recent_rate(self.now, !alt.asked.is_empty());
+                        alt_rate > 0 && (peer_rate == 0 || alt_rate >= peer_rate.saturating_mul(4))
+                    });
+                if proven_busy {
+                    self.endgame_grace.get_or_insert(self.now + ENDGAME_GRACE);
+                    deferred = true;
+                    cursor += 1;
+                    continue;
+                }
                 let was_idle = remote.asked.is_empty();
                 if !self.send(peer, Message::Request(request))? {
+                    max_busy_rate = max_busy_rate.max(peer_rate);
                     break;
                 }
                 self.ask_peer(peer, request);
                 self.remotes[peer].download_rate.start(self.now, was_idle);
+                if self.remotes[peer].asked.len() >= window
+                    || self.remotes[peer].asked.len() + self.remotes[peer].kept.len()
+                        >= peer::MAX_REQUESTS
+                {
+                    max_busy_rate = max_busy_rate.max(peer_rate);
+                }
                 self.endgame_candidates.swap_remove(cursor);
             }
+        }
+        if !deferred {
+            self.endgame_grace = None;
         }
         Ok(())
     }

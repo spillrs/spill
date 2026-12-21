@@ -62,6 +62,23 @@ impl DownloadRate {
     pub(in crate::engine) fn total(&self) -> u64 {
         self.total
     }
+    /// Recent useful download rate in bytes/sec; zeros out peers currently silent on live work.
+    pub(in crate::engine) fn recent_rate(&self, now: Instant, has_pending: bool) -> u64 {
+        let Some(last) = self.last_received else {
+            return 0;
+        };
+        if has_pending && now.duration_since(last) >= IDLE_GAP {
+            return 0;
+        }
+        if self.rate != 0 {
+            return self.rate;
+        }
+        let elapsed = now
+            .duration_since(self.since.unwrap_or(last))
+            .as_secs_f64()
+            .max(RATE_SAMPLE_WINDOW);
+        (self.bytes as f64 / elapsed) as u64
+    }
     pub(in crate::engine) fn window(&self, block_len: u32, reqq: u32) -> usize {
         request_window(self.rate, block_len, reqq)
     }

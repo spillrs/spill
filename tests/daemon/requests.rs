@@ -2,7 +2,72 @@ use crate::common::{Daemon, DaemonConfig, peer_frame, raw_peer};
 use crate::payload::{Temp, seed_metainfo};
 use serde_json::json;
 use sha1::Digest;
+use spill::protocol::peer::{
+    Handshake,
+    message::{BlockRequest, Message},
+};
 use std::time::Duration;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
+
+async fn connect_fast_peer(
+    address: &str,
+    hash: [u8; 20],
+    id: u8,
+    bitfield: Option<u8>,
+) -> TcpStream {
+    let mut peer = TcpStream::connect(address).await.unwrap();
+    let mut reserved = [0; 8];
+    reserved[7] = 4;
+    peer.write_all(
+        &Handshake {
+            reserved,
+            info_hash: hash,
+            peer_id: [id; 20],
+        }
+        .encode(),
+    )
+    .await
+    .unwrap();
+    let mut hello = [0; 68];
+    peer.read_exact(&mut hello).await.unwrap();
+    assert_ne!(hello[27] & 4, 0);
+    if let Some(bits) = bitfield {
+        peer.write_all(&[0, 0, 0, 2, 5, bits, 0, 0, 0, 1, 1])
+            .await
+            .unwrap();
+    } else {
+        peer.write_all(&[0, 0, 0, 1, 14, 0, 0, 0, 1, 1])
+            .await
+            .unwrap();
+    }
+    peer
+}
+
+async fn next_peer_request(peer: &mut TcpStream) -> BlockRequest {
+    loop {
+        if let Message::Request(request) = Message::decode(&peer_frame(peer).await, 1024 * 1024)
+            .unwrap()
+            .0
+        {
+            return request;
+        }
+    }
+}
+
+async fn send_peer_block(peer: &mut TcpStream, req: BlockRequest, piece: &[u8]) {
+    let start = req.begin as usize;
+    let msg = Message::Piece {
+        index: req.index,
+        begin: req.begin,
+        block: &piece[start..start + req.length as usize],
+    };
+    let mut bytes = vec![0; msg.encoded_len(1024 * 1024).unwrap()];
+    msg.encode(&mut bytes, 1024 * 1024).unwrap();
+    peer.write_all(&bytes).await.unwrap();
+}
 
 #[tokio::test]
 async fn adopted_seed_reopens_hardlinks_but_rejects_replacements_after_eviction() {
@@ -219,65 +284,6 @@ async fn overlapping_uploads_in_opposite_orders_do_not_deadlock() {
 
 #[tokio::test]
 async fn endgame_requests_progress_while_other_duplicates_are_stalled() {
-    use spill::protocol::peer::{
-        Handshake,
-        message::{BlockRequest, Message},
-    };
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpStream,
-    };
-
-    async fn connect(address: &str, hash: [u8; 20], id: u8) -> TcpStream {
-        let mut peer = TcpStream::connect(address).await.unwrap();
-        let mut reserved = [0; 8];
-        reserved[7] = 4;
-        peer.write_all(
-            &Handshake {
-                reserved,
-                info_hash: hash,
-                peer_id: [id; 20],
-            }
-            .encode(),
-        )
-        .await
-        .unwrap();
-        let mut hello = [0; 68];
-        peer.read_exact(&mut hello).await.unwrap();
-        assert_ne!(hello[27] & 4, 0);
-        peer.write_all(&[0, 0, 0, 1, 14, 0, 0, 0, 1, 1])
-            .await
-            .unwrap();
-        peer
-    }
-    async fn frame(peer: &mut TcpStream) -> Vec<u8> {
-        let length = peer.read_u32().await.unwrap();
-        let mut bytes = length.to_be_bytes().to_vec();
-        bytes.resize(4 + length as usize, 0);
-        peer.read_exact(&mut bytes[4..]).await.unwrap();
-        bytes
-    }
-    async fn request(peer: &mut TcpStream) -> BlockRequest {
-        loop {
-            if let Message::Request(request) =
-                Message::decode(&frame(peer).await, 1024 * 1024).unwrap().0
-            {
-                return request;
-            }
-        }
-    }
-    async fn respond(peer: &mut TcpStream, request: BlockRequest, payload: &[u8]) {
-        let start = request.begin as usize;
-        let message = Message::Piece {
-            index: request.index,
-            begin: request.begin,
-            block: &payload[start..start + request.length as usize],
-        };
-        let mut bytes = vec![0; message.encoded_len(1024 * 1024).unwrap()];
-        message.encode(&mut bytes, 1024 * 1024).unwrap();
-        peer.write_all(&bytes).await.unwrap();
-    }
-
     const BLOCK: usize = 16384;
     let payload: Vec<_> = (0..32 * BLOCK).map(|i| ((i / BLOCK) ^ i) as u8).collect();
     let mut bytes = format!(
@@ -309,21 +315,21 @@ async fn endgame_requests_progress_while_other_duplicates_are_stalled() {
         .as_str()
         .unwrap()
         .to_owned();
-    let mut primary = connect(&address, hash, 1).await;
+    let mut primary = connect_fast_peer(&address, hash, 1, None).await;
     let mut held = Vec::new();
     tokio::time::timeout(Duration::from_secs(5), async {
         // Grow the normal peer window past sixteen before withholding the tail.
         for _ in 0..7 {
-            let req = request(&mut primary).await;
-            respond(&mut primary, req, &payload).await;
+            let req = next_peer_request(&mut primary).await;
+            send_peer_block(&mut primary, req, &payload).await;
         }
-        let eighth = request(&mut primary).await;
+        let eighth = next_peer_request(&mut primary).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
-        respond(&mut primary, eighth, &payload).await;
+        send_peer_block(&mut primary, eighth, &payload).await;
         while held.len() < 16 {
-            let request = request(&mut primary).await;
+            let request = next_peer_request(&mut primary).await;
             if request.begin < (16 * BLOCK) as u32 {
-                respond(&mut primary, request, &payload).await;
+                send_peer_block(&mut primary, request, &payload).await;
             } else {
                 held.push(request);
             }
@@ -345,11 +351,11 @@ async fn endgame_requests_progress_while_other_duplicates_are_stalled() {
     .await
     .expect("daemon must receive all sixteen warmup blocks");
 
-    let mut stalled = connect(&address, hash, 2).await;
+    let mut stalled = connect_fast_peer(&address, hash, 2, None).await;
     let mut duplicates = Vec::new();
     tokio::time::timeout(Duration::from_secs(3), async {
         for _ in 0..8 {
-            let request = request(&mut stalled).await;
+            let request = next_peer_request(&mut stalled).await;
             assert!(held.contains(&request));
             duplicates.push(request);
         }
@@ -359,11 +365,11 @@ async fn endgame_requests_progress_while_other_duplicates_are_stalled() {
     // Fast choke retains these requests: the peer may still fulfill them later.
     stalled.write_all(&[0, 0, 0, 1, 0]).await.unwrap();
 
-    let mut healthy = connect(&address, hash, 3).await;
+    let mut healthy = connect_fast_peer(&address, hash, 3, None).await;
     let mut rescued = Vec::new();
     tokio::time::timeout(Duration::from_secs(3), async {
         for _ in 0..8 {
-            let request = request(&mut healthy).await;
+            let request = next_peer_request(&mut healthy).await;
             assert!(held.contains(&request));
             assert!(!duplicates.contains(&request));
             assert!(!rescued.contains(&request));
@@ -373,9 +379,9 @@ async fn endgame_requests_progress_while_other_duplicates_are_stalled() {
     .await
     .expect("healthy peer must receive the other tail blocks without a 30-second timeout");
 
-    let mut fourth = connect(&address, hash, 4).await;
+    let mut fourth = connect_fast_peer(&address, hash, 4, None).await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(500), request(&mut fourth))
+        tokio::time::timeout(Duration::from_millis(500), next_peer_request(&mut fourth))
             .await
             .is_err(),
         "each outstanding block already has two live copies"
@@ -427,7 +433,7 @@ async fn endgame_requests_progress_while_other_duplicates_are_stalled() {
     let mut reassigned = Vec::new();
     tokio::time::timeout(Duration::from_secs(3), async {
         for _ in 0..8 {
-            let request = request(&mut fourth).await;
+            let request = next_peer_request(&mut fourth).await;
             assert!(duplicates.contains(&request));
             assert!(!reassigned.contains(&request));
             reassigned.push(request);
@@ -435,24 +441,24 @@ async fn endgame_requests_progress_while_other_duplicates_are_stalled() {
     })
     .await
     .expect("fourth peer must receive the disconnected duplicate holder's eight blocks");
-    let mut fifth = connect(&address, hash, 5).await;
+    let mut fifth = connect_fast_peer(&address, hash, 5, None).await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(500), request(&mut fifth))
+        tokio::time::timeout(Duration::from_millis(500), next_peer_request(&mut fifth))
             .await
             .is_err(),
         "reassigned duplicates must still not authorize a third copy"
     );
     for request in reassigned {
-        respond(&mut fourth, request, &payload).await;
+        send_peer_block(&mut fourth, request, &payload).await;
     }
     for request in rescued {
-        respond(&mut healthy, request, &payload).await;
+        send_peer_block(&mut healthy, request, &payload).await;
     }
     tokio::time::timeout(Duration::from_secs(3), async {
         let mut canceled = Vec::new();
         while canceled.len() < held.len() {
             if let Message::Cancel(request) =
-                Message::decode(&frame(&mut primary).await, 1024 * 1024)
+                Message::decode(&peer_frame(&mut primary).await, 1024 * 1024)
                     .unwrap()
                     .0
             {
@@ -471,49 +477,6 @@ async fn endgame_requests_progress_while_other_duplicates_are_stalled() {
 
 #[tokio::test]
 async fn large_pieces_download_concurrently_despite_stalled_tail_block() {
-    use spill::protocol::peer::{
-        Handshake,
-        message::{BlockRequest, Message},
-    };
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpStream,
-    };
-
-    async fn connect(address: &str, hash: [u8; 20], id: u8) -> TcpStream {
-        let mut peer = TcpStream::connect(address).await.unwrap();
-        let mut reserved = [0; 8];
-        reserved[7] = 4;
-        peer.write_all(
-            &Handshake {
-                reserved,
-                info_hash: hash,
-                peer_id: [id; 20],
-            }
-            .encode(),
-        )
-        .await
-        .unwrap();
-        let mut hello = [0; 68];
-        peer.read_exact(&mut hello).await.unwrap();
-        // Fast HaveAll (14) + Unchoke (1).
-        peer.write_all(&[0, 0, 0, 1, 14, 0, 0, 0, 1, 1])
-            .await
-            .unwrap();
-        peer
-    }
-    async fn next_request(peer: &mut TcpStream) -> BlockRequest {
-        loop {
-            let len = peer.read_u32().await.unwrap() as usize;
-            let mut bytes = vec![0; 4 + len];
-            bytes[..4].copy_from_slice(&(len as u32).to_be_bytes());
-            peer.read_exact(&mut bytes[4..]).await.unwrap();
-            if let Message::Request(request) = Message::decode(&bytes, 1024 * 1024).unwrap().0 {
-                return request;
-            }
-        }
-    }
-
     const PIECE_LEN: usize = 16 * 1024 * 1024;
     let pieces = [vec![0x5au8; PIECE_LEN], vec![0xa5u8; PIECE_LEN]];
     let mut metainfo = format!(
@@ -551,15 +514,15 @@ async fn large_pieces_download_concurrently_despite_stalled_tail_block() {
         .to_owned();
 
     // First peer accepts a block of the initial 16 MiB piece and stalls without replying.
-    let mut stalled = connect(&address, hash, 1).await;
-    let stalled_req = tokio::time::timeout(Duration::from_secs(5), next_request(&mut stalled))
+    let mut stalled = connect_fast_peer(&address, hash, 1, None).await;
+    let stalled_req = tokio::time::timeout(Duration::from_secs(5), next_peer_request(&mut stalled))
         .await
         .expect("stalled peer must receive a request");
     let other_piece = 1 - stalled_req.index;
 
     // Healthy peer serves every requested block; it must start and verify the second
     // 16 MiB piece concurrently without waiting for the 30-second request timeout.
-    let mut healthy = connect(&address, hash, 2).await;
+    let mut healthy = connect_fast_peer(&address, hash, 2, None).await;
     let mut saw_other_piece = false;
     let serve = tokio::spawn(async move {
         let mut buf = Vec::with_capacity(16384 + 13);
@@ -606,4 +569,198 @@ async fn large_pieces_download_concurrently_despite_stalled_tail_block() {
 
     daemon.stop().await;
     assert!(serve.await.unwrap());
+}
+
+#[tokio::test]
+async fn endgame_prefers_productive_peer_over_silent_peer_at_lower_slot() {
+    const PIECE_LEN: usize = 8 * 16384;
+    let pieces = [
+        vec![0x11u8; PIECE_LEN],
+        vec![0x22u8; PIECE_LEN],
+        vec![0x33u8; PIECE_LEN],
+    ];
+    let mut metainfo = format!(
+        "d4:infod6:lengthi{}e4:name1:x12:piece lengthi{}e6:pieces60:",
+        3 * PIECE_LEN,
+        PIECE_LEN
+    )
+    .into_bytes();
+    for piece in &pieces {
+        metainfo.extend_from_slice(&sha1::Sha1::digest(piece));
+    }
+    metainfo.extend_from_slice(b"ee");
+    let hash = *spill::engine::parse_owned(&metainfo)
+        .unwrap()
+        .info_hash()
+        .v1()
+        .unwrap()
+        .as_bytes();
+
+    let root = Temp::new();
+    let mut daemon = Daemon::start(
+        &root.0,
+        DaemonConfig {
+            web_seeds: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    let id = daemon.add(&metainfo, None).await;
+    daemon.state(&id, "downloading").await;
+    let address = daemon.call(json!({"op":"health"})).await["listen"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Slot 0: silent peer acquires all 8 blocks of piece 0 and stalls.
+    let mut stalled_owner = connect_fast_peer(&address, hash, 1, Some(0x80)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for _ in 0..8 {
+            assert_eq!(next_peer_request(&mut stalled_owner).await.index, 0);
+        }
+    })
+    .await
+    .expect("stalled owner must acquire piece 0");
+
+    // Slot 1: eligible silent peer offering piece 0 sits ahead of the healthy peer.
+    let mut silent_bystander = connect_fast_peer(&address, hash, 2, Some(0x80)).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let row = daemon.call(json!({"op":"get","id":id})).await;
+            if row["transfer"]["peers"].as_array().unwrap().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("silent bystander must join before healthy peer");
+
+    // Slot 2: productive peer serves pieces 1 and 2 quickly (entering endgame while
+    // momentarily at its 8-request window limit) and must still receive all piece 0
+    // endgame duplicates ahead of slot 1's silent peer.
+    let mut healthy = connect_fast_peer(&address, hash, 3, None).await;
+    let mut piece0_rescued = 0usize;
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while piece0_rescued < 8 {
+            let req = next_peer_request(&mut healthy).await;
+            if req.index == 0 {
+                piece0_rescued += 1;
+            }
+            send_peer_block(&mut healthy, req, &pieces[req.index as usize]).await;
+        }
+    })
+    .await
+    .expect("productive peer must receive piece 0 endgame duplicates ahead of silent peer");
+
+    daemon.state(&id, "seeding").await;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            next_peer_request(&mut silent_bystander)
+        )
+        .await
+        .is_err(),
+        "silent bystander must not receive piece 0 duplicates while healthy peer is eligible"
+    );
+    let expected: Vec<u8> = pieces.into_iter().flatten().collect();
+    assert_eq!(std::fs::read(root.0.join("downloads/x")).unwrap(), expected);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn endgame_grace_falls_back_when_busy_productive_peer_stalls() {
+    const PIECE_LEN: usize = 8 * 16384;
+    let pieces = [
+        vec![0x44u8; PIECE_LEN],
+        vec![0x55u8; PIECE_LEN],
+        vec![0x66u8; PIECE_LEN],
+    ];
+    let mut metainfo = format!(
+        "d4:infod6:lengthi{}e4:name1:x12:piece lengthi{}e6:pieces60:",
+        3 * PIECE_LEN,
+        PIECE_LEN
+    )
+    .into_bytes();
+    for piece in &pieces {
+        metainfo.extend_from_slice(&sha1::Sha1::digest(piece));
+    }
+    metainfo.extend_from_slice(b"ee");
+    let hash = *spill::engine::parse_owned(&metainfo)
+        .unwrap()
+        .info_hash()
+        .v1()
+        .unwrap()
+        .as_bytes();
+
+    let root = Temp::new();
+    let mut daemon = Daemon::start(
+        &root.0,
+        DaemonConfig {
+            web_seeds: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    let id = daemon.add(&metainfo, None).await;
+    daemon.state(&id, "downloading").await;
+    let address = daemon.call(json!({"op":"health"})).await["listen"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Slot 0: silent peer acquires all 8 blocks of piece 0 and stalls.
+    let mut stalled_owner = connect_fast_peer(&address, hash, 1, Some(0x80)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for _ in 0..8 {
+            assert_eq!(next_peer_request(&mut stalled_owner).await.index, 0);
+        }
+    })
+    .await
+    .expect("stalled owner must acquire piece 0");
+
+    // Slot 1: unproven peer offering piece 0 sits idle ahead of slot 2.
+    let mut unproven_backup = connect_fast_peer(&address, hash, 2, Some(0x80)).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let row = daemon.call(json!({"op":"get","id":id})).await;
+            if row["transfer"]["peers"].as_array().unwrap().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("unproven backup must join before proven peer");
+
+    // Slot 2: serves one whole piece (becoming proven), fills its 8-request window
+    // on the third piece (triggering endgame), then stalls without answering.
+    let mut proven_stalls = connect_fast_peer(&address, hash, 3, None).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut first_piece = None;
+        let mut held_other = 0usize;
+        while held_other < 8 {
+            let req = next_peer_request(&mut proven_stalls).await;
+            let first = *first_piece.get_or_insert(req.index);
+            if req.index == first {
+                send_peer_block(&mut proven_stalls, req, &pieces[req.index as usize]).await;
+            } else {
+                held_other += 1;
+            }
+        }
+    })
+    .await
+    .expect("proven peer must serve one piece and fill window on the next");
+
+    // Bounded grace must expire (~250 ms) and fall back to the unproven peer well
+    // before the 30-second request timeout.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        for _ in 0..8 {
+            assert_eq!(next_peer_request(&mut unproven_backup).await.index, 0);
+        }
+    })
+    .await
+    .expect("grace must expire and fall back to unproven backup peer");
+
+    daemon.stop().await;
 }

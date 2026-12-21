@@ -105,8 +105,8 @@ pub(in crate::engine) enum Input<'a> {
         id: ConnectionId,
         msg: Frame,
     },
-    BlockWritten {
-        piece: u32,
+    BlocksWritten {
+        pieces: &'a [u32],
     },
     HashDone {
         piece: u32,
@@ -532,18 +532,20 @@ impl Torrent {
                     }
                 }
             }
-            Input::BlockWritten { piece } => {
-                let count = self
-                    .writing
-                    .get_mut(&piece)
-                    .ok_or_else(|| invalid("unexpected write completion"))?;
-                *count -= 1;
-                if *count == 0 {
-                    self.writing.remove(&piece);
-                    if let Some(connection) = self.picker.piece(piece).and_then(|p| p.source)
-                        && let Some(&position) = self.remote_slots.get(&connection)
-                    {
-                        self.release_or_restart_isolated(position, piece)?;
+            Input::BlocksWritten { pieces } => {
+                for &piece in pieces {
+                    let count = self
+                        .writing
+                        .get_mut(&piece)
+                        .ok_or_else(|| invalid("unexpected write completion"))?;
+                    *count -= 1;
+                    if *count == 0 {
+                        self.writing.remove(&piece);
+                        if let Some(connection) = self.picker.piece(piece).and_then(|p| p.source)
+                            && let Some(&position) = self.remote_slots.get(&connection)
+                        {
+                            self.release_or_restart_isolated(position, piece)?;
+                        }
                     }
                 }
                 self.mark_all_dirty();

@@ -495,9 +495,7 @@ impl Shell {
     fn storage_event(&mut self, output: Output) -> io::Result<()> {
         match output {
             Output::Written(blocks) => {
-                for piece in blocks {
-                    self.feed(Input::BlockWritten { piece })?;
-                }
+                self.feed(Input::BlocksWritten { pieces: &blocks })?;
             }
             Output::Hashed {
                 index: piece,

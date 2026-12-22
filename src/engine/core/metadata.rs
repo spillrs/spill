@@ -8,7 +8,7 @@ use crate::protocol::{
     metainfo::InfoMetainfo,
     peer::{extension, hash::HashRequest, metadata},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 struct Peer {
     attachment: PeerAttachment,
@@ -22,7 +22,7 @@ struct Peer {
     requested: Vec<u32>,
     retry: Vec<u32>,
     serial: bool,
-    hashes: Option<HashRequest>,
+    hashes: Option<(usize, HashRequest)>,
     next_piece: u32,
     pending: VecDeque<Frame>,
     capacity: usize,
@@ -37,7 +37,7 @@ pub(super) struct Fetch {
     total_deadline: Instant,
     require_piece_layers: bool,
     layers: BTreeMap<[u8; 32], BTreeMap<u32, Vec<u8>>>,
-    missing: BTreeMap<([u8; 32], u32), u64>,
+    missing: BTreeSet<(usize, u32)>,
     hash_bytes: u64,
     hash_total_bytes: u64,
     peers: HashMap<ConnectionId, Peer>,
@@ -77,7 +77,7 @@ impl Torrent {
             total_deadline: now + METADATA_TOTAL_TIMEOUT,
             require_piece_layers,
             layers: BTreeMap::new(),
-            missing: BTreeMap::new(),
+            missing: BTreeSet::new(),
             hash_bytes: 0,
             hash_total_bytes: 0,
             peers: HashMap::new(),
@@ -141,7 +141,7 @@ impl Torrent {
             }
             if let Some(&slot) = payload.remote_slots.get(&id) {
                 payload.remotes[slot].unsolicited = peer.budget;
-                payload.remotes[slot].promoted_hash = peer.hashes;
+                payload.remotes[slot].promoted_hash = peer.hashes.map(|(_, request)| request);
             }
         }
         let actions = std::mem::take(&mut payload.actions);
@@ -233,20 +233,23 @@ impl Fetch {
         // Index once: a large file tree must not be walked for every peer event.
         if known.v2().is_some() && (self.require_piece_layers || known.v1().is_none()) {
             let piece_length = u64::from(info.layout().piece_length());
-            for file in info
+            // Schedule shared roots at their first file, in manifest order.
+            let mut seen = BTreeSet::new();
+            for (file_index, file) in info
                 .layout()
                 .files()
                 .iter()
-                .filter(|f| f.length() > piece_length)
+                .enumerate()
+                .filter(|(_, f)| f.length() > piece_length)
             {
                 let root = file.pieces_root().expect("v2 file root");
-                if self.missing.contains_key(&(root, 0)) {
+                if !seen.insert(root) {
                     continue;
                 }
                 let count = file.length().div_ceil(piece_length);
                 self.hash_total_bytes += count * 32;
                 for index in (0..count as u32).step_by(512) {
-                    self.missing.insert((root, index), file.length());
+                    self.missing.insert((file_index, index));
                 }
             }
         }
@@ -257,8 +260,22 @@ impl Fetch {
     pub(super) fn has_peer(&self, id: ConnectionId) -> bool {
         self.attached.contains_key(&id) || self.peers.contains_key(&id)
     }
+    fn full(&self, max: usize) -> bool {
+        self.peers.len() + self.attached.len() >= max.min(crate::engine::profile::METADATA_PEERS)
+    }
+    fn standby(&self) -> Option<ConnectionId> {
+        if self.info.is_some() {
+            return None;
+        }
+        // Keep the oldest standby first in line for the large buffer.
+        self.peers
+            .iter()
+            .filter(|(_, peer)| peer.next_piece == 0 && peer.large())
+            .map(|(&id, _)| id)
+            .max_by_key(|id| id.0)
+    }
     pub(super) fn has_peer_capacity(&self, max: usize) -> bool {
-        self.peers.len() + self.attached.len() < max.min(crate::engine::profile::METADATA_PEERS)
+        !self.full(max) || self.standby().is_some()
     }
     pub(super) fn can_connect(&self, max: usize) -> bool {
         self.has_peer_capacity(max)
@@ -285,7 +302,13 @@ impl Fetch {
                 if let Some(addr) = attachment.endpoint {
                     self.dialing.retain(|old| *old != addr);
                 }
-                if !self.has_peer_capacity(profile.peers) {
+                if self.full(profile.peers)
+                    && let Some(waiting) = self.standby()
+                {
+                    self.peers.remove(&waiting);
+                    actions.push(Action::Disconnect { id: waiting });
+                }
+                if self.full(profile.peers) {
                     actions.push(Action::Disconnect { id });
                 } else {
                     self.attached.insert(id, attachment);
@@ -427,7 +450,6 @@ impl Fetch {
             {
                 // Some serial peers silently drop the rest of a batch.
                 peer.retry.append(&mut peer.requested);
-                self.idle_deadline = now + METADATA_IDLE_TIMEOUT;
                 return true;
             } else if peer.requested.is_empty() && peer.hashes.is_none() {
                 self.error = Some("metadata peer advertisement timeout".into());
@@ -472,13 +494,15 @@ impl Fetch {
                 .map(|(&id, _)| id)
                 .collect();
             for id in idle {
-                let work = self.missing.iter().find(|&(key, _)| {
-                    !self.peers.values().any(|peer| {
-                        peer.hashes
-                            .is_some_and(|r| (r.pieces_root, r.index) == *key)
-                    })
+                let work = self.missing.iter().find(|&&key| {
+                    !self
+                        .peers
+                        .values()
+                        .any(|peer| peer.hashes.is_some_and(|(file, r)| (file, r.index) == key))
                 });
-                let request = if let Some((&(root, index), &length)) = work {
+                let (file_index, request) = if let Some(&(file_index, index)) = work {
+                    let file = &info.layout().files()[file_index];
+                    let length = file.length();
                     let count = length.div_ceil(u64::from(piece_length)) as u32;
                     let width = (count - index).next_power_of_two().min(512);
                     let blocks = length.div_ceil(crate::protocol::merkle::BLOCK_LENGTH as u64);
@@ -486,7 +510,7 @@ impl Fetch {
                     let base_layer =
                         (piece_length / crate::protocol::merkle::BLOCK_LENGTH as u32).ilog2();
                     let request = HashRequest {
-                        pieces_root: root,
+                        pieces_root: file.pieces_root().expect("v2 file root"),
                         base_layer,
                         index,
                         length: width.max(2),
@@ -495,19 +519,18 @@ impl Fetch {
                     request
                         .validate(length, 512)
                         .expect("constructed hash request geometry");
-                    request
+                    (file_index, request)
                 } else {
                     let Some((request, _)) = self
                         .peers
                         .values()
                         .filter_map(|peer| peer.hashes.map(|request| (request, peer.deadline)))
-                        .filter(|(request, _)| {
-                            self.missing
-                                .contains_key(&(request.pieces_root, request.index))
+                        .filter(|&((file, request), _)| {
+                            self.missing.contains(&(file, request.index))
                                 && self
                                     .peers
                                     .values()
-                                    .filter(|peer| peer.hashes == Some(*request))
+                                    .filter(|peer| peer.hashes == Some((file, request)))
                                     .count()
                                     == 1
                         })
@@ -524,7 +547,7 @@ impl Fetch {
                     actions.push(Action::Disconnect { id });
                     continue;
                 }
-                peer.hashes = Some(request);
+                peer.hashes = Some((file_index, request));
                 peer.deadline = now + REQUEST_TIMEOUT;
             }
         }
@@ -543,9 +566,6 @@ impl Fetch {
                     && let (Some(size), Some(ext)) = (peer.size, peer.remote.id_for(b"ut_metadata"))
                     && (size <= SMALL_METADATA || large == Some(id))
                 {
-                    if size > SMALL_METADATA && peer.next_piece == 0 {
-                        self.idle_deadline = now + METADATA_IDLE_TIMEOUT;
-                    }
                     peer.request_batch(size, ext)?;
                     peer.deadline = now + REQUEST_TIMEOUT;
                 }
@@ -576,17 +596,21 @@ impl Fetch {
         let Message::Hashes { request, hashes } = frame.message() else {
             return Err(invalid("hash request rejected"));
         };
-        if !peer.v2 || peer.hashes != Some(request) {
+        let Some((file, _)) = peer
+            .hashes
+            .take()
+            .filter(|(_, expected)| *expected == request)
+        else {
             return Err(invalid("uncorrelated hashes"));
-        }
-        peer.hashes = None;
-        let key = (request.pieces_root, request.index);
-        let Some(&length) = self.missing.get(&key) else {
+        };
+        let key = (file, request.index);
+        if !self.missing.contains(&key) {
             // Another peer already supplied this authenticated range.
             return Ok(());
-        };
-        request.verify(length, 512, hashes).map_err(invalid_data)?;
+        }
         let info = self.info.as_ref().expect("validated info");
+        let length = info.layout().files()[file].length();
+        request.verify(length, 512, hashes).map_err(invalid_data)?;
         let count = length.div_ceil(u64::from(info.layout().piece_length())) as u32;
         let used = request.length.min(count - request.index) as usize * 32;
         self.missing.remove(&key);

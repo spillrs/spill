@@ -23,16 +23,17 @@ Up to three peers can independently supply a magnet's info dictionary. For
 dictionaries up to 16 MiB, spill requests one block at a time from each peer.
 Only one peer at a time can supply a larger dictionary. It gets batches of up
 to 16 blocks. If a batch is rejected or only partly answered, spill retries
-missing blocks one at a time. Small transfers continue independently.
+missing blocks one at a time. Small transfers continue independently. When
+all metadata slots are occupied, a new connection can replace a peer still
+waiting to start a large transfer.
 
 Buffers grow as replies arrive. A magnet can buffer up to 544 MiB of info
 data (one large transfer and two small ones). Trackers, piece layers, parsing
 and file layouts use additional memory.
 
-Resolution allows 45 seconds for initial discovery and between progress
-updates, and 30 minutes overall. Each requested block or batch has a 30-second
-timeout, renewed by replies. Starting a large transfer or retrying a stalled
-batch serially restarts the 45-second timer. If another large source is
+Resolution times out after 45 seconds without a new metadata block or verified
+piece-layer range, or after 30 minutes overall. Each requested block or batch
+has a 30-second timeout, renewed by data replies. If another large source is
 waiting, the current one gets half the remaining overall time before handoff.
 
 Only the first 32 web seeds of a torrent are used.

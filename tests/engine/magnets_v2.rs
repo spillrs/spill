@@ -1067,14 +1067,23 @@ async fn advertise(
 }
 
 async fn requested(peer: &mut tokio::net::TcpStream) -> usize {
-    use spill::protocol::bencode::{self, Value};
     let frame = crate::v2_peer::next(peer, 20).await;
+    request_piece(&frame)
+}
+
+fn request_piece(frame: &[u8]) -> usize {
+    use spill::protocol::bencode::{self, Value};
     assert_eq!(frame[1], 3);
     let doc = bencode::decode(&frame[2..], Default::default()).unwrap();
     let Value::Integer(piece) = doc.get(b"piece").unwrap().value() else {
         unreachable!()
     };
     *piece as usize
+}
+
+async fn reject_block(peer: &mut tokio::net::TcpStream, piece: usize) {
+    let reply = format!("\x01d8:msg_typei2e5:piecei{piece}ee");
+    crate::v2_peer::send(peer, 20, reply.as_bytes()).await;
 }
 
 async fn answer(peer: &mut tokio::net::TcpStream, info: &[u8], piece: usize) {
@@ -1095,6 +1104,158 @@ async fn expect_metadata_reject(peer: &mut tokio::net::TcpStream) {
         crate::v2_peer::next(peer, 20).await,
         b"\x14\x03d8:msg_typei2e5:piecei0ee"
     );
+}
+
+#[tokio::test]
+async fn magnet_layers_reach_sources_in_manifest_order() {
+    use crate::v2_peer as raw;
+    use sha2::{Digest, Sha256};
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut layers = [[0u8; 64], [1; 64]].map(|layer| (Sha256::digest(layer), layer));
+        layers.sort_by_key(|(root, _)| *root);
+        let mut bytes = b"d4:infod9:file treed".to_vec();
+        for (name, (root, _)) in ["a", "b"].into_iter().zip(layers.iter().rev()) {
+            bytes.extend_from_slice(
+                format!("1:{name}d0:d6:lengthi32768e11:pieces root32:").as_bytes(),
+            );
+            bytes.extend_from_slice(root);
+            bytes.extend_from_slice(b"ee");
+        }
+        bytes.extend_from_slice(
+            b"e12:meta versioni2e4:name4:pair12:piece lengthi16384ee12:piece layersd",
+        );
+        for (root, layer) in &layers {
+            bytes.extend_from_slice(b"32:");
+            bytes.extend_from_slice(root);
+            bytes.extend_from_slice(b"64:");
+            bytes.extend_from_slice(layer);
+        }
+        bytes.extend_from_slice(b"ee");
+        let meta = spill::engine::parse_owned(&bytes).unwrap();
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (url, tracker) = metadata_peer::tracker(&[first.local_addr().unwrap()]).await;
+        let session = session().await;
+        let handle = session
+            .inspect(magnet(&meta, "v2", &url), Profile::default(), settings())
+            .unwrap();
+        let key = meta.info_hash().wire_key();
+        let mut first = advertise(&first, key, 91, meta.info_bytes().len()).await;
+        assert_eq!(requested(&mut first).await, 0);
+        answer(&mut first, meta.info_bytes(), 0).await;
+        let a = raw::next(&mut first, 21).await;
+        let mut second = tokio::net::TcpStream::connect(session.local_addr())
+            .await
+            .unwrap();
+        raw::initiate(&mut second, key, 92, false).await;
+        let b = raw::next(&mut second, 21).await;
+        // Each peer has only its own file's layer.
+        for (peer, request, (root, layer)) in
+            [(&mut first, a, &layers[1]), (&mut second, b, &layers[0])]
+        {
+            assert_eq!(&request[1..33], root.as_slice());
+            raw::send(peer, 22, &[&request[1..], layer].concat()).await;
+        }
+        assert_eq!(
+            handle.wait_metadata().await.unwrap().info_hash(),
+            meta.info_hash()
+        );
+        assert_eq!(handle.snapshot().progress.hash_bytes, 128);
+        session.shutdown().await.unwrap();
+        tracker.abort();
+    })
+    .await
+    .expect("both file layers acquired");
+}
+
+#[tokio::test]
+async fn magnet_rejected_large_retries_do_not_extend_discovery() {
+    use crate::v2_peer as raw;
+    tokio::time::timeout(Duration::from_secs(55), async {
+        let meta = padded_manifest(100);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let session = session().await;
+        let mut opts = InspectOptions::new(magnet(&meta, "v1", ""));
+        opts.settings = settings();
+        opts.settings.trackers = false;
+        opts.initial_peers.push(listener.local_addr().unwrap());
+        let handle = session.inspect_with(opts).unwrap();
+        for delay in [31, 15] {
+            let mut peer = advertise(
+                &listener,
+                meta.info_hash().wire_key(),
+                91,
+                16 * 1024 * 1024 + 1,
+            )
+            .await;
+            while let Ok(frame) = raw::frame(&mut peer).await {
+                if frame.starts_with(&[20, 3]) {
+                    reject_block(&mut peer, request_piece(&frame)).await;
+                }
+            }
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(delay)).await;
+            tokio::time::resume();
+        }
+        assert_eq!(
+            handle.wait_metadata().await.unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        session.shutdown().await.unwrap();
+    })
+    .await
+    .expect("no data received in 45 seconds");
+}
+
+#[tokio::test]
+async fn magnet_waiting_large_peers_yield_to_an_inbound_source() {
+    use crate::v2_peer as raw;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let meta = padded_manifest(100);
+        let (url, tracker) = metadata_peer::tracker(&[]).await;
+        let session = session().await;
+        let profile = Profile {
+            peers: 3,
+            ..Profile::default()
+        };
+        let handle = session
+            .inspect(magnet(&meta, "v1", &url), profile, settings())
+            .unwrap();
+        let mut peers = Vec::new();
+        let limit = 16 * 1024 * 1024;
+        for (idx, size) in [limit + 1, limit + 2, limit + 3, meta.info_bytes().len()]
+            .into_iter()
+            .enumerate()
+        {
+            let mut peer = tokio::net::TcpStream::connect(session.local_addr())
+                .await
+                .unwrap();
+            raw::initiate(
+                &mut peer,
+                meta.info_hash().wire_key(),
+                90 + idx as u8,
+                false,
+            )
+            .await;
+            raw::next(&mut peer, 20).await;
+            let hello = format!("\0d1:md11:ut_metadatai3ee13:metadata_sizei{size}ee");
+            raw::send(&mut peer, 20, hello.as_bytes()).await;
+            if idx == 0 || idx == 3 {
+                assert_eq!(requested(&mut peer).await, 0);
+            } else {
+                expect_metadata_reject(&mut peer).await;
+            }
+            peers.push(peer);
+        }
+        answer(&mut peers[3], meta.info_bytes(), 0).await;
+        assert_eq!(
+            handle.wait_metadata().await.unwrap().info_bytes(),
+            meta.info_bytes()
+        );
+        session.shutdown().await.unwrap();
+        tracker.abort();
+    })
+    .await
+    .expect("waiting large peers must not exclude an inbound source");
 }
 
 #[tokio::test]
@@ -1202,8 +1363,7 @@ async fn large_magnet_retries_rejected_or_silently_dropped_blocks_serially() {
             for piece in 0..16 {
                 assert_eq!(requested(&mut peer).await, piece);
                 if reject && piece != 0 {
-                    let reply = format!("\x01d8:msg_typei2e5:piecei{piece}ee");
-                    crate::v2_peer::send(&mut peer, 20, reply.as_bytes()).await;
+                    reject_block(&mut peer, piece).await;
                 }
             }
             answer(&mut peer, info, 0).await;

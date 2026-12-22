@@ -687,6 +687,11 @@ impl Fetch {
             .filter(|(_, peer)| peer.large())
             .min_by_key(|(id, peer)| (peer.next_piece == 0, !peer.waited, id.0))
             .map(|(&id, _)| id);
+        // Refresh the idle window when leaving a local budget wait so a magnet
+        // that waited past discovery does not immediately time out on unblock.
+        if self.budget_waiting {
+            self.idle_deadline = now + METADATA_IDLE_TIMEOUT;
+        }
         // Sources blocked by an original transfer get a turn. A handoff
         // after discovery cannot create another round of waiting sources.
         let queue_open =
@@ -872,12 +877,18 @@ impl Peer {
         if left_at_start == 0 {
             return None;
         }
-        let elapsed_ms = now.saturating_duration_since(since).as_millis();
+        // Allow bounded slack for discrete BEP 9 batch delivery so on-pace
+        // sources are not evicted between batches while enforcing total_deadline.
+        let slack_ms = (REQUEST_TIMEOUT / 2).as_millis();
+        let elapsed_ms = now
+            .saturating_duration_since(since)
+            .as_millis()
+            .saturating_sub(slack_ms);
         let gained = self.received.saturating_sub(base_received) as u128;
         if gained * budget_ms < left_at_start * elapsed_ms {
             return Some(now);
         }
-        let covered_ms = (gained * budget_ms) / left_at_start;
+        let covered_ms = (gained * budget_ms) / left_at_start + slack_ms;
         let next = (since + Duration::from_millis(covered_ms as u64 + 1)).min(total_deadline);
         Some(next.max(grace))
     }

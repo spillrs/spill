@@ -1417,15 +1417,17 @@ async fn large_magnet_yields_when_off_pace_with_one_slot_or_a_replaced_standby()
 
 #[tokio::test]
 async fn productive_large_magnet_source_is_preserved_past_half_time_when_on_pace() {
-    // 32 MiB delivered at 32 KiB/s (~17 min): exceeds 15 min half-time, comfortably
-    // within the 30-minute overall deadline. Neither an idle conflicting standby
+    // 32 MiB delivered in discrete 256 KiB batches every 12 s (~21.3 KiB/s,
+    // ~1,548 s total): exceeds 15 min half-time and lags the zero-slack
+    // continuous curve at 30 s (512 KiB vs ~546 KiB), yet finishes well within
+    // the 30-minute overall deadline. Neither an idle conflicting standby
     // (peers == 2) nor a newcomer arriving past 15 min (peers == 1) may evict it.
     let meta = padded_manifest(32 * 1024 * 1024);
     let info = meta.info_bytes();
     let key = meta.info_hash().wire_key();
     let count = info.len().div_ceil(16384);
     for peers in [1, 2] {
-        tokio::time::timeout(Duration::from_secs(1200), async {
+        tokio::time::timeout(Duration::from_secs(1700), async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let session = session_with_limits(Limits {
                 peers,
@@ -1457,26 +1459,24 @@ async fn productive_large_magnet_source_is_preserved_past_half_time_when_on_pace
                 for piece in batch.clone() {
                     assert_eq!(requested(&mut source).await, piece);
                 }
-                if start > 0 {
-                    // 256 KiB every 8 s = 32 KiB/s (~17 min for 32 MiB).
-                    advance(8).await;
-                    elapsed_s += 8;
-                    if let Some(peer) = &mut standby
-                        && elapsed_s.is_multiple_of(128)
-                    {
-                        expect_metadata_reject(peer).await;
-                    }
-                    if peers == 1 && !newcomer_added && elapsed_s >= 920 {
-                        newcomer_added = true;
-                        handle.add_peers(&[newcomer.local_addr().unwrap()]).unwrap();
-                    }
+                // 256 KiB every 12 s (~21.3 KiB/s, ~1,548 s for 32 MiB).
+                advance(12).await;
+                elapsed_s += 12;
+                if let Some(peer) = &mut standby
+                    && elapsed_s.is_multiple_of(144)
+                {
+                    expect_metadata_reject(peer).await;
+                }
+                if peers == 1 && !newcomer_added && elapsed_s >= 920 {
+                    newcomer_added = true;
+                    handle.add_peers(&[newcomer.local_addr().unwrap()]).unwrap();
                 }
                 for piece in batch {
                     answer(&mut source, info, piece).await;
                 }
             }
             assert!(
-                elapsed_s > 960,
+                elapsed_s > 1500,
                 "transfer must cross 15-minute half-time ({elapsed_s}s)"
             );
             assert_eq!(handle.wait_metadata().await.unwrap().info_bytes(), info);
@@ -1681,6 +1681,141 @@ async fn session_metadata_memory_budget_bounds_and_serializes_concurrent_magnets
     })
     .await
     .expect("session metadata memory budget");
+}
+
+#[tokio::test]
+async fn metadata_budget_wait_refreshes_idle_deadline_and_peerless_waiter_cannot_block() {
+    use crate::v2_peer as raw;
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let session = session_with_limits(Limits {
+            metadata_memory_bytes: 64 * 1024,
+            ..Default::default()
+        })
+        .await;
+
+        let serve = |mut peer: tokio::net::TcpStream, info: Vec<u8>| async move {
+            while let Ok(frame) = raw::frame(&mut peer).await {
+                if frame.starts_with(&[20, 3]) {
+                    let piece = request_piece(&frame);
+                    answer(&mut peer, &info, piece).await;
+                }
+            }
+        };
+
+        // 1. Waiting >45 s for budget must not immediately expire the idle
+        //    deadline when capacity becomes available.
+        let meta_a = padded_manifest(3 * 16384 + 8000);
+        let meta_b = padded_manifest(3 * 16384 + 8001);
+        let info_a = meta_a.info_bytes().to_vec();
+        let info_b = meta_b.info_bytes().to_vec();
+        let la = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lb = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut opts_a = InspectOptions::new(magnet(&meta_a, "v1", ""));
+        opts_a.settings = settings();
+        opts_a.settings.trackers = false;
+        opts_a.initial_peers.push(la.local_addr().unwrap());
+        let handle_a = session.inspect_with(opts_a).unwrap();
+        let mut peer_a = advertise(&la, meta_a.info_hash().wire_key(), 90, info_a.len()).await;
+        // Pieces 0..2 grow A's reservation to cover the full ~57 KiB manifest,
+        // leaving <16 KiB free in the 64 KiB budget so B cannot reserve piece 0.
+        for piece in 0..2 {
+            assert_eq!(requested(&mut peer_a).await, piece);
+            answer(&mut peer_a, &info_a, piece).await;
+        }
+        assert_eq!(requested(&mut peer_a).await, 2);
+
+        // B connects and blocks on the exhausted 64 KiB budget.
+        let mut opts_b = InspectOptions::new(magnet(&meta_b, "v1", ""));
+        opts_b.settings = settings();
+        opts_b.settings.trackers = false;
+        opts_b.initial_peers.push(lb.local_addr().unwrap());
+        let handle_b = session.inspect_with(opts_b).unwrap();
+        let mut peer_b = advertise(&lb, meta_b.info_hash().wire_key(), 91, info_b.len()).await;
+        expect_metadata_reject(&mut peer_b).await;
+
+        // Wait 50 s (>45 s discovery idle deadline) while A completes slowly
+        // within its 30 s per-request timeout; B stays quiet while waiting.
+        advance(25).await;
+        answer(&mut peer_a, &info_a, 2).await;
+        assert_eq!(requested(&mut peer_a).await, 3);
+        advance(25).await;
+        // Finish A; B must unblock cleanly without immediate TimedOut.
+        answer(&mut peer_a, &info_a, 3).await;
+        assert_eq!(handle_a.wait_metadata().await.unwrap().info_bytes(), info_a);
+        let task_b = tokio::spawn(serve(peer_b, info_b.clone()));
+        assert_eq!(handle_b.wait_metadata().await.unwrap().info_bytes(), info_b);
+        task_b.abort();
+
+        // 2. A failed first reservation must not leave a zero-byte borrower in
+        //    the priority queue that later blocks C and D once peerless.
+        let meta_1 = padded_manifest(3 * 16384 + 8002);
+        let meta_2 = padded_manifest(3 * 16384 + 8003);
+        let meta_3 = padded_manifest(3 * 16384 + 8004);
+        let meta_4 = padded_manifest(3 * 16384 + 8005);
+        let info_1 = meta_1.info_bytes().to_vec();
+        let info_2 = meta_2.info_bytes().to_vec();
+        let info_3 = meta_3.info_bytes().to_vec();
+        let info_4 = meta_4.info_bytes().to_vec();
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let l3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let l4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let inspect_with_peer = |meta: &OwnedMetainfo, addr| {
+            let mut opts = InspectOptions::new(magnet(meta, "v1", ""));
+            opts.settings = settings();
+            opts.settings.trackers = false;
+            opts.initial_peers.push(addr);
+            session.inspect_with(opts).unwrap()
+        };
+
+        let h1 = inspect_with_peer(&meta_1, l1.local_addr().unwrap());
+        let mut p1 = advertise(&l1, meta_1.info_hash().wire_key(), 92, info_1.len()).await;
+        for piece in 0..3 {
+            assert_eq!(requested(&mut p1).await, piece);
+            answer(&mut p1, &info_1, piece).await;
+        }
+        assert_eq!(requested(&mut p1).await, 3);
+
+        // h2 attempts reservation while budget is full, then loses its peer.
+        let h2 = inspect_with_peer(&meta_2, l2.local_addr().unwrap());
+        let mut p2 = advertise(&l2, meta_2.info_hash().wire_key(), 93, info_2.len()).await;
+        expect_metadata_reject(&mut p2).await;
+        drop(p2);
+        while h2.snapshot().progress.active_peers > 0 {
+            tokio::task::yield_now().await;
+        }
+
+        // Release h1; h2 remains alive and peerless.
+        answer(&mut p1, &info_1, 3).await;
+        assert_eq!(h1.wait_metadata().await.unwrap().info_bytes(), info_1);
+
+        // C holds ~32 KiB and D holds ~16 KiB (<16 KiB left in the 64 KiB
+        // budget): neither can advance without priority reclamation, which must
+        // succeed even while peerless h2 stays open.
+        let h3 = inspect_with_peer(&meta_3, l3.local_addr().unwrap());
+        let mut p3 = advertise(&l3, meta_3.info_hash().wire_key(), 94, info_3.len()).await;
+        assert_eq!(requested(&mut p3).await, 0);
+        answer(&mut p3, &info_3, 0).await;
+        assert_eq!(requested(&mut p3).await, 1);
+
+        let h4 = inspect_with_peer(&meta_4, l4.local_addr().unwrap());
+        let mut p4 = advertise(&l4, meta_4.info_hash().wire_key(), 95, info_4.len()).await;
+        assert_eq!(requested(&mut p4).await, 0);
+        answer(&mut p4, &info_4, 0).await;
+        expect_metadata_reject(&mut p4).await;
+
+        answer(&mut p3, &info_3, 1).await;
+        let t3 = tokio::spawn(serve(p3, info_3.clone()));
+        let t4 = tokio::spawn(serve(p4, info_4.clone()));
+        assert_eq!(h3.wait_metadata().await.unwrap().info_bytes(), info_3);
+        assert_eq!(h4.wait_metadata().await.unwrap().info_bytes(), info_4);
+        t3.abort();
+        t4.abort();
+        h2.stop().await.unwrap();
+        session.shutdown().await.unwrap();
+    })
+    .await
+    .expect("budget unblock and peerless waiter regression");
 }
 
 #[tokio::test]

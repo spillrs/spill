@@ -91,17 +91,12 @@ impl Lease {
             return Some(self.held);
         }
         let mut state = self.budget.state.lock().unwrap();
-        let pos = match state.borrowers.iter().position(|&(id, _)| id == self.id) {
-            Some(pos) => pos,
-            None => {
-                if state.head_starved {
-                    return None;
-                }
-                state.borrowers.push_back((self.id, 0));
-                state.borrowers.len() - 1
-            }
+        let pos = state.borrowers.iter().position(|&(id, _)| id == self.id);
+        let is_head = match pos {
+            Some(0) => true,
+            Some(_) => false,
+            None => state.borrowers.is_empty(),
         };
-        let is_head = pos == 0;
         if state.head_starved && !is_head {
             return None;
         }
@@ -117,7 +112,11 @@ impl Lease {
         let grant_delta = (preferred - self.held).min(available);
         state.used += grant_delta;
         self.held += grant_delta;
-        state.borrowers[pos].1 = self.held;
+        if let Some(pos) = pos {
+            state.borrowers[pos].1 = self.held;
+        } else {
+            state.borrowers.push_back((self.id, self.held));
+        }
         if is_head && state.head_starved {
             state.head_starved = false;
             self.budget.changed.send_replace(());

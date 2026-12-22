@@ -235,6 +235,24 @@ fn metainfo_original_identity_and_invalid_shapes() {
 }
 
 #[test]
+fn owned_file_list_preserves_duplicate_keys_and_global_budgets() {
+    use spill::protocol::metainfo::{Metainfo, OwnedMetainfo};
+    let wire = b"d4:infod5:filesle5:filesld6:lengthi0e4:pathl1:aeed6:lengthi0e4:pathl1:beee4:name1:x12:piece lengthi1e6:pieces0:ee";
+    let owned = OwnedMetainfo::parse(wire, Limits::default()).unwrap();
+    assert_eq!(owned.layout().files().len(), 2);
+    for max_nodes in 1..=25 {
+        let limits = Limits {
+            max_nodes,
+            ..Default::default()
+        };
+        assert_eq!(
+            OwnedMetainfo::parse(wire, limits).err(),
+            Metainfo::parse(wire, limits).err()
+        );
+    }
+}
+
+#[test]
 fn magnet_decoding_and_limits() {
     use spill::protocol::magnet::{Limits, Magnet};
     let uri = "magnet:?xt=urn:btih:000102030405060708090a0b0c0d0e0f10111213&dn=a+b%00%ff&tr=udp%3A%2F%2Fx%3A80";

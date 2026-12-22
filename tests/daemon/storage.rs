@@ -335,7 +335,20 @@ async fn failed_add_does_not_claim_foreign_partial_files() {
     let mut daemon = Daemon::start(&root.0, DaemonConfig::default()).await;
     let foreign = root.0.join("downloads/test/a.part");
     std::fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+    let directory = std::fs::File::open(foreign.parent().unwrap()).unwrap();
+    rustix::fs::flock(
+        &directory,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    )
+    .unwrap();
+    let blocked = daemon.add(&bytes, None).await;
+    daemon.failed(&blocked).await;
     std::fs::write(&foreign, b"unrelated").unwrap();
+    drop(directory);
+    daemon
+        .call(json!({"op":"remove","id":blocked,"delete_payload":true}))
+        .await;
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"unrelated");
     let id = daemon.add(&bytes, None).await;
     let row = daemon.failed(&id).await;
     assert!(
@@ -451,6 +464,67 @@ async fn adopt_partial_reuses_verified_files_repairs_truncated_and_fetches_missi
         assert!(requests.iter().any(|(path, _, _)| path == "/test/b"));
         assert!(requests.iter().any(|(path, _, _)| path == "/test/c"));
     }
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn large_partial_reopens_files_across_download_verification_and_restart() {
+    use base64::{Engine, prelude::BASE64_STANDARD};
+    let root = Temp::new();
+    let output = root.0.join("downloads");
+    let dir = output.join("test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let names: Vec<_> = (0..545).map(|i| format!("file-{i}")).collect();
+    let mut files: Vec<_> = names
+        .iter()
+        .map(|name| (name.as_str(), &b"data"[..], false))
+        .collect();
+    files.extend([
+        ("empty", &b""[..], false),
+        ("truncate", &b""[..], false),
+        ("partial", &b""[..], false),
+    ]);
+    std::fs::write(dir.join("truncate"), b"old").unwrap();
+    std::fs::write(dir.join("partial.part"), b"").unwrap();
+    for name in &names[1..544] {
+        std::fs::write(dir.join(name), b"data").unwrap();
+    }
+    let source = WebSeed::files(
+        &[("/test/file-0", b"data"), ("/test/file-544", b"data")],
+        false,
+    )
+    .await;
+    let bytes = multifile_metainfo(&source.url, &files);
+    let mut daemon = Daemon::start(&root.0, DaemonConfig::default()).await;
+    let add = json!({
+        "op":"add", "metainfo":BASE64_STANDARD.encode(&bytes),
+        "output_dir":output, "adopt_partial":true
+    });
+    let shared = std::fs::File::open(&dir).unwrap();
+    rustix::fs::flock(&shared, rustix::fs::FlockOperation::NonBlockingLockShared).unwrap();
+    let blocked = daemon.call(add.clone()).await;
+    daemon.failed(blocked["id"].as_str().unwrap()).await;
+    drop(shared);
+    let removed = daemon
+        .call(json!({"op":"remove","id":blocked["id"],"delete_payload":true}))
+        .await;
+    assert_eq!(removed["deleted_payload"], false);
+    let row = daemon.call(add).await;
+    let id = row["id"].as_str().unwrap();
+    daemon.state(id, "seeding").await;
+    daemon.stop().await;
+    let meta = spill::engine::parse_owned(&bytes).unwrap();
+    spill::engine::provisioning::verify(&output, &meta).unwrap();
+    std::fs::remove_file(dir.join("empty")).unwrap();
+    assert!(spill::engine::provisioning::verify(&output, &meta).is_err());
+    let mut daemon = Daemon::start_config(&root.0).await;
+    daemon.state(id, "seeding").await;
+    assert_eq!(std::fs::metadata(dir.join("empty")).unwrap().len(), 0);
+    assert_eq!(source.requests.lock().unwrap().len(), 2);
+    daemon
+        .call(json!({"op":"remove","id":id,"delete_payload":true}))
+        .await;
+    assert!(!dir.exists());
     daemon.stop().await;
 }
 

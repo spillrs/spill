@@ -52,6 +52,7 @@ pub(in crate::engine) enum Recovery {
 // metainfo's admitted piece size determine each job's allocation.
 const MAX_BUFFERED_HASH_BYTES: usize = 4 * 1024 * 1024;
 pub(in crate::engine) const RECHECK_CONCURRENCY: usize = 4;
+const MAX_SYNC_JOBS: usize = 16;
 pub(in crate::engine) const UPLOAD_READ_CONCURRENCY: usize = 128;
 
 enum ReadResult {
@@ -104,6 +105,7 @@ struct Jobs {
     seed_storage: Option<JoinHandle<io::Result<FileStorage>>>,
     layers: Option<JoinHandle<io::Result<Option<OwnedMetainfo>>>>,
     recovery: JoinSet<(u32, io::Result<Option<bool>>)>,
+    syncs: JoinSet<io::Result<()>>,
     hashes: JoinSet<io::Result<(u32, bool)>>,
     reads: JoinSet<ReadResult>,
 }
@@ -114,6 +116,9 @@ impl Jobs {
         result = result.and(crate::engine::join_blocking(&mut self.changed).await);
         result = result.and(crate::engine::join_blocking(&mut self.seed_storage).await);
         result = result.and(crate::engine::join_blocking(&mut self.layers).await);
+        while let Some(job) = self.syncs.join_next().await {
+            result = result.and(job.map_err(io::Error::other).and_then(|r| r));
+        }
         while let Some(job) = self.recovery.join_next().await {
             result = result.and(job.map_err(io::Error::other).and_then(
                 |(_, passed)| match passed {
@@ -229,14 +234,14 @@ impl Writer {
                             .resolved
                             .expect("writer metadata acknowledgement")
                             .into();
-                let Some((mut verified, mut dirty)) = recover(
+                let Some(mut progress) = recover(
                     &storage, &meta, recovery, (&canceled, cancel_rx.clone()), &rechecks, &mut jobs, &observed,
                 ).await? else {
                     // Do not checkpoint a partial scan: unchecked candidates must
                     // remain subject to the previous fingerprint on the next run.
                     return Ok(());
                 };
-                let mut files = FileProgress::new(&meta, &verified);
+                let mut files = FileProgress::new(&meta, &progress.verified);
                 if !storage.is_read_only() {
                     let complete = files.complete();
                     if !complete.is_empty() {
@@ -260,7 +265,7 @@ impl Writer {
                 }
                 if storage.is_read_only()
                     && storage.has_seed_pool()
-                    && verified.iter().map(|b| b.count_ones()).sum::<u32>() == meta.layout().piece_count()
+                    && progress.verified.iter().map(|b| b.count_ones()).sum::<u32>() == meta.layout().piece_count()
                 {
                     let mut seed = Arc::into_inner(storage).expect("recovery jobs joined");
                     operation(&observed, "seed_file_pool");
@@ -269,17 +274,17 @@ impl Writer {
                         Ok(seed)
                     }).await?);
                 }
-                let Jobs { inline, fingerprint, hashes, reads, layers, seed_storage, .. } = &mut *jobs;
+                let Jobs { inline, fingerprint, hashes, reads, layers, seed_storage, syncs, .. } = &mut *jobs;
                 let mut live = live::Live::new(&meta);
                 let mut pool_pending = false;
-                let _ = ready_tx.send(Ok(verified.clone()));
+                let _ = ready_tx.send(Ok(progress.verified.clone()));
                 let mut save_due: Option<tokio::time::Instant> = None;
                 let mut closing = false;
                 let mut pending_hash = None;
                 let mut pending_read = None;
                 let mut pending_command = None;
                 loop {
-                    if dirty {
+                    if progress.dirty {
                         save_due.get_or_insert_with(|| {
                             tokio::time::Instant::now() + crate::engine::profile::RESUME_INTERVAL
                         });
@@ -321,8 +326,8 @@ impl Writer {
                                 operation(&observed, "metadata_checkpoint");
                                 crate::engine::run_blocking(inline, move || callback(published)).await?;
                                 meta = complete;
-                                save(&storage, &meta, &verified, &checkpoint, fingerprint, inline, &observed).await?;
-                                dirty = false;
+                                save(&storage, &meta, &progress, &checkpoint, fingerprint, inline, &observed).await?;
+                                progress.dirty = false;
                             }
                             continue;
                         },
@@ -336,8 +341,8 @@ impl Writer {
                         _ = async {
                             tokio::time::sleep_until(save_due.expect("dirty save deadline")).await
                         }, if save_due.is_some() => {
-                            save(&storage, &meta, &verified, &checkpoint, fingerprint, inline, &observed).await?;
-                            dirty = false;
+                            save(&storage, &meta, &progress, &checkpoint, fingerprint, inline, &observed).await?;
+                            progress.dirty = false;
                             save_due = None;
                             continue;
                         }
@@ -379,6 +384,7 @@ impl Writer {
                             let writes = blocks.iter().map(|(index, offset, _, bytes)| (*index, *offset, bytes.clone())).collect();
                             let destination = storage.clone();
                             crate::engine::run_blocking(inline, move || destination.write_batch(writes)).await?;
+                            progress.synced = false;
                             // Retain only successfully written blocks; Hash is a
                             // FIFO barrier behind all writes of this attempt.
                             let mut written = Vec::with_capacity(blocks.len());
@@ -386,7 +392,7 @@ impl Writer {
                                 written.push(index);
                                 live.record(&meta, index, offset, &epoch, bytes);
                             }
-                            dirty = true;
+                            progress.dirty = true;
                             Some(Output::Written(written))
                         }
                         Command::Hash(index, epoch) if hashes.len() == 2 => {
@@ -429,14 +435,17 @@ impl Writer {
                         }
                         Command::Hashed(index, passed) => {
                             live.complete(index);
-                            if passed && !has(&verified, index) {
-                                set(&mut verified, index);
-                                for file in files.changed(&meta, index) {
+                            if passed && !has(&progress.verified, index) {
+                                set(&mut progress.verified, index);
+                                let complete = files.changed(&meta, index);
+                                if !complete.is_empty() {
                                     let storage = storage.clone();
-                                    crate::engine::run_blocking(inline, move || storage.finish_file(file)).await?;
+                                    crate::engine::run_blocking(inline, move || {
+                                        complete.into_iter().try_for_each(|file| storage.finish_file(file))
+                                    }).await?;
                                 }
                             }
-                            dirty = true;
+                            progress.dirty = true;
                             Some(Output::Hashed { index, verified: passed })
                         }
                         command @ (Command::Read(..) | Command::Leaves(..)) if reads.len() == MAX_UPLOAD_READS => {
@@ -446,7 +455,7 @@ impl Writer {
                         Command::Read(index, offset, length) => {
                             if meta.layout().piece_range(index).is_some_and(|r| {
                                 length != 0 && u64::from(offset) + u64::from(length) <= r.end - r.start
-                            }) && has(&verified, index) {
+                            }) && has(&progress.verified, index) {
                                 let storage = storage.clone();
                                 let upload_reads = upload_reads.clone();
                                 reads.spawn(async move {
@@ -478,7 +487,7 @@ impl Writer {
                             Some(Output::Read { index, offset, length, block: Some(block) })
                         }
                         Command::Leaves(id, request, piece) => {
-                            assert!(has(&verified, piece), "verified leaf read");
+                            assert!(has(&progress.verified, piece), "verified leaf read");
                             let source = storage.clone();
                             let metainfo = meta.clone();
                             let upload_reads = upload_reads.clone();
@@ -526,15 +535,16 @@ impl Writer {
                             // The core sends this once at wanted completion, after
                             // all required write/hash results. Publish completion
                             // only after payload data is durable and resume is saved.
-                            let destination = storage.clone();
-                            crate::engine::run_blocking(inline, move || destination.sync_data()).await?;
-                            save(&storage, &meta, &verified, &checkpoint, fingerprint, inline, &observed).await?;
-                            dirty = false;
-                            start_layers(&storage, &meta, &verified, layers, &rechecks, &canceled, &cancel_rx);
-                            if storage.has_seed_pool()
-                                && verified.iter().map(|b| b.count_ones()).sum::<u32>()
-                                    == meta.layout().piece_count()
-                            {
+                            let complete = progress.verified.iter().map(|b| b.count_ones()).sum::<u32>()
+                                == meta.layout().piece_count();
+                            if !storage.is_read_only() && !progress.synced {
+                                sync_payload(&storage, &meta, syncs, &rechecks).await?;
+                                progress.synced = complete;
+                            }
+                            save(&storage, &meta, &progress, &checkpoint, fingerprint, inline, &observed).await?;
+                            progress.dirty = false;
+                            start_layers(&storage, &meta, &progress.verified, layers, &rechecks, &canceled, &cancel_rx);
+                            if storage.has_seed_pool() && complete {
                                 pool_pending = true;
                             }
                             Some(Output::Flushed)
@@ -545,7 +555,7 @@ impl Writer {
                         let _ = results.send(output).await;
                     }
                 }
-                save(&storage, &meta, &verified, &checkpoint, fingerprint, inline, &observed).await?;
+                save(&storage, &meta, &progress, &checkpoint, fingerprint, inline, &observed).await?;
                 Ok(())
             }
             .await,
@@ -879,10 +889,41 @@ fn rebuild_layers_from_roots(
         .map_err(|error| AdmissionError::Metainfo(error).into())
 }
 
+struct LocalProgress {
+    verified: Vec<u8>,
+    dirty: bool,
+    synced: bool,
+}
+
+async fn sync_payload(
+    storage: &Arc<FileStorage>,
+    meta: &OwnedMetainfo,
+    jobs: &mut JoinSet<io::Result<()>>,
+    rechecks: &Semaphore,
+) -> io::Result<()> {
+    // Let the filesystem coalesce flushes. Limit parallel barriers across
+    // torrents with the same session budget as recovery scans.
+    let count = meta.layout().files().len();
+    let batch = count.div_ceil(MAX_SYNC_JOBS).max(512);
+    let _permit = if count > batch {
+        Some(rechecks.acquire().await.map_err(io::Error::other)?)
+    } else {
+        None
+    };
+    for start in (0..count).step_by(batch) {
+        let destination = storage.clone();
+        jobs.spawn_blocking(move || destination.sync_data(start..(start + batch).min(count)));
+    }
+    while let Some(job) = jobs.join_next().await {
+        job.map_err(io::Error::other)??;
+    }
+    Ok(())
+}
+
 async fn save(
     storage: &Arc<FileStorage>,
     meta: &OwnedMetainfo,
-    verified: &[u8],
+    progress: &LocalProgress,
     checkpoint: &Arc<dyn Fn(Vec<u8>) -> io::Result<()> + Send + Sync>,
     job: &mut Option<JoinHandle<io::Result<Vec<u8>>>>,
     callback: &mut Option<JoinHandle<io::Result<()>>>,
@@ -891,7 +932,8 @@ async fn save(
     operation(observation, "fingerprint");
     let storage = storage.clone();
     let fingerprint = crate::engine::run_blocking(job, move || storage.fingerprint()).await?;
-    let resume = resume::encode(meta, verified, &fingerprint)?;
+    let resume =
+        resume::encode_checkpoint(meta, &progress.verified, &fingerprint, progress.synced)?;
     let checkpoint = checkpoint.clone();
     operation(observation, "checkpoint");
     crate::engine::run_blocking(callback, move || checkpoint(resume)).await?;
@@ -906,7 +948,7 @@ async fn recover(
     rechecks: &Arc<Semaphore>,
     jobs: &mut Jobs,
     observation: &StdMutex<StorageStatus>,
-) -> io::Result<Option<(Vec<u8>, bool)>> {
+) -> io::Result<Option<LocalProgress>> {
     let Jobs {
         changed: changed_job,
         recovery: jobs,
@@ -917,16 +959,16 @@ async fn recover(
     }
     let count = meta.layout().piece_count();
     let empty = || vec![0; count.div_ceil(8) as usize];
-    let full_scan = || (empty(), (0..count).collect());
-    let (mut verified, candidates) = match recovery {
-        Recovery::Resume(blob) => match resume::decode(meta, &blob) {
-            Ok(saved) => {
+    let full_scan = || (empty(), (0..count).collect(), false);
+    let (mut verified, candidates, synced) = match recovery {
+        Recovery::Resume(blob) => match resume::decode_checkpoint(meta, &blob) {
+            Ok((saved, synced)) => {
                 let storage = storage.clone();
                 let changed = crate::engine::run_blocking(changed_job, move || {
                     storage.changed_since(&saved.fingerprint)
                 })
                 .await?;
-                (saved.verified, changed)
+                (saved.verified, changed, synced)
             }
             Err(error) => {
                 tracing::debug!(%error, "resume_rejected");
@@ -934,7 +976,7 @@ async fn recover(
             }
         },
         Recovery::Full => full_scan(),
-        Recovery::Scan(indices) => (empty(), indices),
+        Recovery::Scan(indices) => (empty(), indices, false),
     };
     for &index in &candidates {
         clear(&mut verified, index);
@@ -1012,7 +1054,11 @@ async fn recover(
         trusted_pieces = trusted,
         "storage_recovered"
     );
-    Ok(Some((verified, !candidates.is_empty())))
+    Ok(Some(LocalProgress {
+        verified,
+        dirty: !candidates.is_empty(),
+        synced: synced && trusted == count,
+    }))
 }
 fn fold_piece(
     storage: &FileStorage,

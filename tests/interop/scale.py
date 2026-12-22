@@ -5,6 +5,7 @@ import base64
 import hashlib
 import http.server
 import json
+import os
 import pathlib
 import sqlite3
 import socket
@@ -29,15 +30,19 @@ def main():
     parser.add_argument("--artifacts", type=pathlib.Path, help="fresh directory; otherwise beneath target/interop/")
     parser.add_argument("--allow-tmpfs", action="store_true")
     parser.add_argument("--keep", action="store_true", help="retain payloads and catalog entries after success")
-    parser.add_argument("--files", type=int, default=60_001, help="many-files count, including one nonempty file (1..100000)")
+    parser.add_argument("--files", type=int, default=60_001, help="many-files total count (1..2000000)")
+    parser.add_argument("--directories", type=int, default=1, help="many-files payload directories (1 keeps the flat layout)")
+    parser.add_argument("--nonempty", type=int, default=1, help="many-files payloads of 256 KiB each")
     parser.add_argument("--soak-seconds", type=float, default=60, help="completed multi-torrent soak duration")
     parser.add_argument("--timeout", type=float, default=300, help="seconds per completion/restart stage")
     parser.add_argument("--piece-length", type=int, default=len(CHUNK), help="piece bytes for multi-torrent (multiple of 256 KiB, up to 16 MiB)")
     parser.add_argument("--dead-udp-tracker", action="store_true", help="include a local UDP tracker that receives requests but never replies")
     parser.set_defaults(host="127.0.0.1")
     args = parser.parse_args()
-    if not 1 <= args.files <= 100_000 or args.soak_seconds < 0 or args.timeout <= 0:
+    if not 1 <= args.nonempty <= args.files <= 2_000_000 or args.soak_seconds < 0 or args.timeout <= 0:
         parser.error("invalid file count, soak duration or timeout")
+    if not 1 <= args.directories <= args.files or (args.scenario != "many-files" and args.directories != 1):
+        parser.error("--directories requires many-files and cannot exceed --files")
     if args.release:
         subprocess.run(["cargo", "build", "--release", "--locked"], check=True)
         args.daemon = pathlib.Path("target/release/spill")
@@ -59,8 +64,13 @@ def main():
         parser.error("piece length must divide the 16 MiB fixtures")
     if not multi and args.piece_length != len(CHUNK):
         parser.error("--piece-length is only supported by multi-torrent")
+
+    def directory(index):
+        return "" if args.directories == 1 else f"dir-{index * args.directories // args.files:05}/"
+
+    empty = args.files - args.nonempty
     sizes = ({"large.bin": 256 * 1024**2} | {f"payload-{i:02}.bin": 16 * 1024**2 for i in range(32)}
-             if multi else {"many-files/payload.bin": len(CHUNK)})
+             if multi else {f"many-files/{directory(empty + i)}payload-{i}.bin": len(CHUNK) for i in range(args.nonempty)})
     downloads, seeds = (4, 33) if multi else (1, 1)
     limit = 4 * 1024**2 if multi else 0
     result = {
@@ -70,13 +80,15 @@ def main():
         "runner_sha256": sha256_file(pathlib.Path(__file__)),
         "daemon_sha256": sha256_file(args.daemon.resolve()),
         "filesystem": filesystem, "artifacts": str(root),
-        "torrents": len(sizes), "files": len(sizes) if multi else args.files,
+        "torrents": len(sizes) if multi else 1, "files": len(sizes) if multi else args.files,
         "bytes": sum(sizes.values()), "active_downloads": downloads, "active_seeds": seeds,
         "download_limit_per_torrent": limit,
         "piece_length": args.piece_length, "dead_udp_tracker": args.dead_udp_tracker,
         "completed_soak_seconds": args.soak_seconds if multi else 0,
         "samples": [],
     }
+    if not multi:
+        result["directories"] = args.directories
     requests = 0
     request_lock = threading.Lock()
     udp_sources = set()
@@ -170,7 +182,7 @@ def main():
         deadline, last_report = time.monotonic() + args.timeout, 0
         while time.monotonic() < deadline:
             rows = sample(stage)
-            if len(rows) == len(sizes) and all(row["state"] == "seeding" and row["transfer"]["ready"] for row in rows):
+            if len(rows) == result["torrents"] and all(row["state"] == "seeding" and row["transfer"]["ready"] for row in rows):
                 assert all(row["verified_bytes"] == row["total_bytes"] for row in rows)
                 return
             if time.monotonic() - last_report >= 10:
@@ -205,14 +217,26 @@ def main():
                         b"pieces": piece_hash * (size // args.piece_length)}
                 documents.append((name, {b"info": info, b"url-list": f"http://127.0.0.1:{server.server_port}/{name}".encode()}))
         else:
-            entries = [{b"path": [f"empty-{i:05}".encode()], b"length": 0} for i in range(args.files - 1)]
-            entries.append({b"path": [b"payload.bin"], b"length": len(CHUNK)})
-            info = {b"name": b"many-files", b"files": entries, b"piece length": len(CHUNK), b"pieces": piece_hash}
+            entries = [{b"path": name.encode().split(b"/")[1:], b"length": size} for name, size in sizes.items()]
+            info = {b"name": b"many-files", b"files": entries, b"piece length": len(CHUNK), b"pieces": piece_hash * args.nonempty}
             documents = [("many-files", {b"info": info, b"url-list": f"http://127.0.0.1:{server.server_port}/".encode()})]
         for name, document in documents:
             if blackhole:
                 document[b"announce"] = f"udp://127.0.0.1:{blackhole.getsockname()[1]}/announce".encode()
             meta = bencode(document)
+            if not multi:
+                # Insert empty files without keeping millions of Python dictionaries alive.
+                start = meta.index(b"5:filesl") + len(b"5:filesl")
+                data = bytearray(meta[:start])
+                for i in range(empty):
+                    path = f"empty-{i:05}".encode()
+                    folder = directory(i).rstrip("/").encode()
+                    data.extend(b"d6:lengthi0e4:pathl")
+                    if folder:
+                        data.extend(b"%d:%s" % (len(folder), folder))
+                    data.extend(b"%d:%see" % (len(path), path))
+                data.extend(meta[start:])
+                meta = data
             (root / f"{name}.torrent").write_bytes(meta)
             ids.append(control(socket_path, "add", metainfo=base64.b64encode(meta).decode("ascii"))["id"])
         all_seeding("download")
@@ -224,9 +248,14 @@ def main():
             assert sha256_file(root / "downloads" / name) == expected.hexdigest(), name
         result["all_sha256_match"] = True
         if not multi:
-            entries = list((root / "downloads/many-files").iterdir())
-            assert len(entries) == args.files
-            assert all(path.stat().st_size == 0 for path in entries if path.name != "payload.bin")
+            count = 0
+            for i in range(args.directories):
+                folder = "" if args.directories == 1 else f"dir-{i:05}/"
+                with os.scandir(root / "downloads/many-files" / folder) as entries:
+                    for entry in entries:
+                        assert entry.stat().st_size == sizes.get(f"many-files/{folder}{entry.name}", 0)
+                        count += 1
+            assert count == args.files
             result["checkpoint"] = checkpoint(ids[0])
         before_requests = requests
         soak_started = time.monotonic()
@@ -237,7 +266,7 @@ def main():
         if blackhole:
             with request_lock:
                 assert len(udp_sources) == 1, "UDP announces must share the session socket"
-                assert len(udp_transactions) >= len(sizes), "UDP announces did not run independently"
+                assert len(udp_transactions) >= result["torrents"], "UDP announces did not run independently"
                 result["dead_udp_tracker_sources_before_restart"] = len(udp_sources)
                 result["dead_udp_tracker_transactions_before_restart"] = len(udp_transactions)
         if not multi:
@@ -260,7 +289,7 @@ def main():
             result["restart_checkpoint"] = checkpoint(ids[0])
         if not args.keep:
             for torrent_id in ids:
-                control(socket_path, "remove", id=torrent_id, delete_payload=True)
+                control(socket_path, "remove", id=torrent_id, delete_payload=True, timeout=args.timeout)
             assert control(socket_path, "list")["torrents"] == []
             assert list((root / "downloads").iterdir()) == []
             result["payload_and_catalog_cleanup"] = True

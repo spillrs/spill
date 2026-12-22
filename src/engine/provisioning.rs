@@ -5,7 +5,7 @@ use crate::protocol::metainfo::{FileKind, OwnedMetainfo};
 use rustix::fs::{
     AtFlags, FileType, FlockOperation, Mode, OFlags, flock, openat, statat, unlinkat,
 };
-use std::{ffi::OsStr, fs::File, io};
+use std::{ffi::OsStr, fs::File, io, sync::Arc};
 
 mod verify;
 use verify::{check_canceled, verify_content_cancellable};
@@ -22,7 +22,9 @@ use paths::PayloadPaths;
 
 /// Planned final paths of data files before a destination is provisioned.
 pub fn planned_paths(meta: &OwnedMetainfo) -> io::Result<Vec<String>> {
-    Ok(DestinationBinding::new(meta, false)?.paths)
+    Ok(Arc::unwrap_or_clone(
+        PayloadPaths::new(meta)?.binding(meta, false).paths,
+    ))
 }
 
 /// Opaque provisioned payload authority, consumed by torrent admission.
@@ -41,28 +43,25 @@ pub struct DestinationBinding {
     read_only: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     adopt_partial: bool,
-    paths: Vec<String>,
+    paths: Arc<Vec<String>>,
 }
-impl DestinationBinding {
-    pub(in crate::engine) fn new(meta: &OwnedMetainfo, read_only: bool) -> io::Result<Self> {
-        let all = PayloadPaths::new(meta)?;
-        Ok(Self {
+impl PayloadPaths {
+    fn binding(&self, meta: &OwnedMetainfo, read_only: bool) -> DestinationBinding {
+        DestinationBinding {
             read_only,
             adopt_partial: false,
-            paths: all
+            paths: self
                 .paths
-                .into_iter()
+                .iter()
                 .zip(meta.layout().files())
                 .filter(|(_, entry)| entry.kind() == FileKind::Data)
-                .map(|(path, _)| String::from_utf8(path).expect("normalized payload path"))
-                .collect(),
-        })
+                .map(|(path, _)| String::from_utf8(path.clone()).expect("normalized payload path"))
+                .collect::<Vec<_>>()
+                .into(),
+        }
     }
-    pub(in crate::engine) fn new_adopt_partial(meta: &OwnedMetainfo) -> io::Result<Self> {
-        let mut binding = Self::new(meta, false)?;
-        binding.adopt_partial = true;
-        Ok(binding)
-    }
+}
+impl DestinationBinding {
     pub fn is_read_only(&self) -> bool {
         self.read_only
     }
@@ -96,7 +95,7 @@ fn open_file_mode(
     name: impl AsRef<OsStr>,
     create: bool,
     mode: Mode,
-) -> io::Result<File> {
+) -> io::Result<(File, std::fs::Metadata)> {
     let name = name.as_ref();
     if !create {
         let stat = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
@@ -112,10 +111,12 @@ fn open_file_mode(
         flags
     };
     let file: File = openat(directory, name, flags, mode)?.into();
-    if !file.metadata()?.is_file() {
+    lock(&file)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Err(invalid("destination requires regular files"));
     }
-    Ok(file)
+    Ok((file, meta))
 }
 fn remove_file(directory: &File, name: impl AsRef<OsStr>) -> io::Result<()> {
     match unlinkat(directory, name.as_ref(), AtFlags::empty()) {

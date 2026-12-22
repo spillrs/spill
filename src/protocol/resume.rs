@@ -6,8 +6,11 @@ use sha2::Sha256;
 use std::io;
 
 const MAGIC: &[u8; 8] = b"SPILLR01";
+// A shutdown checkpoint can contain every piece before the completion barrier.
+// Only this checksummed tag attests that the file backend finished syncing.
+const SYNCED: &[u8; 8] = b"SPILLS01";
 /// The file backend records 40 bytes per data file, excluding virtual padding.
-pub const MAX_FILES: usize = 100_000;
+pub const MAX_FILES: usize = 2_000_000;
 const MAX_FINGERPRINT: usize = 40 * MAX_FILES;
 /// Last checkpoint's display-only counts; fingerprint validation is still required
 /// before trusting any piece for download or upload admission.
@@ -42,11 +45,19 @@ pub struct Resume {
     pub fingerprint: Vec<u8>,
 }
 pub fn encode(meta: &OwnedMetainfo, verified: &[u8], fingerprint: &[u8]) -> io::Result<Vec<u8>> {
+    encode_checkpoint(meta, verified, fingerprint, false)
+}
+pub(crate) fn encode_checkpoint(
+    meta: &OwnedMetainfo,
+    verified: &[u8],
+    fingerprint: &[u8],
+    synced: bool,
+) -> io::Result<Vec<u8>> {
     if fingerprint.len() > MAX_FINGERPRINT || !valid_bits(meta, verified) {
         return Err(invalid());
     }
     let mut out = Vec::with_capacity(68 + verified.len() + fingerprint.len());
-    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(if synced { SYNCED } else { MAGIC });
     out.extend_from_slice(&binding(meta));
     out.extend_from_slice(&meta.layout().piece_count().to_le_bytes());
     out.extend_from_slice(&(fingerprint.len() as u32).to_le_bytes());
@@ -57,9 +68,13 @@ pub fn encode(meta: &OwnedMetainfo, verified: &[u8], fingerprint: &[u8]) -> io::
     Ok(out)
 }
 pub fn decode(meta: &OwnedMetainfo, bytes: &[u8]) -> io::Result<Resume> {
+    decode_checkpoint(meta, bytes).map(|(resume, _)| resume)
+}
+pub(crate) fn decode_checkpoint(meta: &OwnedMetainfo, bytes: &[u8]) -> io::Result<(Resume, bool)> {
     let bits = meta.layout().piece_count().div_ceil(8) as usize;
+    let synced = bytes.starts_with(SYNCED);
     if bytes.len() < 68 + bits
-        || &bytes[..8] != MAGIC
+        || (!synced && &bytes[..8] != MAGIC)
         || bytes[8..40] != binding(meta)
         || u32::from_le_bytes(bytes[40..44].try_into().expect("header"))
             != meta.layout().piece_count()
@@ -74,10 +89,13 @@ pub fn decode(meta: &OwnedMetainfo, bytes: &[u8]) -> io::Result<Resume> {
     {
         return Err(invalid());
     }
-    Ok(Resume {
-        verified: bytes[48..48 + bits].to_vec(),
-        fingerprint: bytes[48 + bits..bytes.len() - 20].to_vec(),
-    })
+    Ok((
+        Resume {
+            verified: bytes[48..48 + bits].to_vec(),
+            fingerprint: bytes[48 + bits..bytes.len() - 20].to_vec(),
+        },
+        synced,
+    ))
 }
 fn binding(meta: &OwnedMetainfo) -> [u8; 32] {
     let mut hash = Sha256::new();

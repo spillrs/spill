@@ -266,7 +266,7 @@ async fn load_source(source: &str, allow_local_network: bool) -> io::Result<Down
         if bytes.len() > spill::engine::profile::MAX_META {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "metainfo exceeds 16 MiB",
+                "metainfo exceeds 512 MiB",
             ));
         }
         bytes

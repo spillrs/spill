@@ -188,7 +188,7 @@ users; logs may contain sensitive operational details.
 
 ### `POST /api/upload`
 
-Upload a `.torrent` file as the raw request body (at most 16 MiB). Optional
+Upload a `.torrent` file as the raw request body (at most 512 MiB). Optional
 query parameters are `output_dir` (URL-encoded path), `remote=true` (store
 pieces in configured `[remote_storage]`, incompatible with `output_dir` and
 `adopt_partial`), `adopt_partial=true`, `paused=true`, and `settings` (a

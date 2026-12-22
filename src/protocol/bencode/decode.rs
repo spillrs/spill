@@ -4,7 +4,17 @@ use super::{Error, ErrorKind, Limits, Node, Value};
 
 /// Decode exactly one value. Trailing bytes are an error.
 pub fn decode(input: &[u8], limits: Limits) -> Result<Node<'_>, Error> {
-    let (node, consumed) = decode_prefix(input, limits)?;
+    decode_deferred(input, limits, &[])
+}
+
+/// Validate the entire document but leave the list at this dictionary path
+/// unexpanded. Its original span is available for decoding one entry at a time.
+pub(crate) fn decode_deferred<'a>(
+    input: &'a [u8],
+    limits: Limits,
+    path: &[&[u8]],
+) -> Result<Node<'a>, Error> {
+    let (node, consumed) = parse(input, limits, path)?;
     if consumed != input.len() {
         return Err(Error::new(consumed, ErrorKind::TrailingBytes));
     }
@@ -16,6 +26,10 @@ pub fn decode(input: &[u8], limits: Limits) -> Result<Node<'_>, Error> {
 /// Useful for a bencoded metadata header followed by opaque payload bytes. The
 /// input budget applies to the entire supplied slice, including trailing data.
 pub fn decode_prefix(input: &[u8], limits: Limits) -> Result<(Node<'_>, usize), Error> {
+    parse(input, limits, &[])
+}
+
+fn parse<'a>(input: &'a [u8], limits: Limits, path: &[&[u8]]) -> Result<(Node<'a>, usize), Error> {
     let limits = limits.validate()?;
     if input.len() > limits.max_input_len {
         return Err(Error::new(0, ErrorKind::InputLimit));
@@ -26,7 +40,7 @@ pub fn decode_prefix(input: &[u8], limits: Limits) -> Result<(Node<'_>, usize), 
         position: 0,
         nodes: 0,
     };
-    let node = parser.value(0)?;
+    let node = parser.value(0, path, true)?;
     Ok((node, parser.position))
 }
 
@@ -57,7 +71,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn value(&mut self, depth: usize) -> Result<Node<'a>, Error> {
+    fn value(&mut self, depth: usize, path: &[&[u8]], retain: bool) -> Result<Node<'a>, Error> {
         self.count_node()?;
         let start = self.position;
         let value = match self.peek()? {
@@ -70,7 +84,10 @@ impl<'a> Parser<'a> {
                 self.position += 1;
                 let mut entries = Vec::new();
                 while self.peek()? != b'e' {
-                    entries.push(self.value(depth + 1)?);
+                    let entry = self.value(depth + 1, &[], retain)?;
+                    if retain {
+                        entries.push(entry);
+                    }
                 }
                 self.position += 1;
                 Value::List(entries)
@@ -84,8 +101,12 @@ impl<'a> Parser<'a> {
                         return Err(self.error(ErrorKind::DictionaryKey));
                     }
                     let key = self.string()?;
-                    let value = self.value(depth + 1)?;
-                    entries.insert(key, value);
+                    let child = path.strip_prefix(&[key]);
+                    let expand = retain && !(child == Some(&[]) && self.peek()? == b'l');
+                    let value = self.value(depth + 1, child.unwrap_or_default(), expand)?;
+                    if retain {
+                        entries.insert(key, value);
+                    }
                 }
                 self.position += 1;
                 Value::Dictionary(entries)

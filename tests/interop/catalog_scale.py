@@ -14,7 +14,7 @@ import time
 from transmission_smoke import control, wait_for
 
 MIGRATIONS = pathlib.Path(__file__).resolve().parents[2] / "src/daemon/migrations"
-EXTENT = 1 << 20  # admitted per-torrent piece limit
+EXTENT = 1 << 21  # admitted per-torrent piece limit
 SHARD = 786432
 HEADER = """INSERT INTO remote_checkpoint VALUES (?, ?, ?)
 ON CONFLICT(torrent_id) DO UPDATE SET binding=excluded.binding, verified=excluded.verified"""

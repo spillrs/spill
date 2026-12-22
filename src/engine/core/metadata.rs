@@ -1,5 +1,6 @@
 //! BEP 9 metadata and authenticated BEP 52 piece layers.
 use super::*;
+use crate::engine::profile::MAGNET_LIMITS;
 use crate::protocol::{
     metainfo::InfoMetainfo,
     peer::{extension, hash::HashRequest, metadata},
@@ -264,7 +265,7 @@ impl Fetch {
                     match result {
                         Ok(Some(info)) if self.info.is_none() => {
                             if info.completed_size() + self.discovery_bytes
-                                > crate::engine::profile::MAX_META
+                                > MAGNET_LIMITS.max_input_len
                             {
                                 return Err(invalid_data(
                                     crate::protocol::metainfo::Error::MetadataLimit,
@@ -277,7 +278,7 @@ impl Fetch {
                             }
                             let identity = info.info_hash();
                             for peer in self.peers.values_mut() {
-                                peer.bytes.clear();
+                                peer.bytes = Vec::new();
                                 peer.requested = None;
                                 peer.deadline = now + crate::engine::profile::REQUEST_TIMEOUT;
                             }
@@ -319,7 +320,7 @@ impl Fetch {
             Input::ConnectFailed { addr, .. } => self.dialing.retain(|old| *old != addr),
             _ => {}
         }
-        let cap = (crate::engine::profile::MAX_META - 8) as u32;
+        let cap = (MAGNET_LIMITS.max_input_len - 8) as u32;
         self.peers.retain(|&id, peer| {
             if now >= peer.deadline && (self.info.is_none() || peer.hashes.is_some()) {
                 self.error = Some(
@@ -569,7 +570,7 @@ impl Peer {
         Ok(())
     }
     fn frame(&mut self, frame: &Frame, hash: TorrentIdentity) -> io::Result<Option<InfoMetainfo>> {
-        let cap = (crate::engine::profile::MAX_META - 8) as u32;
+        let cap = (MAGNET_LIMITS.max_input_len - 8) as u32;
         match frame.message() {
             Message::Extended { id: 0, payload } => {
                 self.budget.charge(frame.wire_len())?;
@@ -587,10 +588,7 @@ impl Peer {
                     if self.size.is_some_and(|old| old != size) {
                         return Err(invalid_data_text("metadata size changed"));
                     }
-                    if self.size.is_none() {
-                        self.bytes.reserve_exact(size as usize);
-                        self.size = Some(size);
-                    }
+                    self.size = Some(size);
                 }
                 if self.requested.is_some() && self.remote.id_for(b"ut_metadata").is_none() {
                     return Err(invalid_data_text("metadata disabled"));

@@ -33,6 +33,9 @@ struct Index {
     info: Range<usize>,
     name: Range<usize>,
     hashes: Range<usize>,
+    announce: Option<Range<usize>>,
+    announce_list: Option<Range<usize>>,
+    url_list: Option<Range<usize>>,
     info_hash: TorrentIdentity,
     v2_hashes: Vec<[u8; 32]>,
     layers_pending: bool,
@@ -52,11 +55,12 @@ pub struct InfoMetainfo {
 impl InfoMetainfo {
     pub fn parse(info: &[u8], limits: Limits) -> Result<Self, Error> {
         // Reject trailing values before wrapping, so they cannot become outer keys.
-        bencode::decode(info, limits).map_err(Error::Bencode)?;
+        bencode::decode_deferred(info, limits, &[b"files"]).map_err(Error::Bencode)?;
         let mut source = b"d4:info".to_vec();
         source.extend_from_slice(info);
         source.push(b'e');
-        let document = bencode::decode(&source, limits).map_err(Error::Bencode)?;
+        let document = bencode::decode_deferred(&source, limits, &[b"info", b"files"])
+            .map_err(Error::Bencode)?;
         let node = required(&document, "info")?;
         dictionary(node, "info")?;
         let parsed = if let Some(version) = node.get(b"meta version") {
@@ -68,7 +72,7 @@ impl InfoMetainfo {
             if node.get(b"file tree").is_some() {
                 return Err(Error::UnsupportedVersion);
             }
-            Metainfo::v1(document)?
+            Metainfo::v1(document, limits)?
         };
         let index = Index::new(&source, parsed);
         let info = Self {
@@ -143,7 +147,9 @@ impl OwnedMetainfo {
     /// any spare capacity in a caller's Vec. Temporary decoder metadata is freed
     /// after validation/indexing; owned-allocation work is input/node bounded.
     pub fn parse(input: &[u8], limits: Limits) -> Result<Self, Error> {
-        let parsed = Metainfo::parse(input, limits)?;
+        let document = bencode::decode_deferred(input, limits, &[b"info", b"files"])
+            .map_err(Error::Bencode)?;
+        let parsed = Metainfo::from_document(document, limits)?;
         let index = Index::new(input, parsed);
         Ok(Self {
             data: Arc::new(Data {
@@ -250,6 +256,9 @@ impl OwnedMetainfo {
         let piece_length = u64::from(self.layout().piece_length());
         let first = (file.offset() / piece_length) as usize;
         let count = file.length().div_ceil(piece_length) as usize;
+        if count == 1 {
+            return &[];
+        }
         self.data.index.trees[&file.pieces_root().expect("nonempty v2 file")].get_or_init(|| {
             let mut levels: Vec<Vec<[u8; 32]>> = Vec::new();
             let mut layer = &self.data.index.v2_hashes[first..first + count];
@@ -288,10 +297,21 @@ impl OwnedMetainfo {
             .expect("immutable validated metainfo document")
     }
 
+    // Discovery and status queries must not rebuild the entire file tree.
+    fn field(&self, range: &Option<Range<usize>>) -> Option<Node<'_>> {
+        range.as_ref().map(|range| {
+            bencode::decode(&self.data.source[range.clone()], self.data.limits)
+                .expect("validated metainfo field")
+        })
+    }
+
+    pub(crate) fn url_list(&self) -> Option<Node<'_>> {
+        self.field(&self.data.index.url_list)
+    }
+
     /// Tracker tiers from `announce-list` (BEP 12), falling back to `announce`.
     pub fn tracker_tiers(&self) -> Vec<Vec<Vec<u8>>> {
-        let document = self.decode_document();
-        if let Some(list) = document.get(b"announce-list")
+        if let Some(list) = self.field(&self.data.index.announce_list)
             && let bencode::Value::List(tiers) = list.value()
         {
             return tiers
@@ -309,8 +329,7 @@ impl OwnedMetainfo {
                 })
                 .collect();
         }
-        document
-            .get(b"announce")
+        self.field(&self.data.index.announce)
             .and_then(|url| match url.value() {
                 bencode::Value::Bytes(bytes) => Some(vec![vec![bytes.to_vec()]]),
                 _ => None,
@@ -333,6 +352,7 @@ fn encode_layers(source: &mut Vec<u8>, layers: &std::collections::BTreeMap<[u8; 
 impl Index {
     fn new(source: &[u8], parsed: Metainfo<'_>) -> Self {
         let Metainfo {
+            document,
             info_bytes,
             info_hash,
             name,
@@ -341,9 +361,20 @@ impl Index {
             v2_hashes,
             layers_pending,
             layout,
-            ..
         } = parsed;
+        let field = |key: &[u8]| {
+            document
+                .get(key)
+                .map(|node| span(source, node.raw_bytes().expect("decoded field")))
+        };
+        let announce = field(b"announce");
+        let announce_list = field(b"announce-list");
+        let url_list = field(b"url-list");
+        drop(document);
         Self {
+            announce,
+            announce_list,
+            url_list,
             info: span(source, info_bytes),
             name: span(source, name),
             hashes: span(source, piece_hashes),
@@ -353,6 +384,7 @@ impl Index {
             trees: layout
                 .files
                 .iter()
+                .filter(|file| file.length > u64::from(layout.piece_length))
                 .filter_map(|file| file.pieces_root.map(|root| (root, OnceLock::new())))
                 .collect(),
             private,

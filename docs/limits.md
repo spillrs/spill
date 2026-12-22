@@ -6,17 +6,21 @@ Torrents beyond these limits are refused when added.
 
 | Limit | Value |
 |---|---|
-| `.torrent` / metadata size | 16 MiB |
-| Pieces per torrent | 1,048,576 |
+| `.torrent` size | 512 MiB |
+| Magnet metadata size | 16 MiB |
+| Bencode nodes in metainfo (including dictionary keys) | 50,000,000 for `.torrent`, 2,000,000 for magnets |
+| Pieces per torrent | 2,097,152 |
 | Piece size | 512 MiB |
-| Data files per torrent (excluding padding) | 100,000 |
+| Data files per torrent (excluding padding) | 2,000,000 |
 
 V2 expanded piece commitments, cached proof-tree nodes above the piece layer,
-and expanded paths share a separate 16 MiB admission budget. Proof trees are
-cached per file root on first use. For one large file this allows approximately
-262,000 pieces (256K), fewer when expanded paths consume part of the budget.
+and expanded paths share a separate admission budget of 512 MiB for `.torrent`
+files or 16 MiB for magnets. Proof trees are
+cached per file root on first use. Long paths and hybrid layouts can hit the
+metadata limits before the file count limit.
 Magnet size admission includes its trackers and required piece layers and runs
-before layer acquisition.
+before layer acquisition. Up to three peers can supply metadata concurrently.
+Receive buffers grow as data arrives. Use a `.torrent` file for larger manifests.
 
 Only the first 32 web seeds of a torrent are used.
 
@@ -86,14 +90,22 @@ when the connection closes or disables PEX.
   defaults to 5% of memory clamped to `64 MiB`–`256 MiB`, configurable via
   `read_cache_bytes`) with in-flight request coalescing (note: an isolated cold
   16 KiB block read fetches up to 512 KiB from the bucket—up to 32× read
-  amplification if neighboring blocks are not requested). In-flight blocks and
-  peer buffers are additional; the reservation is not a process memory limit.
+  amplification if neighboring blocks are not requested). In-flight blocks,
+  peer buffers, metainfo and per-file paths and fingerprints are additional;
+  the reservation is not a process memory limit.
 - **Open files**: fully verified, completed seeds share a pool of up to 512 open
   payload files per session, plus one shared directory handle per distinct output
-  root. Initial verification
-  and recovery still open the payload files together, and active downloads keep
-  their files open until complete. These paths can use about 100,000 descriptors for a torrent
-  with 100,000 files. The daemon raises its soft descriptor limit at startup on
+  root. During verification, recovery and downloads, torrents with up to 512
+  data files keep those files open. Larger torrents cache up to 32 payload
+  handles per torrent and check file identity when reopening a file. At
+  completion, the writer can sync up to 16 batches concurrently. Until seeding
+  or shutdown, each torrent also holds one handle per distinct directory
+  directly containing payload files. Large writable torrents lock these
+  directories exclusively, so another torrent cannot write or remove even
+  unrelated files in the same directory. Smaller torrents share directory
+  locks and lock individual files. A layout with one file per directory
+  still needs a directory handle per file.
+  The daemon raises its soft descriptor limit at startup on
   Linux to the hard limit. On macOS it uses the smaller of the hard limit and
   `kern.maxfilesperproc`; see [Troubleshooting](troubleshooting.md#macos-file-descriptor-limit).
 - **Threads**: 2–4 async worker threads run the daemon; disk I/O and hashing
@@ -130,5 +142,3 @@ and per-run notes before drawing comparisons.
   2.1.2.0 on a controlled network; see [Scope](index.md#scope) and
   [v2 and hybrid torrents](v2.md#compatibility). Web-seed checks do not cover
   public-swarm capacity or HTTPS certificate interoperability.
-- Initial verification and writable storage can still require many open files
-  (see above).

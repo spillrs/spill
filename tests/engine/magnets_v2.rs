@@ -994,6 +994,39 @@ async fn magnet_tracker_tiers_skip_failed_tracker_on_later_announce() {
 }
 
 #[tokio::test]
+async fn oversized_magnet_metadata_is_rejected_before_requesting_pieces() {
+    use crate::v2_peer as raw;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (url, tracker) = metadata_peer::tracker(&[listener.local_addr().unwrap()]).await;
+        let meta = spill::engine::parse_owned(V2).unwrap();
+        let magnet = magnet(&meta, "v2", &url);
+        let key = magnet.info_hash().wire_key();
+        let session = session().await;
+        let handle = session
+            .inspect(magnet, Profile::default(), settings())
+            .unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        raw::accept(&mut peer, key, 96).await;
+        raw::next(&mut peer, 20).await;
+        raw::send(
+            &mut peer,
+            20,
+            b"\0d1:md11:ut_metadatai3ee13:metadata_sizei16777217ee",
+        )
+        .await;
+        while let Ok(frame) = raw::frame(&mut peer).await {
+            assert!(!frame.starts_with(&[20, 3]));
+        }
+        handle.stop().await.unwrap();
+        session.shutdown().await.unwrap();
+        tracker.abort();
+    })
+    .await
+    .expect("oversized metadata peer disconnected");
+}
+
+#[tokio::test]
 async fn corrupt_metadata_and_bad_hash_peers_do_not_poison_honest_resolution() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let meta = spill::engine::parse_owned(V2).unwrap();

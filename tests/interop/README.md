@@ -433,7 +433,9 @@ python3 tests/interop/scale.py multi-torrent --allow-network --release \
 
 # Provisioning/checkpoint workloads: default 60,001 files or the admitted limit.
 python3 tests/interop/scale.py many-files --allow-network --release
-python3 tests/interop/scale.py many-files --allow-network --release --files 100000
+python3 tests/interop/scale.py many-files --allow-network --release --files 100000 --nonempty 64 --directories 1000
+python3 tests/interop/scale.py many-files --allow-network --release --files 300000 --nonempty 64
+python3 tests/interop/scale.py many-files --allow-network --release --files 2000000 --nonempty 64
 
 # Peer-wire swarm in either transport.
 python3 tests/interop/swarm.py --allow-network --host LAN_IP --release
@@ -451,8 +453,10 @@ python3 tests/interop/transmission_smoke.py --allow-network --host LAN_IP --rele
 
 `scale.py` needs no Transmission. It uses only local HTTP range sources and
 measures storage, scheduling, catalog and control behavior, not peer-wire policy.
-`many-files` creates empty files plus one payload, checks a `40 × file_count`
-fingerprint, and recovers with sources disabled. Multi-torrent defaults are one
+`many-files` creates empty files plus `--nonempty` 256 KiB payloads (default one), checks a `40 × file_count`
+fingerprint, and recovers with sources disabled. `--directories N` spreads the
+files evenly across N payload directories to measure directory lock overhead.
+The default (1) keeps the flat layout. Multi-torrent defaults are one
 256 MiB torrent plus 32 × 16 MiB, four download slots, 4 MiB/s per torrent and a
 60-second completed soak. A silent UDP sink exercises independent tracker
 transactions while downloads and control requests continue. Use `--files`,

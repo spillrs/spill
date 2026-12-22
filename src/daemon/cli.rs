@@ -554,9 +554,18 @@ pub async fn query(path: &Path, request: &Request) -> Result<Response, Error> {
         .map_err(|e| Error::Transport(format!("{}: {e}", path.display()), None))?;
     let mut bytes = Vec::new();
     use tokio::io::AsyncReadExt;
-    let mut read = BufReader::new(stream).take(64 * 1024 * 1024);
+    let limit = match request {
+        Request::Export { .. } => crate::control::MAX_REQUEST,
+        Request::Files { .. } => 2 * spill::engine::profile::MAX_META,
+        _ => 64 * 1024 * 1024,
+    };
+    let mut read = BufReader::new(stream).take(limit as u64);
     let timeout = match request {
         Request::Publish { .. } | Request::RefreshSubscription { .. } => Duration::from_secs(120),
+        Request::Remove {
+            delete_payload: true,
+            ..
+        } => Duration::from_secs(600),
         _ => Duration::from_secs(60),
     };
     tokio::time::timeout(timeout, read.read_until(b'\n', &mut bytes))
@@ -1396,7 +1405,7 @@ fn build_add_request(
                 .map_err(|e| Error::Usage(format!("{source}: {e}")))?;
         }
         if bytes.len() > spill::engine::profile::MAX_META {
-            return Err(Error::Usage("metainfo exceeds 16 MiB".into()));
+            return Err(Error::Usage("metainfo exceeds 512 MiB".into()));
         }
         (Some(bytes), None, None)
     };

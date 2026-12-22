@@ -662,7 +662,7 @@ impl Control {
                         identity
                     }
                     (Some(_), None) => {
-                        return Err(Error::Invalid("metainfo exceeds 16 MiB".into()));
+                        return Err(Error::Invalid("metainfo exceeds 512 MiB".into()));
                     }
                     _ => unreachable!("add source validated before dispatch"),
                 };
@@ -897,7 +897,9 @@ impl Control {
                         "final_path":final_path,"padding":f.kind() == spill::protocol::metainfo::FileKind::Padding,
                         "length":f.length(),"verified_bytes":verified[index],"priority":priorities.file_priorities()[index]})
                 }).collect::<Vec<_>>();
-                Ok(json!({"id":row.id,"destination":destination,"files":files}))
+                let mut result = json!({"id":row.id,"destination":destination});
+                result["files"] = Value::Array(files);
+                Ok(result)
             }
             Request::Subscribe {
                 uri,
@@ -1183,7 +1185,7 @@ fn validate_settings(row: &Row, settings: &Settings) -> Result<(), Error> {
     }
     Ok(())
 }
-const MAX_REQUEST: usize = spill::engine::profile::MAX_META.div_ceil(3) * 4 + 4096;
+pub(crate) const MAX_REQUEST: usize = spill::engine::profile::MAX_META.div_ceil(3) * 4 + 4096;
 pub async fn unix_client(stream: tokio::net::UnixStream, control: Control) -> io::Result<()> {
     let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read);
@@ -1202,7 +1204,10 @@ pub async fn unix_client(stream: tokio::net::UnixStream, control: Control) -> io
         Response::from_result(Err(Error::Invalid("invalid or oversized request".into())))
     } else {
         match serde_json::from_slice(&bytes) {
-            Ok(request) => control.handle(request).await,
+            Ok(request) => {
+                drop(bytes);
+                control.handle(request).await
+            }
             Err(e) => Response::from_result(Err(Error::Json(e))),
         }
     };

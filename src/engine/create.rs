@@ -1,7 +1,7 @@
 //! Read-only v1, v2 and hybrid metainfo creation, independent of sessions and networking.
 
 use crate::protocol::{
-    bencode::{self, Limits, Node, Value},
+    bencode::{self, Node, Value},
     identity::TorrentIdentity,
     merkle,
     metainfo::hash::PieceAccumulator,
@@ -294,13 +294,6 @@ pub fn create(
     if let Some(source) = &options.source {
         info.insert(b"source".as_slice(), string(source.as_bytes()));
     }
-    let limits = Limits {
-        max_output_len: MAX_META,
-        max_string_len: MAX_META,
-        max_nodes: 2_000_000,
-        max_depth: 64,
-        ..Limits::default()
-    };
     let info = Node::new(Value::Dictionary(info));
     let mut document = BTreeMap::from([
         (b"info".as_slice(), info),
@@ -354,8 +347,11 @@ pub fn create(
             );
         }
     }
-    let metainfo =
-        bencode::encode(&Node::new(Value::Dictionary(document)), limits).map_err(invalid)?;
+    let metainfo = bencode::encode(
+        &Node::new(Value::Dictionary(document)),
+        super::profile::META_LIMITS,
+    )
+    .map_err(invalid)?;
     let parsed = crate::engine::profile::parse_owned(&metainfo).map_err(|error| match error {
         AdmissionError::ResourceLimit(AdmissionLimit::Pieces)
         | AdmissionError::Metainfo(crate::protocol::metainfo::Error::MetadataLimit) => {

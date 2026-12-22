@@ -131,6 +131,8 @@ pub(in crate::engine) struct PeerState {
     /// Lowest verified piece not yet announced; no per-piece HAVE queue.
     pub(in crate::engine) pending_have: Option<u32>,
     pub(in crate::engine) asked: requests::Asked,
+    pub(in crate::engine) next_request_seq: u64,
+    pub(in crate::engine) max_delivered_seq: u64,
     /// V2 still owes an answer after cancellation or a piece restart.
     pub(in crate::engine) kept: Vec<(BlockRequest, Instant)>,
     pub(in crate::engine) download_rate: DownloadRate,

@@ -156,6 +156,8 @@ impl Torrent {
             first_needed: None,
             pending_have,
             asked,
+            next_request_seq: 0,
+            max_delivered_seq: 0,
             kept: Vec::new(),
             web_seed,
             download_rate: peer::DownloadRate::default(),

@@ -764,3 +764,175 @@ async fn endgame_grace_falls_back_when_busy_productive_peer_stalls() {
 
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn skipped_block_on_productive_peer_is_rescued_before_endgame() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    async fn try_frame(peer: &mut tokio::net::tcp::OwnedReadHalf) -> Option<Vec<u8>> {
+        let len = peer.read_u32().await.ok()? as usize;
+        let mut bytes = vec![0; 4 + len];
+        bytes[..4].copy_from_slice(&(len as u32).to_be_bytes());
+        peer.read_exact(&mut bytes[4..]).await.ok()?;
+        Some(bytes)
+    }
+    async fn send_block(
+        writer: &mut tokio::net::tcp::OwnedWriteHalf,
+        req: BlockRequest,
+        piece: &[u8],
+    ) -> bool {
+        let start = req.begin as usize;
+        let msg = Message::Piece {
+            index: req.index,
+            begin: req.begin,
+            block: &piece[start..start + req.length as usize],
+        };
+        let mut bytes = vec![0; msg.encoded_len(1024 * 1024).unwrap()];
+        msg.encode(&mut bytes, 1024 * 1024).unwrap();
+        writer.write_all(&bytes).await.is_ok()
+    }
+
+    const PIECE_LEN: usize = 16 * 16384;
+    const PIECE_COUNT: usize = 96;
+    let pieces: Vec<Vec<u8>> = (0..PIECE_COUNT)
+        .map(|i| vec![((i * 37 + 11) & 0xff) as u8; PIECE_LEN])
+        .collect();
+    let total_len = PIECE_COUNT * PIECE_LEN;
+    let mut metainfo = format!(
+        "d4:infod6:lengthi{}e4:name1:x12:piece lengthi{}e6:pieces{}:",
+        total_len,
+        PIECE_LEN,
+        PIECE_COUNT * 20
+    )
+    .into_bytes();
+    for piece in &pieces {
+        metainfo.extend_from_slice(&sha1::Sha1::digest(piece));
+    }
+    metainfo.extend_from_slice(b"ee");
+    let hash = *spill::engine::parse_owned(&metainfo)
+        .unwrap()
+        .info_hash()
+        .v1()
+        .unwrap()
+        .as_bytes();
+
+    let root = Temp::new();
+    let mut daemon = Daemon::start(
+        &root.0,
+        DaemonConfig {
+            web_seeds: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    let id = daemon.add(&metainfo, None).await;
+    daemon.state(&id, "downloading").await;
+    let address = daemon.call(json!({"op":"health"})).await["listen"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let sent_after_cancel = Arc::new(AtomicUsize::new(0));
+    let pieces = Arc::new(pieces);
+
+    // Peer 1: skips its first block request, answers all subsequent requests steadily
+    // on a separate sender task so Cancel is observed immediately without queue lag.
+    let skipper = connect_fast_peer(&address, hash, 1, None).await;
+    let (mut s_read, mut s_write) = skipper.into_split();
+    let (s_tx, mut s_rx) = tokio::sync::mpsc::unbounded_channel::<BlockRequest>();
+    let s_pieces = pieces.clone();
+    let s_cancelled = cancelled.clone();
+    let s_after = sent_after_cancel.clone();
+    let s_send = tokio::spawn(async move {
+        while let Some(req) = s_rx.recv().await {
+            if !s_cancelled.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if !send_block(&mut s_write, req, &s_pieces[req.index as usize]).await {
+                break;
+            }
+            if s_cancelled.load(Ordering::Relaxed) {
+                s_after.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
+    let s_cancelled_r = cancelled.clone();
+    let s_recv = tokio::spawn(async move {
+        let mut dropped = None;
+        while let Some(bytes) = try_frame(&mut s_read).await {
+            match Message::decode(&bytes, 1024 * 1024).unwrap().0 {
+                Message::Request(req) => {
+                    if dropped.is_none() {
+                        dropped = Some(req);
+                        continue;
+                    }
+                    let _ = s_tx.send(req);
+                }
+                Message::Cancel(req) if Some(req) == dropped => {
+                    s_cancelled_r.store(true, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        }
+        dropped
+    });
+
+    // Peer 2: serves steadily with a normal request pipeline and rescues Peer 1's
+    // skipped block once it becomes overdue.
+    let rescuer = connect_fast_peer(&address, hash, 2, None).await;
+    let (mut r_read, mut r_write) = rescuer.into_split();
+    let (r_tx, mut r_rx) = tokio::sync::mpsc::unbounded_channel::<BlockRequest>();
+    let r_pieces = pieces.clone();
+    let r_cancelled = cancelled.clone();
+    let r_send = tokio::spawn(async move {
+        while let Some(req) = r_rx.recv().await {
+            if !r_cancelled.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if !send_block(&mut r_write, req, &r_pieces[req.index as usize]).await {
+                break;
+            }
+        }
+    });
+    let r_recv = tokio::spawn(async move {
+        while let Some(bytes) = try_frame(&mut r_read).await {
+            if let Message::Request(req) = Message::decode(&bytes, 1024 * 1024).unwrap().0 {
+                let _ = r_tx.send(req);
+            }
+        }
+    });
+
+    // Wait for Cancel on the skipped block well before the 30-second timeout and confirm
+    // the torrent is still mid-download (strictly before global endgame).
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while !cancelled.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("skipped block must be rescued and cancelled well before 30-second timeout");
+    let mid = daemon.call(json!({"op":"get","id":id})).await;
+    assert!(
+        mid["verified_bytes"].as_u64().unwrap() < (total_len - 8 * PIECE_LEN) as u64,
+        "skipped block must be rescued before global endgame: {mid}"
+    );
+
+    daemon.state(&id, "seeding").await;
+    daemon.stop().await;
+    let _ = tokio::join!(s_send, r_send, r_recv);
+    let dropped = s_recv.await.unwrap();
+    assert!(
+        dropped.is_some(),
+        "skipper must have received an initial block"
+    );
+    assert!(
+        sent_after_cancel.load(Ordering::Relaxed) >= 10,
+        "skipper must remain connected and continue contributing after cancel (sent_after_cancel={})",
+        sent_after_cancel.load(Ordering::Relaxed)
+    );
+    let expected: Vec<u8> = pieces.iter().flatten().copied().collect();
+    assert_eq!(std::fs::read(root.0.join("downloads/x")).unwrap(), expected);
+}

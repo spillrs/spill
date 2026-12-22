@@ -20,6 +20,7 @@ pub(in crate::engine) struct Pending {
     pub(in crate::engine) connection: Option<ConnectionId>,
     pub(in crate::engine) request: BlockRequest,
     pub(in crate::engine) deadline: Option<Instant>,
+    pub(in crate::engine) seq: u64,
     pub(in crate::engine) reassignments: u32,
     pub(in crate::engine) retry_grant: bool,
 }
@@ -525,6 +526,7 @@ impl Picker {
         request: BlockRequest,
         connection: ConnectionId,
         deadline: Instant,
+        seq: u64,
     ) {
         let count = self.request_count();
         let piece = self.pieces.get_mut(&request.index).expect("piece");
@@ -538,6 +540,7 @@ impl Picker {
                 &mut self.deadlines,
                 &mut self.not_live,
             );
+            pending.seq = seq;
             if pending.retry_grant {
                 pending.retry_grant = false;
             } else {
@@ -552,6 +555,7 @@ impl Picker {
                 request,
                 connection: Some(connection),
                 deadline: Some(deadline),
+                seq,
                 reassignments: 0,
                 retry_grant: false,
             });

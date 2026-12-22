@@ -441,6 +441,57 @@ async fn fresh_and_selective_recovery_leave_unchecked_pieces_unverified() {
 }
 
 #[tokio::test]
+async fn nested_partial_adoptions_conflict_in_either_order() {
+    let mut bytes = two_file_v1_metainfo(8, b"aaaa", b"bbbb", None);
+    // The last file evicts the first from the large writer's handle cache.
+    let offset = bytes.windows(5).position(|w| w == b"1:aee").unwrap() + 5;
+    let empty = (0..511)
+        .map(|i| format!("d6:lengthi0e4:pathl3:{i:03}ee"))
+        .collect::<String>();
+    bytes.splice(offset..offset, empty.bytes());
+    let large = spill::engine::parse_owned(&bytes).unwrap();
+    let single = spill::engine::parse_owned(&seed_metainfo("a", b"x", None)).unwrap();
+    let session = Session::bind(NetworkOptions::default(), Limits::default())
+        .await
+        .unwrap();
+    for large_first in [true, false] {
+        let root = Temp::new();
+        let nested = root.0.join("test");
+        std::fs::create_dir(&nested).unwrap();
+        let file = nested.join("a");
+        std::fs::write(&file, b"data").unwrap();
+        let outer = TorrentOptions::new(
+            TorrentSource::Metainfo(large.clone()),
+            Destination::AdoptPartial(root.0.clone()),
+        );
+        let inner = TorrentOptions::new(
+            TorrentSource::Metainfo(single.clone()),
+            Destination::AdoptPartial(nested),
+        );
+        let (first, mut second) = if large_first {
+            (outer, inner)
+        } else {
+            (inner, outer)
+        };
+        let mut active = session.admit(first).unwrap();
+        while !active.snapshot().progress.recovered {
+            assert!(active.changed().await);
+        }
+        let before = std::fs::read(&file).unwrap();
+        second.run = RunPolicy::Recheck;
+        let blocked = session.admit(second).unwrap();
+        assert_eq!(
+            blocked.join().await.unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(blocked.recovery().is_none());
+        assert_eq!(std::fs::read(file).unwrap(), before);
+        active.stop().await.unwrap();
+    }
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn adopt_partial_rejects_symlinks_hardlinks_and_locked_files_without_recording_binding() {
     let bytes = two_file_v1_metainfo(4, b"aaaa", b"bbbb", None);
     let meta = spill::engine::parse_owned(&bytes).unwrap();

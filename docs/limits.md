@@ -97,7 +97,11 @@ when the connection closes or disables PEX.
   handles per torrent and check file identity when reopening a file. At
   completion, the writer can sync up to 16 batches concurrently. Large
   writable torrents require exclusive use of their top-level torrent directory
-  until seeding or shutdown. The daemon raises its soft descriptor limit at startup on
+  until seeding or shutdown. Overlapping downloads are refused even if their
+  output directory is nested inside that tree. Each active file backend also
+  holds a shared lock per directory from its output directory up to the
+  filesystem root until it switches to the seed pool or closes.
+  The daemon raises its soft descriptor limit at startup on
   Linux to the hard limit. On macOS it uses the smaller of the hard limit and
   `kern.maxfilesperproc`; see [Troubleshooting](troubleshooting.md#macos-file-descriptor-limit).
 - **Threads**: 2–4 async worker threads run the daemon; disk I/O and hashing

@@ -115,7 +115,7 @@ fn create_at(
     check_canceled(&canceled)?;
     // A conflicting writer must not leave us with delete authority.
     let large = PayloadPaths::large(meta.layout());
-    let directory = paths.lease_directory(&root, false, large)?;
+    let directory = paths.lease_directories(&root, false, large)?;
     paths.reject_existing(&root, meta.layout())?;
     let binding = paths.binding(meta, false);
     record(&binding)?;
@@ -177,7 +177,7 @@ fn adopt_partial(
         check_binding(&binding, pending)?;
     }
     let large = PayloadPaths::large(meta.layout());
-    let mut directory = paths.lease_directory(&root, false, large)?;
+    let mut directory = paths.lease_directories(&root, false, large)?;
     let leases = paths.lease_existing_for_adopt_partial(&root, meta.layout(), large)?;
     check_canceled(&canceled)?;
     if pending.is_none() {
@@ -185,8 +185,8 @@ fn adopt_partial(
         record(&binding)?;
         binding.adopt_partial = false;
     }
-    if directory.is_none() {
-        directory = paths.lease_directory(&root, true, large)?;
+    if directory.torrent.is_none() {
+        directory.torrent = paths.lease_directory(&root, true, large)?;
     }
     let files = paths.finish_adopt_partial(&root, meta.layout(), leases, large)?;
     record(&binding)?;
@@ -239,7 +239,8 @@ pub(in crate::engine) fn reopen_for_recovery(
         return finish_read_only(root, paths, meta, files, expected, false, &canceled);
     }
     let large = PayloadPaths::large(meta.layout());
-    open_writable(root, meta, paths, expected, None, large, false)
+    let directory = paths.lease_directories(&root, true, large)?;
+    open_writable(root, meta, paths, expected, directory, large, false)
 }
 
 fn open_writable(
@@ -247,14 +248,13 @@ fn open_writable(
     meta: &OwnedMetainfo,
     paths: PayloadPaths,
     binding: DestinationBinding,
-    directory: Option<File>,
+    mut directory: paths::DirectoryLeases,
     large: bool,
     create: bool,
 ) -> io::Result<FileStorage> {
-    let directory = match directory {
-        Some(dir) => Some(dir),
-        None => paths.lease_directory(&root, true, large)?,
-    };
+    if directory.torrent.is_none() {
+        directory.torrent = paths.lease_directory(&root, true, large)?;
+    }
     let files = paths.files_at(&root, meta.layout(), create, large)?;
     Ok(
         FileStorage::named(meta.clone(), files, root, paths, directory, false)
@@ -272,7 +272,7 @@ fn finish_read_only(
     canceled: &dyn Fn() -> bool,
 ) -> io::Result<FileStorage> {
     check_canceled(canceled)?;
-    let directory = paths.lease_directory(&root, false, false)?;
+    let directory = paths.lease_directories(&root, false, false)?;
     let verified_resume = if verify {
         verify_content_cancellable(meta, &root, &paths, &files, true, canceled)?;
         check_canceled(canceled)?;

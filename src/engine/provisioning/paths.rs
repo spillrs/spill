@@ -73,6 +73,11 @@ pub(super) struct PartialLeases {
     seen: HashSet<(u64, u64)>,
 }
 
+pub(super) struct DirectoryLeases {
+    _ancestors: Vec<File>,
+    pub(super) torrent: Option<File>,
+}
+
 /// Validated on-disk paths, built once and indexed for file observations.
 #[derive(PartialEq, Eq)]
 pub(in crate::engine) struct PayloadPaths {
@@ -148,8 +153,34 @@ impl PayloadPaths {
         }
         Ok(())
     }
-    // A large writer cannot keep an advisory lock on every inode. Smaller
-    // writers share the directory lock and retain their individual leases.
+    // A nested output root can bypass the torrent name entirely. Hold shared
+    // leases up to the filesystem root so either acquisition order conflicts.
+    pub(super) fn lease_directories(
+        &self,
+        root: &File,
+        create: bool,
+        large: bool,
+    ) -> io::Result<DirectoryLeases> {
+        let mut ancestors = Vec::new();
+        let mut dir = open_directory(root, OsStr::new("."))?;
+        let mut meta = dir.metadata()?;
+        loop {
+            super::lock_shared(&dir)?;
+            let parent = open_directory(&dir, OsStr::new(".."))?;
+            ancestors.push(dir);
+            let next = parent.metadata()?;
+            if (next.dev(), next.ino()) == (meta.dev(), meta.ino()) {
+                break;
+            }
+            dir = parent;
+            meta = next;
+        }
+        Ok(DirectoryLeases {
+            _ancestors: ancestors,
+            torrent: self.lease_directory(root, create, large)?,
+        })
+    }
+
     pub(super) fn lease_directory(
         &self,
         root: &File,
@@ -537,7 +568,7 @@ impl PayloadPaths {
     }
     pub(in crate::engine) fn remove_at(&self, payload: &File) -> io::Result<()> {
         let large = self.paths.len() > super::file::PIN_LIMIT;
-        let _directory = self.lease_directory(payload, false, large)?;
+        let _directories = self.lease_directories(payload, false, large)?;
         let mut leases = Vec::new();
         let mut last = None;
         // Validate all surviving payloads before any deletion. Missing parents

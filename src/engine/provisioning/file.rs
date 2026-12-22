@@ -62,7 +62,7 @@ pub(super) fn fingerprint(entries: &[Option<Payload>]) -> io::Result<Vec<u8>> {
 pub(super) struct Files {
     entries: Vec<Option<Payload>>,
     cache: Vec<Mutex<Option<(usize, File)>>>,
-    directory: Option<File>,
+    directory: Option<super::paths::DirectoryLeases>,
     payload_root: Option<File>,
     paths: Option<PayloadPaths>,
     seed_pool: Option<std::sync::Arc<Pool>>,
@@ -89,7 +89,7 @@ impl FileStorage {
         entries: Vec<Option<Payload>>,
         root: File,
         paths: PayloadPaths,
-        directory: Option<File>,
+        directory: super::paths::DirectoryLeases,
         read_only: bool,
     ) -> Self {
         let cache = if PayloadPaths::large(meta.layout()) {
@@ -102,7 +102,7 @@ impl FileStorage {
             files: Files {
                 entries,
                 cache,
-                directory,
+                directory: Some(directory),
                 payload_root: Some(root),
                 paths: Some(paths),
                 seed_pool: None,

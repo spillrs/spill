@@ -788,7 +788,7 @@ impl Torrent {
     pub(in crate::engine) fn has_metadata_peer_capacity(&self) -> bool {
         self.metadata
             .as_ref()
-            .is_none_or(|fetch| fetch.has_peer_capacity(self.limits.peers))
+            .is_none_or(|fetch| fetch.has_peer_capacity(self.limits.peers, self.now))
     }
     pub(in crate::engine) fn can_connect(&self) -> bool {
         self.metadata.as_ref().map_or_else(
@@ -796,7 +796,7 @@ impl Torrent {
                 !self.wanted_complete()
                     && self.remotes.len() + self.dialing.len() < self.limits.peers
             },
-            |fetch| fetch.can_connect(self.limits.peers),
+            |fetch| fetch.can_connect(self.limits.peers, self.now),
         )
     }
     pub(in crate::engine) fn can_punch(&self) -> bool {

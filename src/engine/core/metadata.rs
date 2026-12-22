@@ -43,7 +43,7 @@ pub(super) struct Fetch {
     hash_bytes: u64,
     hash_total_bytes: u64,
     peers: HashMap<ConnectionId, Peer>,
-    attached: HashMap<ConnectionId, PeerAttachment>,
+    attached: HashMap<ConnectionId, (PeerAttachment, bool)>,
     dialing: Vec<SocketAddr>,
     stalled: bool,
     error: Option<String>,
@@ -94,7 +94,10 @@ impl Torrent {
         let fetch = self.metadata.as_ref().expect("metadata phase");
         // Eligible attempts have their own response deadlines. Removing a
         // failed attempt also removes its claim on the remaining time.
-        if fetch.info.is_none() && fetch.peers.values().any(|p| p.started_in_time || p.waited) {
+        if fetch.info.is_none()
+            && (fetch.peers.values().any(|p| p.started_in_time || p.waited)
+                || fetch.attached.values().any(|(_, handoff)| *handoff))
+        {
             fetch.total_deadline
         } else {
             fetch.idle_deadline.min(fetch.total_deadline)
@@ -111,7 +114,7 @@ impl Torrent {
     ) -> Option<ConnectionId> {
         let fetch = self.metadata.as_ref()?;
         if session_full || fetch.full(self.limits.peers) {
-            fetch.standby()
+            fetch.replacement(self.now)
         } else {
             None
         }
@@ -140,7 +143,7 @@ impl Torrent {
         payload.external_addresses = self.external_addresses;
         payload.local_address = self.local_address;
         payload.select_files(selection);
-        for (id, attachment) in fetch.attached {
+        for (id, (attachment, _)) in fetch.attached {
             payload.on_attach(id, attachment)?;
         }
         for (id, peer) in fetch.peers {
@@ -283,27 +286,37 @@ impl Fetch {
     fn full(&self, max: usize) -> bool {
         self.peers.len() + self.attached.len() >= max.min(crate::engine::profile::METADATA_PEERS)
     }
-    fn standby(&self) -> Option<ConnectionId> {
+    fn replacement(&self, now: Instant) -> Option<ConnectionId> {
         if self.info.is_some() {
             return None;
         }
+        // With only one slot, a connected alternative cannot advertise first.
+        // Give it the second half of the budget, but don't chain handoffs.
+        let sole = self.peers.len() == 1
+            && self.attached.is_empty()
+            && now >= self.total_deadline - METADATA_TOTAL_TIMEOUT / 2;
         // Keep the oldest standby first in line for the large buffer.
         self.peers
             .iter()
-            .filter(|(_, peer)| peer.next_piece == 0 && peer.large())
+            .filter(|(_, peer)| {
+                peer.large() && (peer.next_piece == 0 || (sole && peer.started_in_time))
+            })
             .map(|(&id, _)| id)
             .max_by_key(|id| id.0)
     }
-    pub(super) fn has_peer_capacity(&self, max: usize) -> bool {
-        !self.full(max) || self.standby().is_some()
+    pub(super) fn has_peer_capacity(&self, max: usize, now: Instant) -> bool {
+        !self.full(max) || self.replacement(now).is_some()
     }
-    pub(super) fn can_connect(&self, max: usize) -> bool {
-        self.has_peer_capacity(max)
+    pub(super) fn can_connect(&self, max: usize, now: Instant) -> bool {
+        self.has_peer_capacity(max, now)
             && self.dialing.len() < max.min(crate::engine::profile::METADATA_DIALS)
     }
     pub(super) fn rejects_contact(&self, addr: SocketAddr) -> bool {
         self.dialing.contains(&addr)
-            || self.attached.values().any(|a| a.endpoint == Some(addr))
+            || self
+                .attached
+                .values()
+                .any(|(a, _)| a.endpoint == Some(addr))
             || self
                 .peers
                 .values()
@@ -326,19 +339,22 @@ impl Fetch {
                 if let Some(addr) = attachment.endpoint {
                     self.dialing.retain(|old| *old != addr);
                 }
-                if let Some(waiting) = replaces {
-                    self.peers.remove(&waiting).expect("metadata standby");
-                    actions.push(Action::Disconnect { id: waiting });
-                }
+                let handoff = if let Some(old) = replaces {
+                    let peer = self.peers.remove(&old).expect("metadata replacement");
+                    actions.push(Action::Disconnect { id: old });
+                    peer.next_piece != 0
+                } else {
+                    false
+                };
                 if self.full(profile.peers) {
                     actions.push(Action::Disconnect { id });
                 } else {
-                    self.attached.insert(id, attachment);
+                    self.attached.insert(id, (attachment, handoff));
                 }
             }
             Input::PeerConnected { id, handshake } => {
                 let attached = self.attached.remove(&id);
-                let attachment = attached.unwrap_or_default();
+                let (attachment, handoff) = attached.unwrap_or_default();
                 let identity = self.hash;
                 let v2 = identity
                     .v2()
@@ -378,7 +394,7 @@ impl Fetch {
                         capacity: 0,
                         deadline: now + crate::engine::profile::METADATA_ADVERTISE_TIMEOUT,
                         started_in_time: false,
-                        waited: false,
+                        waited: handoff,
                         yield_at: None,
                     };
                     if peer.handshake.reserved[7] & 4 != 0 {
@@ -445,7 +461,7 @@ impl Fetch {
                     .into_iter()
                     .take(crate::engine::profile::MAX_QUEUED)
                 {
-                    if self.can_connect(profile.peers) && !self.rejects_contact(addr) {
+                    if self.can_connect(profile.peers, now) && !self.rejects_contact(addr) {
                         self.dialing.push(addr);
                         actions.push(Action::Connect { addr });
                     }
@@ -465,10 +481,8 @@ impl Fetch {
             if contested && peer.large() && peer.next_piece != 0 {
                 peer.yield_at
                     .get_or_insert(now + (self.total_deadline - now) / 2);
-            } else {
-                peer.yield_at = None;
             }
-            if peer.yield_at.is_some_and(|at| now >= at) {
+            if contested && peer.yield_at.is_some_and(|at| now >= at) {
                 self.error = Some("large metadata source timeout".into());
             } else if peer.timeout(fetching).is_none_or(|at| now < at) {
                 return true;
@@ -615,7 +629,11 @@ impl Fetch {
         if let Some(at) = self
             .peers
             .values()
-            .filter_map(|peer| peer.timeout(fetching))
+            .flat_map(|peer| {
+                peer.timeout(fetching)
+                    .into_iter()
+                    .chain(peer.yield_at.filter(|_| contested))
+            })
             .min()
         {
             actions.push(Action::WakeAt(at));
@@ -677,10 +695,7 @@ impl Peer {
         if self.next_piece == 0 {
             return None;
         }
-        Some(
-            self.yield_at
-                .map_or(self.deadline, |at| at.min(self.deadline)),
-        )
+        Some(self.deadline)
     }
 
     fn request_batch(&mut self, size: u32, ext: u8) -> io::Result<()> {

@@ -42,7 +42,10 @@ Magnet resolution has a 30-minute overall limit. Within that limit:
 - **Large sources:** Peers queued during discovery or blocked by a transfer
   that started during discovery get a turn if it fails. A handoff after discovery
   can't start another round of retries with new peers. With a queued alternative,
-  the current source gets at most half the remaining overall time.
+  the current source gets at most half the time remaining when the first
+  alternative queued. Replacing that alternative doesn't reset the timer.
+  If only one slot is available, a new connection can replace the original
+  large source after 15 minutes.
 
 Only the first 32 web seeds of a torrent are used.
 
@@ -77,7 +80,7 @@ while the evicted peer task joins. The waiting socket starts no peer task until
 capacity is released. Running TCP and uTP peers share a session-wide limit;
 idle torrents do not reserve connection slots, and no torrent is guaranteed a
 share. New outbound dials wait when the session is full unless they can
-replace a waiting metadata peer. Pending listener handshakes and dials have
+replace a metadata peer as described above. Pending listener handshakes and dials have
 separate limits.
 
 ## Holepunch coordination

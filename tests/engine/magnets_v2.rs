@@ -1337,6 +1337,72 @@ async fn magnet_waiting_large_peers_yield_at_torrent_and_session_limits() {
 }
 
 #[tokio::test]
+async fn large_magnet_yields_at_half_time_with_one_slot_or_a_replaced_standby() {
+    let meta = padded_manifest(100);
+    let key = meta.info_hash().wire_key();
+    let large = vec![0; 16 * 1024 * 1024 + 1];
+    for peers in [1, 2] {
+        tokio::time::timeout(Duration::from_secs(930), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let session = session_with_limits(Limits {
+                peers,
+                ..Limits::default()
+            })
+            .await;
+            let mut opts = InspectOptions::new(magnet(&meta, "v1", ""));
+            opts.settings = settings();
+            opts.settings.trackers = false;
+            opts.initial_peers.push(listener.local_addr().unwrap());
+            let handle = session.inspect_with(opts).unwrap();
+            let mut slow = advertise(&listener, key, 90, large.len()).await;
+            for piece in 0..16 {
+                assert_eq!(requested(&mut slow).await, piece);
+                reject_block(&mut slow, piece).await;
+            }
+            let mut standby = None;
+            for piece in 0..35 {
+                assert_eq!(requested(&mut slow).await, piece);
+                if peers == 2 && matches!(piece, 0 | 18) {
+                    let next = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    handle.add_peers(&[next.local_addr().unwrap()]).unwrap();
+                    let peer = advertise(&next, key, 91 + piece as u8, large.len()).await;
+                    standby = Some(peer);
+                }
+                if let Some(peer) = &mut standby
+                    && piece % 6 == 0
+                {
+                    expect_metadata_reject(peer).await;
+                }
+                advance(25).await;
+                answer(&mut slow, &large, piece).await;
+            }
+            assert_eq!(requested(&mut slow).await, 35);
+            advance(26).await;
+            if let Some(mut peer) = standby {
+                let piece = tokio::time::timeout(Duration::from_secs(2), requested(&mut peer))
+                    .await
+                    .expect("handoff before the slow peer's response timeout");
+                assert_eq!(piece, 0);
+            } else {
+                expect_metadata_reject(&mut slow).await;
+                let good = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                handle.add_peers(&[good.local_addr().unwrap()]).unwrap();
+                let mut peer = advertise(&good, key, 92, meta.info_bytes().len()).await;
+                assert_eq!(requested(&mut peer).await, 0);
+                answer(&mut peer, meta.info_bytes(), 0).await;
+                assert_eq!(
+                    handle.wait_metadata().await.unwrap().info_bytes(),
+                    meta.info_bytes()
+                );
+            }
+            session.shutdown().await.unwrap();
+        })
+        .await
+        .expect("large transfer must yield to the alternative");
+    }
+}
+
+#[tokio::test]
 async fn small_magnet_requests_stay_serial_and_independent_of_conflicting_sizes() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let meta = padded_manifest(3 * 16384);

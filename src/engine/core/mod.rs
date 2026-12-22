@@ -266,7 +266,7 @@ pub(in crate::engine) struct Torrent {
     request_available: Vec<u8>,
     asked_counts: HashMap<(u32, u32, u32), u16>,
     single_asked: requests::Asked,
-    endgame_candidates: Vec<(BlockRequest, ConnectionId)>,
+    endgame_candidates: Vec<(BlockRequest, ConnectionId, bool)>,
     endgame_peers: Vec<(u64, usize, usize)>,
     endgame_grace: Option<Instant>,
     rescue_due: Option<Instant>,

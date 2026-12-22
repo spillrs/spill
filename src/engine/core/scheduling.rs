@@ -380,7 +380,7 @@ impl Torrent {
                 && self.remotes[peer].asked.len() + self.remotes[peer].kept.len()
                     < peer::MAX_REQUESTS
             {
-                let (request, owner) = self.endgame_candidates[cursor];
+                let (request, owner, prefer_fast) = self.endgame_candidates[cursor];
                 let remote = &self.remotes[peer];
                 if owner == remote.connection
                     || !eligible(remote, request.index)
@@ -393,8 +393,10 @@ impl Torrent {
                 // Defer handing the sole duplicate to an unproven or much slower peer
                 // while a proven eligible alternative is momentarily window-full or
                 // outbound-queue backpressured. Endgame bounds deferral with a 250 ms
-                // grace timer; mid-download rescue never touches endgame_grace.
-                let proven_busy = defer_to_faster
+                // grace timer; mid-download rescue bounds preference by request age
+                // and never touches endgame_grace.
+                let proven_busy = prefer_fast
+                    && defer_to_faster
                     && max_busy_rate > 0
                     && (peer_rate == 0 || max_busy_rate >= peer_rate.saturating_mul(4))
                     && self.remotes.iter().any(|alt| {
@@ -454,6 +456,7 @@ impl Torrent {
     }
     fn rescue_overdue(&mut self) -> io::Result<()> {
         const SKIP_AGE: Duration = Duration::from_secs(5);
+        const PREFER_FAST: Duration = Duration::from_secs(2);
         const SKIP_DISTANCE: u64 = 16;
         const SCAN_INTERVAL: Duration = Duration::from_secs(1);
         const RETRY_INTERVAL: Duration = Duration::from_millis(250);
@@ -490,6 +493,7 @@ impl Torrent {
             return Ok(());
         }
         let skip_cutoff = self.now + (timeout - SKIP_AGE);
+        let fallback_cutoff = self.now + (timeout - SKIP_AGE - PREFER_FAST);
         self.endgame_candidates.clear();
         for &request in self.single_asked.iter() {
             let Some(pending) = self.picker.pending(request) else {
@@ -510,7 +514,8 @@ impl Torrent {
                 continue;
             };
             if self.remotes[owner_slot].max_delivered_seq >= pending.seq + SKIP_DISTANCE {
-                self.endgame_candidates.push((request, owner));
+                self.endgame_candidates
+                    .push((request, owner, deadline > fallback_cutoff));
             }
         }
         if self.endgame_candidates.is_empty() {
@@ -551,7 +556,7 @@ impl Torrent {
                 .piece(request.index)
                 .is_some_and(|piece| !piece.isolated)
             {
-                self.endgame_candidates.push((request, owner));
+                self.endgame_candidates.push((request, owner, true));
             }
         }
         self.assign_duplicates(true)

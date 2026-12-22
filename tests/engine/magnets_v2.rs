@@ -1112,11 +1112,19 @@ async fn large_magnet_pipelines_out_of_order_past_the_idle_timeout() {
 
 #[tokio::test]
 async fn magnet_uses_ready_peers_despite_a_stalled_or_conflicting_first_source() {
+    use crate::v2_peer as raw;
     let meta = padded_manifest(100);
     let info = meta.info_bytes();
     let key = meta.info_hash().wire_key();
-    for size in [info.len(), info.len() - 1, 32 * 16384] {
-        tokio::time::timeout(Duration::from_secs(10), async {
+    let actual = info.len();
+    for (size, other_size) in [
+        (actual, actual),
+        (actual - 1, actual),
+        (32 * 16384, actual),
+        (actual - 2, actual - 1),
+    ] {
+        let limit = if other_size == actual { 10 } else { 45 };
+        tokio::time::timeout(Duration::from_secs(limit), async {
             let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let good = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1137,8 +1145,26 @@ async fn magnet_uses_ready_peers_despite_a_stalled_or_conflicting_first_source()
                 answer(&mut first, &wrong, 0, false).await;
                 while requested(&mut first).await != 16 {}
             }
-            let mut good = advertise(&good, key, 92, info.len()).await;
-            let _other = advertise(&other, key, 93, info.len()).await;
+            let mut other = advertise(&other, key, 93, other_size).await;
+            let mut good = advertise(&good, key, 92, actual).await;
+            if other_size != actual {
+                // Both smaller sizes stall. Wait for the advertisements to be
+                // processed before advancing the clock past each handoff.
+                for peer in [&mut other, &mut good] {
+                    raw::send(peer, 20, b"\x01d8:msg_typei0e5:piecei0ee").await;
+                    assert_eq!(
+                        raw::next(peer, 20).await,
+                        b"\x14\x03d8:msg_typei2e5:piecei0ee"
+                    );
+                }
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(23)).await;
+                tokio::time::resume();
+                assert_eq!(requested(&mut other).await, 0);
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(12)).await;
+                tokio::time::resume();
+            }
             assert_eq!(requested(&mut good).await, 0);
             if size > 16384 {
                 answer(&mut first, &wrong, 1, false).await;
@@ -1149,7 +1175,7 @@ async fn magnet_uses_ready_peers_despite_a_stalled_or_conflicting_first_source()
             tracker.abort();
         })
         .await
-        .expect("ready source must not wait for a request timeout");
+        .expect("stalled sources must leave time for the healthy peer");
     }
 }
 

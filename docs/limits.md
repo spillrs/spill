@@ -22,12 +22,12 @@ magnet. It grows as blocks arrive. Parsing and file layouts require additional
 memory, so resolving several large magnets at once can be expensive.
 
 Magnet resolution times out after 45 seconds without a new metadata block or
-verified piece-layer range, or after 30 minutes overall. An unanswered metadata
-request times out after 30 seconds. When all remaining blocks are in flight,
+verified piece-layer range, or after 30 minutes overall. spill waits up to
+30 seconds for a metadata reply. When all remaining blocks are in flight,
 idle peers can request the same block. If peers disagree on the size, spill
 prefers the size advertised by more peers, then the one with less left to
-download. It reserves half the remaining resolution time for an alternative
-while the disagreement persists.
+download. While the disagreement persists, spill reserves half the remaining
+idle time and half the remaining overall time for alternative sizes.
 
 Only the first 32 web seeds of a torrent are used.
 

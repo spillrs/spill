@@ -354,13 +354,16 @@ impl Fetch {
         if peer.advertised().is_none() {
             return Some(peer.deadline);
         }
-        let &(_, deadline) = peer.requested.front()?;
+        let &(_, sent_at) = peer.requested.front()?;
+        let deadline = sent_at + REQUEST_TIMEOUT;
         let assembly = self.assembly.as_ref().expect("requested metadata");
-        Some(
-            assembly
-                .contested_until
-                .map_or(deadline, |at| at.min(deadline)),
-        )
+        let Some(until) = assembly.contested_until else {
+            return Some(deadline);
+        };
+        // Leave half the remaining idle window for the next size. Anchor it to
+        // the request so unrelated traffic cannot postpone the handoff.
+        let idle = sent_at + (self.idle_deadline - sent_at) / 2;
+        Some(deadline.min(until).min(idle))
     }
 
     pub(super) fn has_peer(&self, id: ConnectionId) -> bool {
@@ -641,7 +644,7 @@ impl Fetch {
                     .map_err(invalid_data)?
                     .encode(extensions::limits())
                     .map_err(invalid_data)?;
-                    peer.requested.push_back((piece, now + REQUEST_TIMEOUT));
+                    peer.requested.push_back((piece, now));
                     Frame::from_message(
                         Message::Extended {
                             id: ext,

@@ -1342,35 +1342,39 @@ async fn small_magnet_requests_stay_serial_and_independent_of_conflicting_sizes(
         let meta = padded_manifest(3 * 16384);
         let info = meta.info_bytes();
         let key = meta.info_hash().wire_key();
-        let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let large = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let good = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (url, tracker) = metadata_peer::tracker(&[
-            slow.local_addr().unwrap(),
-            large.local_addr().unwrap(),
-            good.local_addr().unwrap(),
-        ])
-        .await;
-        let session = session().await;
-        let handle = session
-            .inspect(magnet(&meta, "v1", &url), Profile::default(), settings())
-            .unwrap();
-        let mut slow = advertise(&slow, key, 91, info.len() - 1).await;
-        assert_eq!(requested(&mut slow).await, 0);
-        answer(&mut slow, &info[1..], 0).await;
-        assert_eq!(requested(&mut slow).await, 1);
-        let mut large = advertise(&large, key, 92, 16 * 1024 * 1024 + 1).await;
-        assert_eq!(requested(&mut large).await, 0);
-        let mut good = advertise(&good, key, 93, info.len()).await;
-        for piece in 0..info.len().div_ceil(16384) {
-            assert_eq!(requested(&mut good).await, piece);
-            // A busy source may silently discard any additional requests.
-            expect_metadata_reject(&mut good).await;
-            answer(&mut good, info, piece).await;
+        for second_size in [info.len() - 2, 16 * 1024 * 1024 + 1] {
+            let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let good = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (url, tracker) = metadata_peer::tracker(&[
+                slow.local_addr().unwrap(),
+                stalled.local_addr().unwrap(),
+                good.local_addr().unwrap(),
+            ])
+            .await;
+            let session = session().await;
+            let handle = session
+                .inspect(magnet(&meta, "v1", &url), Profile::default(), settings())
+                .unwrap();
+            let mut slow = advertise(&slow, key, 91, info.len() - 1).await;
+            assert_eq!(requested(&mut slow).await, 0);
+            if second_size > info.len() {
+                answer(&mut slow, &info[1..], 0).await;
+                assert_eq!(requested(&mut slow).await, 1);
+            }
+            let mut stalled = advertise(&stalled, key, 92, second_size).await;
+            assert_eq!(requested(&mut stalled).await, 0);
+            let mut good = advertise(&good, key, 93, info.len()).await;
+            for piece in 0..info.len().div_ceil(16384) {
+                assert_eq!(requested(&mut good).await, piece);
+                // A busy source may silently discard any additional requests.
+                expect_metadata_reject(&mut good).await;
+                answer(&mut good, info, piece).await;
+            }
+            assert_eq!(handle.wait_metadata().await.unwrap().info_bytes(), info);
+            session.shutdown().await.unwrap();
+            tracker.abort();
         }
-        assert_eq!(handle.wait_metadata().await.unwrap().info_bytes(), info);
-        session.shutdown().await.unwrap();
-        tracker.abort();
     })
     .await
     .expect("a conflicting size must not delay a healthy source");

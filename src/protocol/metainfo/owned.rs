@@ -153,12 +153,8 @@ impl InfoMetainfo {
         &self,
         layers: &std::collections::BTreeMap<[u8; 32], Vec<u8>>,
     ) -> Result<OwnedMetainfo, Error> {
-        if self.info_hash().v2().is_none() {
-            return if layers.is_empty() {
-                Ok(self.inner.clone())
-            } else {
-                Err(Error::InvalidField("unused piece layer"))
-            };
+        if let Some(done) = self.complete_without_layers(layers)? {
+            return Ok(done);
         }
         let size = self.encoded_size(layers.values().map(Vec::len));
         let limits = self.inner.data.limits;
@@ -171,6 +167,57 @@ impl InfoMetainfo {
         encode_layers(&mut source, layers);
         source.push(b'e');
         OwnedMetainfo::parse_source(Cow::Owned(source), limits)
+    }
+
+    pub(crate) fn into_complete(
+        self,
+        layers: &std::collections::BTreeMap<[u8; 32], Vec<u8>>,
+    ) -> Result<OwnedMetainfo, Error> {
+        if let Some(done) = self.complete_without_layers(layers)? {
+            return Ok(done);
+        }
+        let size = self.encoded_size(layers.values().map(Vec::len));
+        let limits = self.inner.data.limits;
+        if size > limits.max_input_len {
+            return Err(Error::MetadataLimit);
+        }
+        let info_end = self.inner.data.index.info.end;
+        let mut source = match Arc::try_unwrap(self.inner.data) {
+            Ok(data) => {
+                // Free the old index and grow the single owned buffer in place.
+                let mut source = data.source.into_vec();
+                drop(data.index);
+                source.truncate(info_end);
+                source.reserve_exact(size - source.len());
+                source
+            }
+            Err(shared) => {
+                let mut source = Vec::with_capacity(size);
+                source.extend_from_slice(&shared.source[..info_end]);
+                source
+            }
+        };
+        encode_layers(&mut source, layers);
+        source.push(b'e');
+        OwnedMetainfo::parse_source(Cow::Owned(source), limits)
+    }
+
+    fn complete_without_layers(
+        &self,
+        layers: &std::collections::BTreeMap<[u8; 32], Vec<u8>>,
+    ) -> Result<Option<OwnedMetainfo>, Error> {
+        if self.info_hash().v2().is_none() {
+            return if layers.is_empty() {
+                Ok(Some(self.inner.clone()))
+            } else {
+                Err(Error::InvalidField("unused piece layer"))
+            };
+        }
+        // Hybrids do not require an empty piece-layers dictionary on disk.
+        if layers.is_empty() && self.info_hash().v1().is_some() {
+            return Ok(Some(self.inner.clone()));
+        }
+        Ok(None)
     }
 }
 

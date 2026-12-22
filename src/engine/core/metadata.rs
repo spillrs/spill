@@ -514,7 +514,7 @@ impl Fetch {
                     .map(|(root, ranges)| (root, ranges.into_values().flatten().collect()))
                     .collect();
                 let info = self.info.take().expect("validated info");
-                return info.complete(&layers).map(Some).map_err(invalid_data);
+                return info.into_complete(&layers).map(Some).map_err(invalid_data);
             }
             if let TorrentIdentity::Hybrid(_, v2) = self.hash {
                 // A v1 handshake cannot carry BEP 52 hash requests. Retry those

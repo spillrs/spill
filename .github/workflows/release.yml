@@ -94,9 +94,9 @@ jobs:
 
   build-macos:
     needs: verify
-    runs-on: macos-15
+    runs-on: [self-hosted, macOS, ARM64, mac-mini]
     continue-on-error: true
-    timeout-minutes: 25
+    timeout-minutes: 15
     permissions:
       contents: read
     outputs:
@@ -115,6 +115,7 @@ jobs:
         env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
+          rm -rf dist
           mkdir dist
           for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
             cargo build --release --locked --target "$TARGET"
@@ -182,13 +183,14 @@ jobs:
 
   notify-website:
     needs: release
+    if: always() && needs.release.result == 'success'
     uses: ./.github/workflows/notify-website.yml
     secrets:
       WEBSITE_SYNC_TOKEN: ${{ secrets.WEBSITE_SYNC_TOKEN }}
 
   notify-homebrew:
     needs: [verify, build-macos, release]
-    if: needs.verify.outputs.prerelease != 'true' && needs.build-macos.outputs.published == 'true'
+    if: always() && needs.release.result == 'success' && needs.verify.outputs.prerelease != 'true' && needs.build-macos.outputs.published == 'true'
     runs-on: ubuntu-24.04
     steps:
       - name: Trigger Homebrew tap update

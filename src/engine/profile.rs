@@ -91,6 +91,7 @@ impl Profile {
 }
 
 pub const MAX_META: usize = 512 * 1024 * 1024;
+pub const MIN_METADATA_MEMORY_BYTES: usize = 64 * 1024;
 /// Bencode budgets for metainfo creation, parsing and inspection.
 pub const META_LIMITS: crate::protocol::bencode::Limits = crate::protocol::bencode::Limits {
     max_input_len: MAX_META,

@@ -18,6 +18,7 @@ pub(in crate::engine) struct Shell {
     ready: Vec<Capacity>,
     writes: usize,
     assembly_changes: Option<tokio::sync::watch::Receiver<()>>,
+    metadata_budget_changes: Option<tokio::sync::watch::Receiver<()>>,
     events: VecDeque<Event>,
     metadata: Option<OwnedMetainfo>,
     metadata_progress: Option<(u64, u64)>,
@@ -111,6 +112,7 @@ impl Shell {
             ready: Vec::with_capacity(profile.peers),
             writes: 0,
             assembly_changes: None,
+            metadata_budget_changes: None,
             events: VecDeque::new(),
             metadata: None,
             metadata_progress: None,
@@ -152,6 +154,7 @@ impl Shell {
             profile,
             info_prefix,
             require_piece_layers,
+            network.metadata_budget.lease(),
             bandwidth.clone(),
             [
                 *network.advertised_port.borrow(),
@@ -167,6 +170,7 @@ impl Shell {
             network,
             bandwidth,
         )?;
+        shell.metadata_budget_changes = Some(network.metadata_budget.changes());
         shell.address_source = dht.cloned();
         shell.refresh_addresses();
         Ok(shell)
@@ -207,6 +211,7 @@ impl Shell {
             selection,
         )?;
         self.peers.promote(identity, upgrade);
+        self.metadata_budget_changes = None;
         self.events.clear();
         // Metadata resolution used a separate Contacts queue that is now dropped.
         self.negotiating.clear();
@@ -402,9 +407,18 @@ impl Shell {
                 _ => std::future::pending().await,
             }
         };
+        let metadata_budget_changed = async {
+            match &mut self.metadata_budget_changes {
+                Some(changes) => {
+                    let _ = changes.changed().await;
+                }
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             biased;
             () = assembly_changed => self.feed(Input::Tick)?,
+            () = metadata_budget_changed => self.feed(Input::Tick)?,
             // notify_one retains a permit even if another branch wins or next()
             // is canceled. No per-sender reservations or boxed waiters are needed.
             () = self.capacity_changed.notified() => self.refresh_capacity()?,

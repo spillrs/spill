@@ -62,6 +62,7 @@ pub struct Config {
     pub session_download_limit: u64,
     pub session_upload_limit: u64,
     pub write_queue_bytes: usize,
+    pub metadata_memory_bytes: usize,
     pub active_downloads: usize,
     pub active_seeds: usize,
     pub dht_bootstrap: Vec<String>,
@@ -189,6 +190,7 @@ impl Default for Config {
             session_download_limit: 0,
             session_upload_limit: 0,
             write_queue_bytes: Profile::DEFAULT.write_queue_bytes,
+            metadata_memory_bytes: spill::engine::profile::MAX_META,
             active_downloads: 8,
             active_seeds: 256,
             dht_bootstrap: spill::engine::session::dht::default_routers(),
@@ -233,6 +235,12 @@ impl Config {
         }
         spill::engine::session::dht::validate_routers(&self.dht_bootstrap)?;
         self.profile().validate()?;
+        if self.metadata_memory_bytes < spill::engine::profile::MIN_METADATA_MEMORY_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "metadata_memory_bytes must be at least 65536",
+            ));
+        }
         if self
             .session_peers
             .is_some_and(|n| !(1..=262_144).contains(&n))

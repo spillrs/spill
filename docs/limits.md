@@ -27,8 +27,11 @@ missing blocks one at a time. Small transfers continue independently. When
 the metadata slots or the session peer limit are full, a new inbound or
 outbound connection can replace a peer still waiting to start a large transfer.
 
-Buffers grow as replies arrive. A magnet can buffer up to 544 MiB of info
-data (one large transfer and two small ones). Trackers, piece layers, parsing
+Buffers grow as replies arrive and share a session-wide receive budget
+(`metadata_memory_bytes`, 512 MiB by default, at least 64 KiB) across both
+downloads and `inspect` calls. When concurrent resolutions contend for the
+budget, the oldest borrower has priority and younger resolutions yield their
+partial receive buffers until capacity frees. Trackers, piece layers, parsing
 and file layouts use additional memory.
 
 Magnet resolution has a 30-minute overall limit. Within that limit:
@@ -63,6 +66,7 @@ Daemon-wide limits:
 | Online torrent inventory | `active_downloads` (up to 64) plus `active_seeds` (up to 100,000 configurable; not a measured capacity) |
 | Connections per torrent (`peers`) | 4096 (default 50) |
 | Running peer-wire connections per session | `session_peers` (defaults to `min(active_downloads + active_seeds, 64) × peers`) |
+| Session magnet metadata receive budget | `metadata_memory_bytes` (default 512 MiB, minimum 64 KiB) |
 | Peers uploaded to at once, per torrent | 8 |
 | Config file size | 64 KiB |
 

@@ -19,6 +19,8 @@ struct Peer {
     budget: UnsolicitedBudget,
     size: Option<u32>,
     bytes: Vec<u8>,
+    budget_cap: usize,
+    budget_paused: bool,
     requested: Vec<u32>,
     retry: Vec<u32>,
     serial: bool,
@@ -35,6 +37,8 @@ pub(super) struct Fetch {
     pub(super) hash: TorrentIdentity,
     info: Option<InfoMetainfo>,
     info_prefix: Vec<u8>,
+    budget: crate::engine::session::metadata_budget::Lease,
+    budget_waiting: bool,
     idle_deadline: Instant,
     total_deadline: Instant,
     require_piece_layers: bool,
@@ -49,16 +53,19 @@ pub(super) struct Fetch {
     error: Option<String>,
 }
 impl Torrent {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::engine) fn magnet(
         now: Instant,
         hash: TorrentIdentity,
         limits: Profile,
         info_prefix: Vec<u8>,
         require_piece_layers: bool,
+        budget: crate::engine::session::metadata_budget::Lease,
         bandwidth: bandwidth::Throttle,
         listen_ports: [u16; 2],
     ) -> io::Result<Self> {
-        if info_prefix.len() + 1 >= MAX_META {
+        let limit = MAX_META.min(budget.limit());
+        if info_prefix.len() + 2 > limit {
             return Err(crate::engine::profile::AdmissionError::Metainfo(
                 crate::protocol::metainfo::Error::MetadataLimit,
             )
@@ -75,6 +82,8 @@ impl Torrent {
             hash,
             info: None,
             info_prefix,
+            budget,
+            budget_waiting: false,
             idle_deadline: now + METADATA_IDLE_TIMEOUT,
             total_deadline: now + METADATA_TOTAL_TIMEOUT,
             require_piece_layers,
@@ -95,7 +104,8 @@ impl Torrent {
         // Eligible attempts have their own response deadlines. Removing a
         // failed attempt also removes its claim on the remaining time.
         if fetch.info.is_none()
-            && (fetch.peers.values().any(|p| p.started_in_time || p.waited)
+            && (fetch.budget_waiting
+                || fetch.peers.values().any(|p| p.started_in_time || p.waited)
                 || fetch.attached.values().any(|(_, handoff)| *handoff))
         {
             fetch.total_deadline
@@ -196,6 +206,55 @@ impl Torrent {
     }
 }
 impl Fetch {
+    fn metadata_cap(&self) -> u32 {
+        (MAX_META.min(self.budget.limit()) - self.info_prefix.len() - 1) as u32
+    }
+
+    fn reclaim_budget(&mut self) {
+        let target: usize = self.peers.values().map(|p| p.budget_cap).sum();
+        self.budget.shrink_to(target);
+    }
+
+    fn reserve_peer_budget(
+        &mut self,
+        id: ConnectionId,
+        required: usize,
+        preferred: usize,
+    ) -> Option<bool> {
+        let current_cap = self.peers[&id].budget_cap;
+        if required <= current_cap {
+            return Some(true);
+        }
+        let mut other = self.budget.held() - current_cap;
+        if other + required > self.budget.limit() {
+            let priority = self
+                .peers
+                .iter()
+                .filter(|(_, p)| p.budget_cap > 0)
+                .map(|(&pid, _)| pid)
+                .min_by_key(|pid| pid.0);
+            if priority.is_some_and(|pid| pid != id) {
+                return Some(false);
+            }
+            // Free younger peer buffers within this magnet so its priority peer
+            // can finish within the session limit without intra-magnet deadlock.
+            for (&other_id, peer) in &mut self.peers {
+                if other_id != id && peer.budget_cap > 0 {
+                    peer.reset_transfer();
+                }
+            }
+            self.reclaim_budget();
+            other = self.budget.held() - current_cap;
+            assert_eq!(other, 0);
+        }
+        if let Some(total) = self.budget.try_reserve(other + required, other + preferred) {
+            self.peers.get_mut(&id).expect("metadata peer").budget_cap = total - other;
+            Some(true)
+        } else {
+            None
+        }
+    }
+
     fn receive(
         &mut self,
         now: Instant,
@@ -209,12 +268,10 @@ impl Fetch {
         let start = self.info_prefix.len();
         let offset = start + (piece * metadata::PIECE_LENGTH) as usize;
         let end = offset + data.len();
-        // Grow only as replies arrive, including room for the outer dictionary end.
+        assert!(end < peer.budget_cap, "unreserved metadata buffer growth");
+        // Grow only within the session-reserved capacity, leaving room for the outer 'e'.
         if end + 1 > peer.bytes.capacity() {
-            let capacity = (2 * peer.bytes.capacity())
-                .max(end + 1)
-                .min(start + size as usize + 1);
-            peer.bytes.reserve_exact(capacity - peer.bytes.len());
+            peer.bytes.reserve_exact(peer.budget_cap - peer.bytes.len());
         }
         if peer.bytes.is_empty() {
             peer.started_in_time = now < self.idle_deadline;
@@ -231,6 +288,7 @@ impl Fetch {
             return Ok(());
         }
         let bytes = std::mem::take(&mut peer.bytes);
+        peer.budget_cap = 0;
         if !self.hash.matches_info_bytes(&bytes[start..]) {
             return Err(invalid_data_text("metadata info hash mismatch"));
         }
@@ -247,10 +305,10 @@ impl Fetch {
             return Err(crate::engine::profile::AdmissionError::PrivateMagnet.into());
         }
         for peer in self.peers.values_mut() {
-            peer.bytes = Vec::new();
-            peer.requested.clear();
-            peer.next_piece = 0;
+            peer.reset_transfer();
         }
+        self.budget.release();
+        self.budget_waiting = false;
         self.hash = known;
         self.idle_deadline = now + METADATA_IDLE_TIMEOUT;
         // Index once: a large file tree must not be walked for every peer event.
@@ -341,6 +399,7 @@ impl Fetch {
                 }
                 let handoff = if let Some(old) = replaces {
                     let peer = self.peers.remove(&old).expect("metadata replacement");
+                    self.reclaim_budget();
                     actions.push(Action::Disconnect { id: old });
                     peer.next_piece != 0
                 } else {
@@ -385,6 +444,8 @@ impl Fetch {
                         budget: UnsolicitedBudget::new(),
                         size: None,
                         bytes: Vec::new(),
+                        budget_cap: 0,
+                        budget_paused: false,
                         requested: Vec::new(),
                         retry: Vec::new(),
                         serial: false,
@@ -422,8 +483,10 @@ impl Fetch {
             Input::PeerClosed { id } => {
                 self.peers.remove(&id);
                 self.attached.remove(&id);
+                self.reclaim_budget();
             }
             Input::Frame { id, msg } => {
+                let cap = self.metadata_cap();
                 if let Some(peer) = self.peers.get_mut(&id) {
                     let result = if self.info.is_some()
                         && matches!(
@@ -432,7 +495,6 @@ impl Fetch {
                         ) {
                         self.hash_frame(now, id, &msg)
                     } else {
-                        let cap = (MAX_META - self.info_prefix.len() - 1) as u32;
                         match peer.frame(&msg, cap) {
                             Ok(Some((piece, bytes))) => self.receive(now, id, piece, bytes),
                             Ok(None) => Ok(()),
@@ -445,6 +507,7 @@ impl Fetch {
                         }
                         self.error = Some(error.to_string());
                         self.peers.remove(&id);
+                        self.reclaim_budget();
                         actions.push(Action::Disconnect { id });
                     }
                 }
@@ -502,6 +565,13 @@ impl Fetch {
             actions.push(Action::Disconnect { id });
             false
         });
+        self.reclaim_budget();
+        if fetching && self.budget.should_yield() {
+            for peer in self.peers.values_mut() {
+                peer.reset_transfer();
+            }
+            self.budget.release();
+        }
         if let Some(info) = &self.info {
             let piece_length = info.layout().piece_length();
             actions.push(Action::MetadataProgress {
@@ -605,19 +675,67 @@ impl Fetch {
         // after discovery cannot create another round of waiting sources.
         let queue_open =
             now < self.idle_deadline || large.is_some_and(|id| self.peers[&id].started_in_time);
-        for (&id, peer) in &mut self.peers {
-            if fetching && queue_open && peer.large() && large != Some(id) {
-                peer.waited = true;
+        let blocked_by_priority = fetching && self.budget.is_blocked_by_priority();
+        self.budget_waiting = blocked_by_priority;
+        let start = self.info_prefix.len();
+        let mut order: Vec<ConnectionId> = self.peers.keys().copied().collect();
+        order.sort_unstable_by_key(|id| id.0);
+        for id in order {
+            {
+                let peer = self.peers.get_mut(&id).expect("metadata peer");
+                peer.budget_paused = false;
+                if fetching && queue_open && peer.large() && large != Some(id) {
+                    peer.waited = true;
+                }
             }
-            while peer.capacity > 0 {
-                if fetching
-                    && peer.pending.is_empty()
-                    && peer.requested.is_empty()
-                    && let (Some(size), Some(ext)) = (peer.size, peer.remote.id_for(b"ut_metadata"))
-                    && (size <= SMALL_METADATA || large == Some(id))
-                {
-                    peer.request_batch(size, ext)?;
-                    peer.deadline = now + REQUEST_TIMEOUT;
+            loop {
+                let request = {
+                    let peer = &self.peers[&id];
+                    if peer.capacity > 0
+                        && fetching
+                        && peer.pending.is_empty()
+                        && peer.requested.is_empty()
+                        && let (Some(size), Some(ext)) =
+                            (peer.size, peer.remote.id_for(b"ut_metadata"))
+                        && (size <= SMALL_METADATA || large == Some(id))
+                    {
+                        Some((size, ext, peer.next_batch_budget(start, size)))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((size, ext, (required, preferred))) = request {
+                    if blocked_by_priority {
+                        self.peers
+                            .get_mut(&id)
+                            .expect("metadata peer")
+                            .budget_paused = true;
+                    } else {
+                        match self.reserve_peer_budget(id, required, preferred) {
+                            Some(true) => {
+                                let peer = self.peers.get_mut(&id).expect("metadata peer");
+                                peer.request_batch(size, ext)?;
+                                peer.deadline = now + REQUEST_TIMEOUT;
+                            }
+                            Some(false) => {
+                                self.peers
+                                    .get_mut(&id)
+                                    .expect("metadata peer")
+                                    .budget_paused = true;
+                            }
+                            None => {
+                                self.peers
+                                    .get_mut(&id)
+                                    .expect("metadata peer")
+                                    .budget_paused = true;
+                                self.budget_waiting = true;
+                            }
+                        }
+                    }
+                }
+                let peer = self.peers.get_mut(&id).expect("metadata peer");
+                if peer.capacity == 0 {
+                    break;
                 }
                 let Some(msg) = peer.pending.pop_front() else {
                     break;
@@ -625,6 +743,9 @@ impl Fetch {
                 peer.capacity -= 1;
                 actions.push(Action::Send { id, msg });
             }
+        }
+        if self.budget_waiting {
+            self.idle_deadline = now + METADATA_IDLE_TIMEOUT;
         }
         if let Some(at) = self
             .peers
@@ -685,6 +806,35 @@ impl Peer {
         self.large() && !self.serial
     }
 
+    fn reset_transfer(&mut self) {
+        self.bytes = Vec::new();
+        self.budget_cap = 0;
+        self.budget_paused = false;
+        self.requested.clear();
+        self.retry.clear();
+        self.serial = false;
+        self.next_piece = 0;
+    }
+
+    fn next_batch_budget(&self, start: usize, size: u32) -> (usize, usize) {
+        if !self.retry.is_empty() {
+            return (self.budget_cap, self.budget_cap);
+        }
+        let window = if self.pipelined() { METADATA_WINDOW } else { 1 };
+        let end_piece = (self.next_piece + window.min(self.capacity) as u32)
+            .min(size.div_ceil(metadata::PIECE_LENGTH));
+        let end =
+            start + ((end_piece as usize) * metadata::PIECE_LENGTH as usize).min(size as usize);
+        let required = end + 1;
+        let max_cap = start + size as usize + 1;
+        let preferred = if required <= self.budget_cap {
+            self.budget_cap
+        } else {
+            (2 * self.budget_cap).max(required).min(max_cap)
+        };
+        (required, preferred)
+    }
+
     fn timeout(&self, fetching: bool) -> Option<Instant> {
         if !fetching {
             return self.hashes.map(|_| self.deadline);
@@ -692,7 +842,7 @@ impl Peer {
         if self.size.is_none() || self.remote.id_for(b"ut_metadata").is_none() {
             return Some(self.deadline);
         }
-        if self.next_piece == 0 {
+        if self.next_piece == 0 || (self.budget_paused && self.requested.is_empty()) {
             return None;
         }
         Some(self.deadline)

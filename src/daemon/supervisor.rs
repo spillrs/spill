@@ -225,6 +225,7 @@ impl Supervisor {
             // Additional online seeds must not raise the live transport budget.
             peers: config.session_peers.unwrap_or(total.min(64) * config.peers),
             payload_bytes: total * config.write_queue_bytes,
+            metadata_memory_bytes: config.metadata_memory_bytes,
             ..Default::default()
         };
         let mapping = config.port_mapping.then(|| {

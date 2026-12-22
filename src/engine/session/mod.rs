@@ -9,6 +9,7 @@ pub(in crate::engine) mod dial;
 pub(in crate::engine) mod incoming;
 mod listener;
 pub(in crate::engine) mod lsd;
+pub(in crate::engine) mod metadata_budget;
 pub mod port_map;
 pub(in crate::engine) mod udp;
 pub(in crate::engine) mod utp;
@@ -190,6 +191,10 @@ pub struct Limits {
     pub pending_dials: usize,
     /// Sum of admitted writer-queue ceilings, not total process RSS.
     pub payload_bytes: usize,
+    /// Aggregate receive-buffer budget for concurrent magnet metadata
+    /// resolutions (both downloads and `inspect` calls). Allocated
+    /// incrementally as blocks arrive; not a total process RSS cap.
+    pub metadata_memory_bytes: usize,
     pub handshake_timeout: Duration,
 }
 impl Default for Limits {
@@ -205,6 +210,7 @@ impl Default for Limits {
             // Allocated on demand; peer and whole-piece scratch buffers are
             // additional RSS, not covered by this reservation ceiling.
             payload_bytes: 2 * 1024 * 1024 * 1024,
+            metadata_memory_bytes: crate::engine::profile::MAX_META,
             handshake_timeout: Duration::from_secs(15),
         }
     }
@@ -497,6 +503,7 @@ struct Shared {
     upload_reads: Arc<Semaphore>,
     peer_slots: Arc<Semaphore>,
     seed_files: Arc<crate::engine::provisioning::seed_files::Pool>,
+    metadata_budget: Arc<metadata_budget::Budget>,
     address: SocketAddr,
     incoming: Arc<Mutex<incoming::Incoming>>,
     utp_enabled: bool,
@@ -520,6 +527,12 @@ struct Shared {
 impl Session {
     /// Binding the caller-supplied address is explicit network consent.
     pub async fn bind(network: NetworkOptions, limits: Limits) -> io::Result<Self> {
+        if limits.metadata_memory_bytes < crate::engine::profile::MIN_METADATA_MEMORY_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "metadata_memory_bytes must be at least 65536",
+            ));
+        }
         if let Some(dht) = &network.dht {
             dht.validate(network.listen)?;
         }
@@ -683,6 +696,7 @@ impl Shared {
             upload_reads: Arc::new(Semaphore::new(UPLOAD_READ_CONCURRENCY)),
             peer_slots: Arc::new(Semaphore::new(limits.peers.min(Semaphore::MAX_PERMITS))),
             seed_files: Arc::default(),
+            metadata_budget: Arc::new(metadata_budget::Budget::new(limits.metadata_memory_bytes)),
             address,
             incoming: Arc::default(),
             utp_enabled: false,
@@ -940,6 +954,7 @@ impl Session {
                 incoming: shared.incoming.clone(),
                 peer_slots: shared.peer_slots.clone(),
                 seed_files: shared.seed_files.clone(),
+                metadata_budget: shared.metadata_budget.clone(),
                 advertised_port: shared.advertised_port.subscribe(),
                 mapping: shared.mapping_status.clone(),
                 sockets,

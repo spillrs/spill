@@ -1403,6 +1403,202 @@ async fn large_magnet_yields_at_half_time_with_one_slot_or_a_replaced_standby() 
 }
 
 #[tokio::test]
+async fn session_metadata_memory_budget_bounds_and_serializes_concurrent_magnets() {
+    use crate::v2_peer as raw;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        // Reject budgets below the minimum.
+        let bad = Session::bind(
+            NetworkOptions {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                allow_local_network: true,
+                utp: false,
+                ..Default::default()
+            },
+            Limits {
+                metadata_memory_bytes: 1024,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(bad.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+
+        // A custom-parsed magnet whose tracker prefix exceeds the session
+        // metadata budget must fail cleanly with InvalidInput instead of panicking.
+        let small_session = session_with_limits(Limits {
+            metadata_memory_bytes: 64 * 1024,
+            ..Default::default()
+        })
+        .await;
+        let mut huge_uri = format!(
+            "magnet:?xt=urn:btih:{}",
+            "0123456789abcdef0123456789abcdef01234567"
+        );
+        for i in 0..80 {
+            huge_uri.push_str(&format!("&tr=http%3A%2F%2F127.0.0.1%3A9%2F{:0>900}", i));
+        }
+        let huge_magnet = Magnet::parse(
+            &huge_uri,
+            spill::protocol::magnet::Limits {
+                max_input_bytes: 128 * 1024,
+                max_parameters: 256,
+                max_component_bytes: 4096,
+            },
+        )
+        .unwrap();
+        let huge_handle = small_session
+            .inspect(huge_magnet, Profile::default(), settings())
+            .unwrap();
+        assert_eq!(
+            huge_handle.wait_metadata().await.unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        small_session.shutdown().await.unwrap();
+
+        // Two ~512 KiB magnets contending for a 640 KiB budget: both grow
+        // incrementally until the budget fills, then the younger magnet yields
+        // its partial buffer to the priority borrower and resumes after it finishes.
+        let meta_a = padded_manifest(32 * 16384);
+        let meta_b = padded_manifest(32 * 16384 + 1);
+        let info_a = meta_a.info_bytes().to_vec();
+        let info_b = meta_b.info_bytes().to_vec();
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let oversized = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (url_a, tracker_a) = metadata_peer::tracker(&[listener_a.local_addr().unwrap()]).await;
+        let (url_b, tracker_b) = metadata_peer::tracker(&[listener_b.local_addr().unwrap()]).await;
+
+        let session = session_with_limits(Limits {
+            metadata_memory_bytes: 640 * 1024,
+            ..Default::default()
+        })
+        .await;
+
+        let handle_a = session
+            .inspect(
+                magnet(&meta_a, "v1", &url_a),
+                Profile::default(),
+                settings(),
+            )
+            .unwrap();
+        let mut peer_a =
+            advertise(&listener_a, meta_a.info_hash().wire_key(), 91, info_a.len()).await;
+        // Stop at piece 15 (~257 KiB reserved) before the next doubling step.
+        for piece in 0..15 {
+            assert_eq!(requested(&mut peer_a).await, piece);
+            answer(&mut peer_a, &info_a, piece).await;
+        }
+        assert_eq!(requested(&mut peer_a).await, 15);
+
+        let handle_b = session
+            .inspect(
+                magnet(&meta_b, "v1", &url_b),
+                Profile::default(),
+                settings(),
+            )
+            .unwrap();
+        let mut peer_b =
+            advertise(&listener_b, meta_b.info_hash().wire_key(), 92, info_b.len()).await;
+        // Both magnets now hold ~257 KiB (~514 KiB of 640 KiB total).
+        for piece in 0..15 {
+            assert_eq!(requested(&mut peer_b).await, piece);
+            answer(&mut peer_b, &info_b, piece).await;
+        }
+        assert_eq!(requested(&mut peer_b).await, 15);
+
+        // Answer piece 15 on both peers, then serve remaining requests concurrently.
+        answer(&mut peer_a, &info_a, 15).await;
+        answer(&mut peer_b, &info_b, 15).await;
+        let b_restarted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let b_restarted_flag = b_restarted.clone();
+        let serve =
+            |mut peer: tokio::net::TcpStream,
+             info: Vec<u8>,
+             flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>| async move {
+                while let Ok(frame) = raw::frame(&mut peer).await {
+                    if frame.starts_with(&[20, 3]) {
+                        let piece = request_piece(&frame);
+                        if piece == 0
+                            && let Some(flag) = &flag
+                        {
+                            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        answer(&mut peer, &info, piece).await;
+                    }
+                }
+            };
+        let task_a = tokio::spawn(serve(peer_a, info_a.clone(), None));
+        let task_b = tokio::spawn(serve(peer_b, info_b.clone(), Some(b_restarted_flag)));
+
+        assert_eq!(handle_a.wait_metadata().await.unwrap().info_bytes(), info_a);
+        assert_eq!(handle_b.wait_metadata().await.unwrap().info_bytes(), info_b);
+        assert!(
+            b_restarted.load(std::sync::atomic::Ordering::Relaxed),
+            "younger magnet must yield and restart from piece 0 under budget contention"
+        );
+        task_a.abort();
+        task_b.abort();
+        tracker_a.abort();
+        tracker_b.abort();
+
+        // A peer advertising metadata above the session budget is rejected.
+        let small_meta = padded_manifest(16384);
+        let (over_url, over_tracker) =
+            metadata_peer::tracker(&[oversized.local_addr().unwrap()]).await;
+        let over_handle = session
+            .inspect(
+                magnet(&small_meta, "v1", &over_url),
+                Profile::default(),
+                settings(),
+            )
+            .unwrap();
+        let mut over_peer = advertise(
+            &oversized,
+            small_meta.info_hash().wire_key(),
+            93,
+            700 * 1024,
+        )
+        .await;
+        assert!(raw::frame(&mut over_peer).await.is_err());
+        over_handle.stop().await.unwrap();
+        over_tracker.abort();
+
+        // Intra-magnet contention: two concurrent ~400 KiB peers inside one
+        // magnet under the 640 KiB budget must not deadlock.
+        let meta_c = padded_manifest(25 * 16384);
+        let info_c = meta_c.info_bytes().to_vec();
+        let c1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let c2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (url_c, tracker_c) =
+            metadata_peer::tracker(&[c1.local_addr().unwrap(), c2.local_addr().unwrap()]).await;
+        let handle_c = session
+            .inspect(
+                magnet(&meta_c, "v1", &url_c),
+                Profile::default(),
+                settings(),
+            )
+            .unwrap();
+        let mut peer_c1 = advertise(&c1, meta_c.info_hash().wire_key(), 94, info_c.len()).await;
+        let mut peer_c2 = advertise(&c2, meta_c.info_hash().wire_key(), 95, info_c.len()).await;
+        for piece in 0..15 {
+            assert_eq!(requested(&mut peer_c1).await, piece);
+            assert_eq!(requested(&mut peer_c2).await, piece);
+            answer(&mut peer_c1, &info_c, piece).await;
+            answer(&mut peer_c2, &info_c, piece).await;
+        }
+        let task_c1 = tokio::spawn(serve(peer_c1, info_c.clone(), None));
+        let task_c2 = tokio::spawn(serve(peer_c2, info_c.clone(), None));
+        assert_eq!(handle_c.wait_metadata().await.unwrap().info_bytes(), info_c);
+        task_c1.abort();
+        task_c2.abort();
+        tracker_c.abort();
+
+        session.shutdown().await.unwrap();
+    })
+    .await
+    .expect("session metadata memory budget");
+}
+
+#[tokio::test]
 async fn small_magnet_requests_stay_serial_and_independent_of_conflicting_sizes() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let meta = padded_manifest(3 * 16384);

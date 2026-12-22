@@ -149,6 +149,7 @@ pub(in crate::engine) enum Networking {
 }
 pub(in crate::engine) struct Network {
     pub(in crate::engine) seed_files: Arc<crate::engine::provisioning::seed_files::Pool>,
+    pub(in crate::engine) metadata_budget: Arc<crate::engine::session::metadata_budget::Budget>,
     pub(in crate::engine) peer_slots: Arc<tokio::sync::Semaphore>,
     pub(in crate::engine) incoming:
         Arc<std::sync::Mutex<crate::engine::session::incoming::Incoming>>,

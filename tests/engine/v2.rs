@@ -1061,6 +1061,51 @@ async fn unsupported_resume_format_rechecks_bound_payload_instead_of_trusting_sa
 }
 
 #[tokio::test]
+async fn full_shutdown_checkpoint_requires_online_completion_before_marking_synced() {
+    use spill::protocol::resume;
+    let meta = spill::engine::parse_owned(V2).unwrap();
+    let root = Temp::new();
+    install(&root);
+
+    // Offline verification shuts down the writer with every bit set but no flush.
+    let offline = Session::offline(Limits::default());
+    let mut opts = options(&meta, Destination::AdoptPartial(root.0.clone()));
+    opts.run = RunPolicy::Recheck;
+    let checked = offline.admit(opts).unwrap();
+    checked.join().await.unwrap();
+    let state = checked.recovery().unwrap();
+    offline.shutdown().await.unwrap();
+    let record = state.resume.as_ref().unwrap();
+    let saved = resume::decode(&meta, record).unwrap();
+    assert_eq!(saved.verified, [0xfc]);
+    assert_eq!(
+        *record,
+        resume::encode(&meta, &saved.verified, &saved.fingerprint).unwrap()
+    );
+
+    let online = session().await;
+    let mut opts = options(
+        &meta,
+        Destination::Recover {
+            root: root.0.clone(),
+            state,
+        },
+    );
+    opts.run = RunPolicy::UntilComplete;
+    let completed = online.admit(opts).unwrap();
+    completed.join().await.unwrap();
+    let mut record = completed.recovery().unwrap().resume.unwrap();
+    assert_eq!(&record[..8], b"SPILLS01");
+    assert_eq!(
+        resume::decode(&meta, &record).unwrap().fingerprint,
+        saved.fingerprint
+    );
+    record[..8].copy_from_slice(b"SPILLR01");
+    assert!(resume::decode(&meta, &record).is_err());
+    online.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn resume_recovery_and_offline_recheck_verify_v2_disk_content() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let meta = spill::engine::parse_owned(V2).unwrap();

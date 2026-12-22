@@ -31,6 +31,7 @@ def main():
     parser.add_argument("--allow-tmpfs", action="store_true")
     parser.add_argument("--keep", action="store_true", help="retain payloads and catalog entries after success")
     parser.add_argument("--files", type=int, default=60_001, help="many-files total count (1..2000000)")
+    parser.add_argument("--directories", type=int, default=1, help="many-files payload directories (1 keeps the flat layout)")
     parser.add_argument("--nonempty", type=int, default=1, help="many-files payloads of 256 KiB each")
     parser.add_argument("--soak-seconds", type=float, default=60, help="completed multi-torrent soak duration")
     parser.add_argument("--timeout", type=float, default=300, help="seconds per completion/restart stage")
@@ -40,6 +41,8 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.nonempty <= args.files <= 2_000_000 or args.soak_seconds < 0 or args.timeout <= 0:
         parser.error("invalid file count, soak duration or timeout")
+    if not 1 <= args.directories <= args.files or (args.scenario != "many-files" and args.directories != 1):
+        parser.error("--directories requires many-files and cannot exceed --files")
     if args.release:
         subprocess.run(["cargo", "build", "--release", "--locked"], check=True)
         args.daemon = pathlib.Path("target/release/spill")
@@ -61,8 +64,13 @@ def main():
         parser.error("piece length must divide the 16 MiB fixtures")
     if not multi and args.piece_length != len(CHUNK):
         parser.error("--piece-length is only supported by multi-torrent")
+
+    def directory(index):
+        return "" if args.directories == 1 else f"dir-{index * args.directories // args.files:05}/"
+
+    empty = args.files - args.nonempty
     sizes = ({"large.bin": 256 * 1024**2} | {f"payload-{i:02}.bin": 16 * 1024**2 for i in range(32)}
-             if multi else {f"many-files/payload-{i}.bin": len(CHUNK) for i in range(args.nonempty)})
+             if multi else {f"many-files/{directory(empty + i)}payload-{i}.bin": len(CHUNK) for i in range(args.nonempty)})
     downloads, seeds = (4, 33) if multi else (1, 1)
     limit = 4 * 1024**2 if multi else 0
     result = {
@@ -79,6 +87,8 @@ def main():
         "completed_soak_seconds": args.soak_seconds if multi else 0,
         "samples": [],
     }
+    if not multi:
+        result["directories"] = args.directories
     requests = 0
     request_lock = threading.Lock()
     udp_sources = set()
@@ -207,7 +217,7 @@ def main():
                         b"pieces": piece_hash * (size // args.piece_length)}
                 documents.append((name, {b"info": info, b"url-list": f"http://127.0.0.1:{server.server_port}/{name}".encode()}))
         else:
-            entries = [{b"path": [pathlib.Path(name).name.encode()], b"length": size} for name, size in sizes.items()]
+            entries = [{b"path": name.encode().split(b"/")[1:], b"length": size} for name, size in sizes.items()]
             info = {b"name": b"many-files", b"files": entries, b"piece length": len(CHUNK), b"pieces": piece_hash * args.nonempty}
             documents = [("many-files", {b"info": info, b"url-list": f"http://127.0.0.1:{server.server_port}/".encode()})]
         for name, document in documents:
@@ -218,9 +228,13 @@ def main():
                 # Insert empty files without keeping millions of Python dictionaries alive.
                 start = meta.index(b"5:filesl") + len(b"5:filesl")
                 data = bytearray(meta[:start])
-                for i in range(args.files - args.nonempty):
+                for i in range(empty):
                     path = f"empty-{i:05}".encode()
-                    data.extend(b"d6:lengthi0e4:pathl%d:%see" % (len(path), path))
+                    folder = directory(i).rstrip("/").encode()
+                    data.extend(b"d6:lengthi0e4:pathl")
+                    if folder:
+                        data.extend(b"%d:%s" % (len(folder), folder))
+                    data.extend(b"%d:%see" % (len(path), path))
                 data.extend(meta[start:])
                 meta = data
             (root / f"{name}.torrent").write_bytes(meta)
@@ -235,10 +249,12 @@ def main():
         result["all_sha256_match"] = True
         if not multi:
             count = 0
-            with os.scandir(root / "downloads/many-files") as entries:
-                for entry in entries:
-                    assert entry.stat().st_size == sizes.get(f"many-files/{entry.name}", 0)
-                    count += 1
+            for i in range(args.directories):
+                folder = "" if args.directories == 1 else f"dir-{i:05}/"
+                with os.scandir(root / "downloads/many-files" / folder) as entries:
+                    for entry in entries:
+                        assert entry.stat().st_size == sizes.get(f"many-files/{folder}{entry.name}", 0)
+                        count += 1
             assert count == args.files
             result["checkpoint"] = checkpoint(ids[0])
         before_requests = requests

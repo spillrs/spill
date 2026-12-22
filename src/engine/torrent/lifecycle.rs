@@ -1,7 +1,8 @@
 use super::*;
 use crate::engine::{
     provisioning::{self, FileStorage},
-    storage::writer::{Storage, Writer},
+    selection::FilePriority,
+    storage::writer::{Recovery, Storage, Writer},
 };
 use std::fs::File;
 use tokio::sync::Semaphore;
@@ -45,7 +46,7 @@ pub(super) struct Context {
     pub seeding_since: Arc<observation::SeedingTimer>,
     pub metadata: watch::Sender<Metadata>,
     pub recovery: Arc<std::sync::Mutex<Option<RecoveryState>>>,
-    pub inspection: bool,
+    pub inspection: Inspection,
     pub retirement: crate::engine::session::Retirement,
 }
 
@@ -98,6 +99,8 @@ pub(super) async fn run(
                 .resolve(
                     &mut resources.metadata,
                     magnet,
+                    (context.inspection == Inspection::RequirePieceLayers)
+                        .then_some(&context.retirement),
                     &options,
                     context.bandwidth.clone(),
                     &mut context.direct_peers,
@@ -114,12 +117,13 @@ pub(super) async fn run(
                 other => other?,
             };
             assert!(magnet.info_hash().matches_info_bytes(meta.info_bytes()));
-            let serving = options.run != RunPolicy::Recheck && !context.inspection;
+            let serving =
+                options.run != RunPolicy::Recheck && context.inspection == Inspection::None;
             if !serving {
                 resources.metadata.drain().await?;
                 context.networking = Networking::Recheck;
             }
-            context.retirement.resolve(&meta, serving)?;
+            context.retirement.resolve(meta.info_hash(), serving)?;
             if options.settings.file_priorities.is_empty()
                 && let Some(ranges) = magnet.select_only()
             {
@@ -159,7 +163,7 @@ pub(super) async fn run(
         s.progress.layers_pending = meta.layers_pending();
         s.progress.total_bytes = meta.layout().total_length();
     });
-    if context.inspection {
+    if context.inspection != Inspection::None {
         context
             .status
             .send_modify(|s| s.progress.exit = Some(TorrentExit::MetadataResolved));
@@ -196,8 +200,6 @@ pub(super) async fn run(
                 Storage::Remote(Box::new(remote)),
                 meta.clone(),
                 options.profile,
-                false,
-                None,
                 Persistence {
                     resolved: Some(Box::new(move |meta| resolved(meta))),
                     ..Default::default()
@@ -210,6 +212,8 @@ pub(super) async fn run(
         local => (Some(local), Vec::new()),
     };
     let completed_announces = if let Some(destination) = destination.0 {
+        let fresh = matches!(destination, Destination::Create(_));
+        let selected = matches!(destination, Destination::AdoptSelected(_));
         let prepared_meta = meta.clone();
         let recovery = context.recovery.clone();
         let binding_callback = options.persistence.binding.take();
@@ -263,12 +267,14 @@ pub(super) async fn run(
                     record(storage.binding())?;
                     Ok(storage)
                 }
-                Destination::AdoptPartial(root) => provisioning::adopt_partial_cancellable(
-                    File::open(root)?,
-                    &prepared_meta,
-                    record,
-                    canceled,
-                ),
+                Destination::AdoptPartial(root) | Destination::AdoptSelected(root) => {
+                    provisioning::adopt_partial_cancellable(
+                        File::open(root)?,
+                        &prepared_meta,
+                        record,
+                        canceled,
+                    )
+                }
                 Destination::Recover { root, state } => {
                     if state.binding.is_adopt_partial() && state.resume.is_none() {
                         provisioning::resume_adopt_partial(
@@ -319,12 +325,26 @@ pub(super) async fn run(
         if let Networking::Online(network) = &context.networking {
             storage.set_seed_pool(network.seed_files.clone());
         }
+        let scan = if options.run == RunPolicy::Recheck {
+            Recovery::Full
+        } else if fresh {
+            Recovery::Scan(Vec::new())
+        } else if selected {
+            Recovery::Scan(
+                selection
+                    .piece_priorities()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &p)| (p != FilePriority::Skip).then_some(i as u32))
+                    .collect(),
+            )
+        } else {
+            resume.map_or(Recovery::Full, Recovery::Resume)
+        };
         resources.runtime.writer = Some(Writer::spawn(
-            Storage::Local(Arc::new(storage)),
+            Storage::Local(Arc::new(storage), scan),
             meta.clone(),
             options.profile,
-            options.run == RunPolicy::Recheck,
-            resume,
             Persistence {
                 checkpoint: Some(Box::new(move |resume| {
                     if let Some(callback) = &checkpoint {

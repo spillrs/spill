@@ -2,7 +2,7 @@ use crate::{metadata_peer, payload::Temp};
 use spill::{
     engine::{
         profile::Profile,
-        session::{Limits, NetworkOptions, PeerEncryption, Session},
+        session::{InspectOptions, Limits, NetworkOptions, PeerEncryption, Session},
         settings::TorrentSettings,
         torrent::{Destination, TorrentOptions, TorrentSource},
     },
@@ -407,6 +407,215 @@ async fn metadata_resolution_preserves_pending_dials_and_inflight_handshakes() {
     })
     .await
     .expect("pending sockets and inflight handshakes acquire v2 layers");
+}
+
+#[tokio::test]
+async fn hybrid_inspection_authenticates_piece_layers_without_payload() {
+    use spill::engine::create::{self, Format, Options};
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let root = Temp::new();
+        std::fs::write(root.0.join("a"), vec![1; 65535]).unwrap();
+        std::fs::write(root.0.join("b"), vec![2; 70001]).unwrap();
+        let session = session().await;
+        for (topic, piece_length, hashes) in [
+            ("v1", 32768, 5),
+            ("dual", 32768, 5),
+            ("v2", 32768, 5),
+            // Both files fit in one piece each; a v1-only peer suffices.
+            ("v1", 131072, 0),
+        ] {
+            let options = Options {
+                format: Format::Hybrid,
+                piece_length,
+                ..Default::default()
+            };
+            let created = create::create(&root.0, &options, &mut |_, _| Ok(())).unwrap();
+            let meta = spill::engine::parse_owned(&created.metainfo).unwrap();
+            let (address, source) = source(&meta, if hashes == 0 { 7 } else { 0 }).await;
+            let mut opts =
+                InspectOptions::new(magnet(&meta, topic, "http://example.invalid/announce"));
+            opts.settings = TorrentSettings {
+                trackers: false,
+                ..settings()
+            };
+            opts.initial_peers.push(address);
+            opts.require_piece_layers = true;
+            let handle = session.inspect_with(opts).unwrap();
+            let resolved = handle.wait_metadata().await.unwrap();
+            assert!(handle.outcome().await.cleanup_complete);
+            assert!(!resolved.layers_pending(), "{topic}");
+            let progress = handle.snapshot().progress;
+            assert_eq!(progress.downloaded_bytes, 0);
+            assert_eq!(progress.hash_total_bytes, hashes * 32);
+            assert_eq!(progress.hash_bytes, progress.hash_total_bytes);
+            for piece in 0..meta.layout().piece_count() {
+                assert_eq!(resolved.verification(piece), meta.verification(piece));
+            }
+            source.abort();
+        }
+        session.shutdown().await.unwrap();
+    })
+    .await
+    .expect("hybrid metadata inspection");
+}
+
+#[tokio::test]
+async fn hybrid_inspection_routes_inbound_hashes_after_v1_bootstrap() {
+    use crate::v2_peer as raw;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let meta = spill::engine::parse_owned(HYBRID).unwrap();
+        let (address, source) = source(&meta, 7).await;
+        let (url, tracker) = metadata_peer::tracker(&[address]).await;
+        let session = session().await;
+        let mut opts = InspectOptions::new(magnet(&meta, "v1", &url));
+        opts.settings = settings();
+        opts.require_piece_layers = true;
+        let mut handle = session.inspect_with(opts).unwrap();
+        while !handle.snapshot().progress.info_validated {
+            assert!(handle.changed().await);
+        }
+        assert!(session.torrent(meta.info_hash()).is_some());
+        let key = meta.info_hash().v2().unwrap().wire_key();
+        for corrupt in [true, false] {
+            let mut peer = tokio::net::TcpStream::connect(session.local_addr())
+                .await
+                .unwrap();
+            raw::initiate(&mut peer, key, 91 + u8::from(corrupt), false).await;
+            let request = raw::next(&mut peer, 21).await;
+            let mut reply = metadata_peer::hash_reply(&meta, &request[1..]);
+            if corrupt {
+                reply[48] ^= 1;
+            }
+            raw::send(&mut peer, 22, &reply).await;
+            if corrupt {
+                assert!(raw::frame(&mut peer).await.is_err());
+                assert!(handle.metainfo().is_none());
+            }
+        }
+        assert!(!handle.wait_metadata().await.unwrap().layers_pending());
+        assert!(handle.outcome().await.cleanup_complete);
+        session.shutdown().await.unwrap();
+        tracker.abort();
+        source.abort();
+    })
+    .await
+    .expect("inbound v2 peer supplies authenticated hybrid layers");
+}
+
+#[tokio::test]
+async fn hybrid_inspection_without_hash_peers_releases_both_keys_on_stop_or_timeout() {
+    tokio::time::timeout(Duration::from_secs(75), async {
+        let meta = spill::engine::parse_owned(HYBRID).unwrap();
+        let (address, source) = source(&meta, 7).await;
+        let (url, tracker) = metadata_peer::tracker(&[address]).await;
+        let session = session().await;
+        let mut opts = InspectOptions::new(magnet(&meta, "v1", &url));
+        opts.settings = settings();
+        let handle = session.inspect_with(opts.clone()).unwrap();
+        assert!(handle.wait_metadata().await.unwrap().layers_pending());
+        assert!(handle.outcome().await.cleanup_complete);
+
+        opts.require_piece_layers = true;
+        for cancel in [true, false] {
+            let mut handle = session.inspect_with(opts.clone()).unwrap();
+            while !handle.snapshot().progress.info_validated {
+                assert!(handle.changed().await);
+            }
+            assert!(handle.metainfo().is_none());
+            if cancel {
+                handle.stop().await.unwrap();
+            } else {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(46)).await;
+                tokio::time::resume();
+                assert_eq!(
+                    handle.wait_metadata().await.err().unwrap().kind(),
+                    std::io::ErrorKind::TimedOut
+                );
+            }
+            assert!(handle.outcome().await.cleanup_complete);
+            assert!(session.torrents().is_empty());
+        }
+        session.shutdown().await.unwrap();
+        tracker.abort();
+        source.abort();
+    })
+    .await
+    .expect("hybrid inspection cleanup");
+}
+
+#[tokio::test]
+async fn hybrid_inspection_retries_direct_v2_peer_without_direct_backoff() {
+    use crate::v2_peer as raw;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let meta = spill::engine::parse_owned(HYBRID).unwrap();
+        let v2_key = meta.info_hash().v2().unwrap().wire_key();
+        let v1_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let v1_addr = v1_listener.local_addr().unwrap();
+        let v2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let v2_addr = v2_listener.local_addr().unwrap();
+
+        let v1_parked = std::sync::Arc::new(tokio::sync::Notify::new());
+        let parked = v1_parked.clone();
+        let v2_meta = meta.clone();
+        // Rejects v1 handshakes (triggering direct retry backoff) and serves layers on v2.
+        let v2_peer = tokio::spawn(async move {
+            let mut rejected = 0usize;
+            while let Ok((mut socket, _)) = v2_listener.accept().await {
+                let mut hello = [0; 68];
+                if socket.read_exact(&mut hello).await.is_err() {
+                    continue;
+                }
+                if hello[0] != 19 || hello[28..48] != v2_key {
+                    rejected += 1;
+                    drop(socket);
+                    if rejected == 2 {
+                        parked.notify_one();
+                    }
+                    continue;
+                }
+                hello[20..28].copy_from_slice(&[0, 0, 0, 0, 0, 0x10, 0, 0]);
+                hello[48..].fill(96);
+                socket.write_all(&hello).await.unwrap();
+                while let Ok(frame) = raw::frame(&mut socket).await {
+                    if frame.first() == Some(&21) {
+                        let reply = metadata_peer::hash_reply(&v2_meta, &frame[1..]);
+                        raw::send(&mut socket, 22, &reply).await;
+                    }
+                }
+            }
+        });
+
+        let v1_meta = meta.clone();
+        // Serves v1 metadata only after v2_peer has rejected v1 and entered the 30 s direct backoff.
+        let v1_peer = tokio::spawn(async move {
+            v1_parked.notified().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            metadata_peer::serve_full(v1_listener, v1_meta, 7).await;
+        });
+
+        let session = session().await;
+        let mut opts = InspectOptions::new(magnet(&meta, "v1", "http://example.invalid/announce"));
+        opts.settings = TorrentSettings {
+            trackers: false,
+            ..settings()
+        };
+        opts.initial_peers = vec![v1_addr, v2_addr];
+        opts.require_piece_layers = true;
+
+        let handle = session.inspect_with(opts).unwrap();
+        let resolved = handle.wait_metadata().await.unwrap();
+        assert!(!resolved.layers_pending());
+        assert!(handle.outcome().await.cleanup_complete);
+
+        session.shutdown().await.unwrap();
+        v1_peer.abort();
+        v2_peer.abort();
+    })
+    .await
+    .expect("direct v2 peer must retry immediately after v1 bootstrap");
 }
 
 #[tokio::test]

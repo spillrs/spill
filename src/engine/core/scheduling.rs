@@ -188,6 +188,7 @@ impl Torrent {
             return Ok(());
         }
         self.maybe_hash()?;
+        self.rescue_overdue()?;
         let count = self.remotes.len();
         for step in 0..count {
             let peer = (self.peer_cursor + step) % count;
@@ -303,7 +304,9 @@ impl Torrent {
                 }
                 self.remotes[peer].download_rate.start(self.now, was_idle);
 
-                self.picker.admitted(request, connection, deadline);
+                self.remotes[peer].next_request_seq += 1;
+                let seq = self.remotes[peer].next_request_seq;
+                self.picker.admitted(request, connection, deadline, seq);
                 let affinity =
                     self.picker.piece(request.index).expect("piece").source != Some(connection);
                 if let Some(candidate) = self
@@ -324,12 +327,158 @@ impl Torrent {
         self.maybe_hash()?;
         Ok(())
     }
-    pub(super) fn schedule_endgame(&mut self) -> io::Result<()> {
-        // Stalled duplicates must not block unrelated endgame requests.
-        if !self.picker.endgame() || self.single_asked.is_empty() {
+    fn assign_duplicates(&mut self, use_grace: bool) -> io::Result<()> {
+        const ENDGAME_GRACE: Duration = Duration::from_millis(250);
+        if self.endgame_candidates.is_empty() {
+            if use_grace {
+                self.endgame_grace = None;
+            }
             return Ok(());
         }
-        let any_ready = self.remotes.iter().any(|remote| {
+        self.endgame_peers.clear();
+        let mut max_busy_rate = 0u64;
+        for (peer, remote) in self.remotes.iter().enumerate() {
+            if !ready(remote) || remote.web_seed {
+                continue;
+            }
+            let window = remote.download_rate.window(
+                crate::engine::profile::BLOCK_LEN,
+                remote.extensions.request_queue,
+            );
+            let rate = remote
+                .download_rate
+                .recent_rate(self.now, !remote.asked.is_empty());
+            if !remote.output_blocked
+                && remote.asked.len() < window
+                && remote.asked.len() + remote.kept.len() < peer::MAX_REQUESTS
+            {
+                self.endgame_peers.push((rate, peer, window));
+            } else if rate > max_busy_rate {
+                max_busy_rate = rate;
+            }
+        }
+        if self.endgame_peers.is_empty() {
+            if use_grace && self.endgame_grace.is_some_and(|due| self.now < due) {
+                self.endgame_grace = None;
+            }
+            return Ok(());
+        }
+        // Prefer peers with recent useful download throughput so silent or slow peers
+        // at lower slot indices do not consume the sole duplicate copy.
+        self.endgame_peers
+            .sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let defer_to_faster = !use_grace || self.endgame_grace.is_none_or(|due| self.now < due);
+        let mut deferred = false;
+        for index in 0..self.endgame_peers.len() {
+            if self.endgame_candidates.is_empty() {
+                break;
+            }
+            let (peer_rate, peer, window) = self.endgame_peers[index];
+            let mut cursor = 0;
+            while cursor < self.endgame_candidates.len()
+                && self.remotes[peer].asked.len() < window
+                && self.remotes[peer].asked.len() + self.remotes[peer].kept.len()
+                    < peer::MAX_REQUESTS
+            {
+                let (request, owner, prefer_fast) = self.endgame_candidates[cursor];
+                let remote = &self.remotes[peer];
+                if owner == remote.connection
+                    || !eligible(remote, request.index)
+                    || remote.asked.contains(&request)
+                    || remote.kept.iter().any(|(r, _)| *r == request)
+                {
+                    cursor += 1;
+                    continue;
+                }
+                // Defer handing the sole duplicate to an unproven or much slower peer
+                // while a proven eligible alternative is momentarily window-full or
+                // outbound-queue backpressured. Endgame bounds deferral with a 250 ms
+                // grace timer; mid-download rescue bounds preference by request age
+                // and never touches endgame_grace.
+                let proven_busy = prefer_fast
+                    && defer_to_faster
+                    && max_busy_rate > 0
+                    && (peer_rate == 0 || max_busy_rate >= peer_rate.saturating_mul(4))
+                    && self.remotes.iter().any(|alt| {
+                        if alt.connection == owner
+                            || alt.connection == remote.connection
+                            || !ready(alt)
+                            || alt.web_seed
+                            || !eligible(alt, request.index)
+                            || alt.asked.contains(&request)
+                            || alt.kept.iter().any(|(r, _)| *r == request)
+                        {
+                            return false;
+                        }
+                        let alt_window = alt.download_rate.window(
+                            crate::engine::profile::BLOCK_LEN,
+                            alt.extensions.request_queue,
+                        );
+                        if !alt.output_blocked
+                            && alt.asked.len() < alt_window
+                            && alt.asked.len() + alt.kept.len() < peer::MAX_REQUESTS
+                        {
+                            return false;
+                        }
+                        let alt_rate = alt
+                            .download_rate
+                            .recent_rate(self.now, !alt.asked.is_empty());
+                        alt_rate > 0 && (peer_rate == 0 || alt_rate >= peer_rate.saturating_mul(4))
+                    });
+                if proven_busy {
+                    if use_grace {
+                        self.endgame_grace.get_or_insert(self.now + ENDGAME_GRACE);
+                    }
+                    deferred = true;
+                    cursor += 1;
+                    continue;
+                }
+                let was_idle = remote.asked.is_empty();
+                if !self.send(peer, Message::Request(request))? {
+                    max_busy_rate = max_busy_rate.max(peer_rate);
+                    break;
+                }
+                self.ask_peer(peer, request);
+                self.remotes[peer].download_rate.start(self.now, was_idle);
+                if self.remotes[peer].asked.len() >= window
+                    || self.remotes[peer].asked.len() + self.remotes[peer].kept.len()
+                        >= peer::MAX_REQUESTS
+                {
+                    max_busy_rate = max_busy_rate.max(peer_rate);
+                }
+                self.endgame_candidates.swap_remove(cursor);
+            }
+        }
+        if use_grace && !deferred {
+            self.endgame_grace = None;
+        }
+        Ok(())
+    }
+    fn rescue_overdue(&mut self) -> io::Result<()> {
+        const SKIP_AGE: Duration = Duration::from_secs(5);
+        const PREFER_FAST: Duration = Duration::from_secs(2);
+        const SKIP_DISTANCE: u64 = 16;
+        const SCAN_INTERVAL: Duration = Duration::from_secs(1);
+        const RETRY_INTERVAL: Duration = Duration::from_millis(250);
+        if self.picker.endgame() || self.single_asked.is_empty() {
+            self.rescue_due = None;
+            return Ok(());
+        }
+        let timeout = crate::engine::profile::REQUEST_TIMEOUT;
+        if self
+            .picker
+            .next_deadline()
+            .is_none_or(|deadline| self.now + (timeout - SKIP_AGE) < deadline)
+        {
+            self.rescue_due = None;
+            return Ok(());
+        }
+        if self.rate_waiting() || self.rescue_due.is_some_and(|at| self.now < at) {
+            return Ok(());
+        }
+        // Avoid scanning single_asked while every eligible peer is full or output-blocked;
+        // leaving rescue_due unset lets the first freed slot rescue before normal scheduling.
+        let any_free = self.remotes.iter().any(|remote| {
             if !ready(remote) || remote.web_seed || remote.output_blocked {
                 return false;
             }
@@ -340,7 +489,57 @@ impl Torrent {
             remote.asked.len() < window
                 && remote.asked.len() + remote.kept.len() < peer::MAX_REQUESTS
         });
-        if !any_ready {
+        if !any_free {
+            return Ok(());
+        }
+        let skip_cutoff = self.now + (timeout - SKIP_AGE);
+        let fallback_cutoff = self.now + (timeout - SKIP_AGE - PREFER_FAST);
+        self.endgame_candidates.clear();
+        for &request in self.single_asked.iter() {
+            let Some(pending) = self.picker.pending(request) else {
+                continue;
+            };
+            let (Some(owner), Some(deadline)) = (pending.connection, pending.deadline) else {
+                continue;
+            };
+            if skip_cutoff < deadline
+                || self
+                    .picker
+                    .piece(request.index)
+                    .is_none_or(|piece| piece.isolated)
+            {
+                continue;
+            }
+            let Some(&owner_slot) = self.remote_slots.get(&owner) else {
+                continue;
+            };
+            if self.remotes[owner_slot].max_delivered_seq >= pending.seq + SKIP_DISTANCE {
+                self.endgame_candidates
+                    .push((request, owner, deadline > fallback_cutoff));
+            }
+        }
+        if self.endgame_candidates.is_empty() {
+            self.rescue_due = Some(self.now + SCAN_INTERVAL);
+            return Ok(());
+        }
+        self.assign_duplicates(false)?;
+        // Bound repeated single_asked scans if remaining overdue blocks could not be
+        // placed immediately (e.g. only unrelated peers had free slots or the alternative
+        // is output-blocked).
+        self.rescue_due = Some(
+            self.now
+                + if self.endgame_candidates.is_empty() {
+                    SCAN_INTERVAL
+                } else {
+                    RETRY_INTERVAL
+                },
+        );
+        Ok(())
+    }
+    pub(super) fn schedule_endgame(&mut self) -> io::Result<()> {
+        // Stalled duplicates must not block unrelated endgame requests.
+        if !self.picker.endgame() || self.single_asked.is_empty() {
+            self.endgame_grace = None;
             return Ok(());
         }
         // Build duplicate-eligible candidates once per pass from single-copy requests.
@@ -357,49 +556,9 @@ impl Torrent {
                 .piece(request.index)
                 .is_some_and(|piece| !piece.isolated)
             {
-                self.endgame_candidates.push((request, owner));
+                self.endgame_candidates.push((request, owner, true));
             }
         }
-        if self.endgame_candidates.is_empty() {
-            return Ok(());
-        }
-        for peer in 0..self.remotes.len() {
-            if self.endgame_candidates.is_empty() {
-                break;
-            }
-            let remote = &self.remotes[peer];
-            if !ready(remote) || remote.web_seed || remote.output_blocked {
-                continue;
-            }
-            let window = remote.download_rate.window(
-                crate::engine::profile::BLOCK_LEN,
-                remote.extensions.request_queue,
-            );
-            let mut cursor = 0;
-            while cursor < self.endgame_candidates.len()
-                && self.remotes[peer].asked.len() < window
-                && self.remotes[peer].asked.len() + self.remotes[peer].kept.len()
-                    < peer::MAX_REQUESTS
-            {
-                let (request, owner) = self.endgame_candidates[cursor];
-                let remote = &self.remotes[peer];
-                if owner == remote.connection
-                    || !eligible(remote, request.index)
-                    || remote.asked.contains(&request)
-                    || remote.kept.iter().any(|(r, _)| *r == request)
-                {
-                    cursor += 1;
-                    continue;
-                }
-                let was_idle = remote.asked.is_empty();
-                if !self.send(peer, Message::Request(request))? {
-                    break;
-                }
-                self.ask_peer(peer, request);
-                self.remotes[peer].download_rate.start(self.now, was_idle);
-                self.endgame_candidates.swap_remove(cursor);
-            }
-        }
-        Ok(())
+        self.assign_duplicates(true)
     }
 }

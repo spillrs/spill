@@ -5,7 +5,7 @@ use crate::engine::{
     next_ready,
     torrent::shell::Shell,
 };
-use crate::protocol::{magnet::Magnet, metainfo::OwnedMetainfo};
+use crate::protocol::{identity::TorrentIdentity, magnet::Magnet, metainfo::OwnedMetainfo};
 use std::{io, net::SocketAddr, sync::Arc};
 use tokio::{
     sync::watch,
@@ -49,6 +49,7 @@ impl crate::engine::torrent::Network {
         &mut self,
         resources: &mut Resources,
         magnet: &Magnet,
+        inspection: Option<&crate::engine::session::Retirement>,
         options: &crate::engine::torrent::TorrentOptions,
         bandwidth: crate::engine::bandwidth::Throttle,
         direct_peers: &mut tokio::sync::mpsc::Receiver<Vec<SocketAddr>>,
@@ -98,6 +99,7 @@ impl crate::engine::torrent::Network {
             peer_id,
             profile,
             discovery_bytes,
+            inspection.is_some(),
             self,
             bandwidth,
             node.as_ref(),
@@ -173,7 +175,7 @@ impl crate::engine::torrent::Network {
         let (sender, mut incoming) = tokio::sync::mpsc::channel(crate::engine::profile::MAX_QUEUED);
         let mut dial_keys = std::collections::HashMap::new();
         let mut last_metadata_error = None::<String>;
-        let lookup = async {
+        let lookup_for = async |identity: TorrentIdentity| {
             if let Some(node) = &node {
                 let lookups = identity.wire_keys().map(|key| {
                         let sender = &sender;
@@ -200,6 +202,7 @@ impl crate::engine::torrent::Network {
                 std::future::pending::<io::Result<()>>().await
             }
         };
+        let lookup = lookup_for(identity);
         tokio::pin!(lookup);
         let deadline = Instant::now() + crate::engine::profile::TOTAL_TIMEOUT;
         let mut report = tokio::time::interval(Duration::from_secs(2));
@@ -262,7 +265,7 @@ impl crate::engine::torrent::Network {
                     } => {
                         match peers {
                             Some(peers) => {
-                                for key in identity.wire_keys() {
+                                for key in shell.info_hash().wire_keys() {
                                     let _ = contacts.add_direct(key, &peers);
                                 }
                                 for peer in peers {
@@ -286,6 +289,10 @@ impl crate::engine::torrent::Network {
                         if let Some(event)=event? {
                             let _dial = tracing::trace_span!("dial",dial=?event.id).entered();
                             let (key, source) = dial_keys.remove(&event.address).expect("metadata dial key");
+                            let key = match shell.info_hash() {
+                                TorrentIdentity::V2(v2) => v2.wire_key(),
+                                _ => key,
+                            };
                             contacts.dial_completed(event.address,event.transport(),event.tcp_failed,event.utp_failed);
                             match event.result {
                                 Ok(socket)=>{
@@ -329,6 +336,22 @@ impl crate::engine::torrent::Network {
                             }
                         }
                         let resolved = shell.take_metadata();
+                        if let Some((hybrid, retry)) = shell.metadata_v2.take() {
+                            // Reserve the learned alias before accepting inbound peers or registering LSD.
+                            inspection.expect("hybrid inspection").resolve(hybrid, true)?;
+                            let v2 = shell.info_hash();
+                            let key = v2.wire_key();
+                            if identity.v2().is_none() {
+                                if let Some(announcer) = manager(key)? {
+                                    managers.push((key, announcer));
+                                }
+                                lsd = self.lsd.as_ref().filter(|_| settings.dht).map(|lsd| lsd.register(v2));
+                            }
+                            if identity != v2 {
+                                lookup.set(lookup_for(v2));
+                            }
+                            contacts.retry_metadata(key, &retry)?;
+                        }
                         if let Some((hash_bytes, hash_total_bytes)) = shell.take_metadata_progress() {
                             status.send_if_modified(|s| {
                                 let progress = &mut s.progress;

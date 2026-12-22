@@ -397,6 +397,50 @@ async fn live_file_priorities_cancels_inflight_piece_requests_and_completes() {
 }
 
 #[tokio::test]
+async fn fresh_and_selective_recovery_leave_unchecked_pieces_unverified() {
+    // Both sparse pieces would pass a hash check. Only the first overlaps a.
+    let bytes = two_file_v1_metainfo(4, &[0; 3], &[0; 5], None);
+    let meta = spill::engine::parse_owned(&bytes).unwrap();
+    let root = Temp::new();
+    let session = Session::bind(NetworkOptions::default(), Limits::default())
+        .await
+        .unwrap();
+    for (destination, run, expected) in [
+        (
+            Destination::Create(root.0.clone()),
+            RunPolicy::Persistent,
+            [false, false],
+        ),
+        (
+            Destination::AdoptSelected(root.0.clone()),
+            RunPolicy::Persistent,
+            [true, false],
+        ),
+        (
+            Destination::AdoptSelected(root.0.clone()),
+            RunPolicy::Recheck,
+            [true, true],
+        ),
+    ] {
+        let mut options = TorrentOptions::new(TorrentSource::Metainfo(meta.clone()), destination);
+        options.run = run;
+        options.settings.file_priorities = vec![FilePriority::Normal, FilePriority::Skip];
+        let mut handle = session.admit(options).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !handle.snapshot().progress.recovered {
+                assert!(handle.changed().await);
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(&*handle.snapshot().progress.verified_piece_map, &expected);
+        handle.request_stop();
+        handle.join().await.unwrap();
+    }
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn adopt_partial_rejects_symlinks_hardlinks_and_locked_files_without_recording_binding() {
     let bytes = two_file_v1_metainfo(4, b"aaaa", b"bbbb", None);
     let meta = spill::engine::parse_owned(&bytes).unwrap();

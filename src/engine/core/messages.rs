@@ -371,6 +371,7 @@ impl Torrent {
                     return self.ignored_block(position, wire_bytes, index, begin);
                 }
                 let fulfilled = pending.request;
+                let primary_seq = (pending.connection == Some(connection)).then_some(pending.seq);
                 if self.write_capacity == 0 {
                     return Err(invalid("frame without writer capacity"));
                 }
@@ -382,6 +383,9 @@ impl Torrent {
                     block: frame.piece_block(),
                 });
                 peer.download_rate.received(self.now, block.len());
+                if let Some(seq) = primary_seq {
+                    peer.max_delivered_seq = peer.max_delivered_seq.max(seq);
+                }
                 peer.last_useful = self.now;
                 self.useful_at = self.now;
                 self.picker.on_block(fulfilled, connection)?;

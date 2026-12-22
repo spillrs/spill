@@ -490,7 +490,7 @@ impl Peers {
             self.capacity_changed.notify_one();
         }
     }
-    pub(in crate::engine) fn promote(
+    pub(in crate::engine) fn set_identity(
         &mut self,
         identity: crate::protocol::identity::TorrentIdentity,
         upgrade: bool,
@@ -502,6 +502,13 @@ impl Peers {
         } else {
             self.local.reserved[7] &= !0x10;
         }
+    }
+    pub(in crate::engine) fn promote(
+        &mut self,
+        identity: crate::protocol::identity::TorrentIdentity,
+        upgrade: bool,
+    ) {
+        self.set_identity(identity, upgrade);
         for entry in self.entries.values_mut() {
             entry.capacity = 0;
         }

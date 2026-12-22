@@ -135,7 +135,9 @@ pub async fn serve_full(
                     || identity.v2().is_some_and(|hash| key == hash.wire_key())
             );
             if fault == 7 {
-                assert_eq!(key.as_slice(), identity.v1().unwrap().as_bytes());
+                if key.as_slice() != identity.v1().unwrap().as_bytes() {
+                    return;
+                }
                 assert_eq!(hello[27] & 0x10, 0, "v1-only source cannot upgrade");
             }
             // Bootstrap and payload connections keep the key the caller chose.

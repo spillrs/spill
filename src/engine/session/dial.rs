@@ -98,6 +98,7 @@ impl Queue {
             encryption: state.encryption,
             entries: VecDeque::new(),
             known: HashMap::new(),
+            metadata_hash: None,
             active_punches: 0,
             punches_queued: 0,
             punches_expired: 0,
@@ -197,6 +198,7 @@ pub(in crate::engine) struct Contacts {
     encryption: super::PeerEncryption,
     entries: VecDeque<Entry>,
     known: HashMap<SocketAddr, Known>,
+    metadata_hash: Option<[u8; 20]>,
     active_punches: usize,
     pub(in crate::engine) punches_queued: u64,
     pub(in crate::engine) punches_expired: u64,
@@ -380,6 +382,30 @@ impl Contacts {
         }
         Ok(())
     }
+    pub(in crate::engine) fn retry_metadata(
+        &mut self,
+        hash: [u8; 20],
+        peers: &[SocketAddr],
+    ) -> io::Result<()> {
+        self.metadata_hash = Some(hash);
+        let now = Instant::now();
+        // Wake direct peers attempted under the old key as well as evicted v1 peers.
+        for entry in &mut self.entries {
+            if (entry.source == "direct" && entry.hash != hash)
+                || peers
+                    .iter()
+                    .any(|&peer| crate::engine::network::canonical(peer) == entry.address)
+            {
+                entry.due = now;
+                entry.hash = hash;
+                self.known
+                    .get_mut(&entry.address)
+                    .expect("queued contact")
+                    .hash = hash;
+            }
+        }
+        self.add(hash, peers, "metadata")
+    }
     pub(in crate::engine) fn add_direct(
         &mut self,
         hash: [u8; 20],
@@ -514,6 +540,9 @@ impl Contacts {
         utp_failed: bool,
     ) {
         let known = self.known.get_mut(&address).expect("dialed contact");
+        if let Some(hash) = self.metadata_hash {
+            known.hash = hash;
+        }
         known.tcp_failed |= tcp_failed && !known.punch;
         known.utp_failed |= utp_failed && !known.punch;
         known.retried |= known.punch;
@@ -535,6 +564,25 @@ impl Contacts {
     ) {
         let known = self.known.get_mut(&address).expect("negotiating contact");
         assert!(known.state == ContactState::Negotiating);
+        if let Some(hash) = self.metadata_hash
+            && known.hash != hash
+        {
+            known.hash = hash;
+            known.state = ContactState::Queued;
+            known.encrypted = self.encryption != super::PeerEncryption::Allowed;
+            known.retried = false;
+            known.transport = None;
+            let source = known.source;
+            self.push_entry(Entry {
+                address,
+                due: Instant::now(),
+                punch_until: None,
+                restore: None,
+                source,
+                hash,
+            });
+            return;
+        }
         if matches!(outcome, NegotiationOutcome::Deferred) && known.source != "holepunch" {
             known.state = ContactState::Queued;
             known.transport = None;

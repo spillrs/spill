@@ -130,7 +130,18 @@ future executions; the library does not persist rate changes.
   passive inbound TCP/uTP handshake counts, public subsets and last-public ages,
   plus LSD readiness, announce/receive counts and its last error.
 - `Session::inspect` resolves magnet metadata without creating payload files;
-  await `handle.wait_metadata().await`.
+  await `handle.wait_metadata().await`. Like `Session::inspect_with_peers`,
+  it can return hybrid metainfo with `layers_pending()` set. To wait for
+  authenticated [piece layers](v2.md#magnets) without downloading payload:
+
+  ```rust
+  let mut opts = spill::engine::InspectOptions::new(magnet);
+  opts.require_piece_layers = true;
+  let handle = session.inspect_with(opts)?;
+  let meta = handle.wait_metadata().await?;
+  assert!(!meta.layers_pending());
+  ```
+
 - `Session::dht_get_mutable` and `Session::dht_put_mutable` read and store
   Ed25519-signed BEP 44 mutable items over the session's DHT (returning
   `ErrorKind::Unsupported` when `NetworkOptions::dht` is `None`). Sign values
@@ -249,9 +260,10 @@ All destinations require an existing root directory:
 | Destination | Behavior |
 |---|---|
 | `Open` | Create new payload, or verify and adopt an already complete seed. |
-| `Create` | Refuse existing payload. |
+| `Create` | Refuse existing payload and skip scanning newly created files unless explicitly rechecking. |
 | `Adopt` | Verify an existing read-only seed. |
 | `AdoptPartial` | Opt-in writable adoption of an existing partial directory: leases existing single-link regular files (refusing symlinks and hard-linked files), records a writable binding (granting write and `provisioning::remove` delete authority), keeps matching pieces, repairs mismatched or truncated files, and downloads missing ones. |
+| `AdoptSelected` | Same writable authority as `AdoptPartial`, but check only pieces touching initially selected files, including shared boundary pieces. Other pieces remain unverified. Explicit rechecks still scan all pieces. |
 | `Recover` | Reopen a previous execution using its recorded destination binding and checkpoints. |
 | `Remote` | Store verified pieces as S3 objects with external checkpoint persistence. |
 
@@ -282,7 +294,7 @@ threads. Acknowledgement failures fail the execution. Callbacks must not wait
 synchronously for their own execution or session to stop.
 
 Metadata acknowledgement precedes destination preparation; binding acknowledgement
-precedes file creation. During `Destination::AdoptPartial`, `Persistence::binding`
+precedes file creation. For `AdoptPartial` and `AdoptSelected`, `Persistence::binding`
 can be called twice—first with a pending adoption binding before sizing or
 creating files, and again with the finalized binding once provisioning finishes.
 Callers should replace any previously stored binding; if interrupted before

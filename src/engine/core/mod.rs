@@ -105,8 +105,8 @@ pub(in crate::engine) enum Input<'a> {
         id: ConnectionId,
         msg: Frame,
     },
-    BlockWritten {
-        piece: u32,
+    BlocksWritten {
+        pieces: &'a [u32],
     },
     HashDone {
         piece: u32,
@@ -194,6 +194,7 @@ pub(in crate::engine) enum Action {
     Stalled(Stall),
     Observed(Event),
     MetadataResolved(OwnedMetainfo),
+    MetadataV2(TorrentIdentity, Vec<SocketAddr>),
     MetadataProgress {
         hash_bytes: u64,
         hash_total_bytes: u64,
@@ -265,7 +266,10 @@ pub(in crate::engine) struct Torrent {
     request_available: Vec<u8>,
     asked_counts: HashMap<(u32, u32, u32), u16>,
     single_asked: requests::Asked,
-    endgame_candidates: Vec<(BlockRequest, ConnectionId)>,
+    endgame_candidates: Vec<(BlockRequest, ConnectionId, bool)>,
+    endgame_peers: Vec<(u64, usize, usize)>,
+    endgame_grace: Option<Instant>,
+    rescue_due: Option<Instant>,
     write_capacity: usize,
     writing: HashMap<u32, usize>,
     reads: Vec<Read>,
@@ -393,6 +397,9 @@ impl Torrent {
             asked_counts: HashMap::new(),
             single_asked: requests::Asked::default(),
             endgame_candidates: Vec::new(),
+            endgame_peers: Vec::new(),
+            endgame_grace: None,
+            rescue_due: None,
             write_capacity: 0,
             writing: HashMap::new(),
             reads: Vec::new(),
@@ -532,18 +539,20 @@ impl Torrent {
                     }
                 }
             }
-            Input::BlockWritten { piece } => {
-                let count = self
-                    .writing
-                    .get_mut(&piece)
-                    .ok_or_else(|| invalid("unexpected write completion"))?;
-                *count -= 1;
-                if *count == 0 {
-                    self.writing.remove(&piece);
-                    if let Some(connection) = self.picker.piece(piece).and_then(|p| p.source)
-                        && let Some(&position) = self.remote_slots.get(&connection)
-                    {
-                        self.release_or_restart_isolated(position, piece)?;
+            Input::BlocksWritten { pieces } => {
+                for &piece in pieces {
+                    let count = self
+                        .writing
+                        .get_mut(&piece)
+                        .ok_or_else(|| invalid("unexpected write completion"))?;
+                    *count -= 1;
+                    if *count == 0 {
+                        self.writing.remove(&piece);
+                        if let Some(connection) = self.picker.piece(piece).and_then(|p| p.source)
+                            && let Some(&position) = self.remote_slots.get(&connection)
+                        {
+                            self.release_or_restart_isolated(position, piece)?;
+                        }
                     }
                 }
                 self.mark_all_dirty();
@@ -731,6 +740,7 @@ impl Torrent {
             .chain(self.punches.iter().map(|p| p.deadline))
             .chain(self.choker.deadline())
             .chain(self.rate_deadline)
+            .chain(self.endgame_grace.filter(|&due| due > self.now))
             .chain((!self.remotes.is_empty()).then_some(self.turnover_due))
             .min();
         if self.rate_waiting() {

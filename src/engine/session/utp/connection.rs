@@ -10,10 +10,13 @@ use std::{
 };
 
 pub(super) const PAYLOAD: usize = 1200;
-pub(super) const SEND_CAP: usize = 256 * 1024;
-const RECEIVE_CAP: usize = 256 * 1024;
+pub(super) const SEND_CAP: usize = 512 * 1024;
+const RECEIVE_CAP: usize = 576 * 1024;
 // Leave one maximum-size datagram available to fill a hole in reassembly.
 const RECEIVE_WINDOW: usize = RECEIVE_CAP - 65536;
+// Bounds both outbound flight and inbound reassembly distance (512 * 1200 B = 600 KiB;
+// 64-byte max SACK mask fits inside BEP 29's 252-byte single-extension limit).
+const MAX_PACKET_DISTANCE: i16 = 512;
 const MIN_WINDOW: f64 = 2.0 * PAYLOAD as f64;
 const ACK_DELAY: Duration = Duration::from_millis(100);
 const LINGER: Duration = Duration::from_secs(10);
@@ -380,7 +383,7 @@ impl Connection {
             let fits = buffered <= RECEIVE_CAP && (distance == 1 || buffered <= RECEIVE_WINDOW);
             if !self.remote_fin
                 && distance > 0
-                && distance <= 256
+                && distance <= MAX_PACKET_DISTANCE
                 && !self.reordered.contains_key(&h.seq_nr)
                 && fits
                 && (h.kind == Kind::Fin || !packet.payload.is_empty())
@@ -444,7 +447,7 @@ impl Connection {
             return;
         }
         while !self.queued.is_empty()
-            && seq_diff(self.next, self.last_ack) <= 256
+            && seq_diff(self.next, self.last_ack) <= MAX_PACKET_DISTANCE
             && (flight < window || (probe && flight == 0))
         {
             let count = if probe && window == 0 {

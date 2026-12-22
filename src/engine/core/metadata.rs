@@ -10,6 +10,11 @@ use crate::protocol::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+struct Contested {
+    since: Instant,
+    base_received: usize,
+}
+
 struct Peer {
     attachment: PeerAttachment,
     handshake: Handshake,
@@ -19,6 +24,7 @@ struct Peer {
     budget: UnsolicitedBudget,
     size: Option<u32>,
     bytes: Vec<u8>,
+    received: usize,
     budget_cap: usize,
     budget_paused: bool,
     requested: Vec<u32>,
@@ -30,8 +36,9 @@ struct Peer {
     capacity: usize,
     deadline: Instant,
     started_in_time: bool,
+    started_at: Option<Instant>,
     waited: bool,
-    yield_at: Option<Instant>,
+    contested: Option<Contested>,
 }
 pub(super) struct Fetch {
     pub(super) hash: TorrentIdentity,
@@ -275,12 +282,14 @@ impl Fetch {
         }
         if peer.bytes.is_empty() {
             peer.started_in_time = now < self.idle_deadline;
+            peer.started_at = Some(now);
             peer.bytes.extend_from_slice(&self.info_prefix);
         }
         if end > peer.bytes.len() {
             peer.bytes.resize(end, 0);
         }
         peer.bytes[offset..end].copy_from_slice(data);
+        peer.received += data.len();
         if !peer.requested.is_empty()
             || !peer.retry.is_empty()
             || peer.next_piece < size.div_ceil(metadata::PIECE_LENGTH)
@@ -349,15 +358,18 @@ impl Fetch {
             return None;
         }
         // With only one slot, a connected alternative cannot advertise first.
-        // Give it the second half of the budget, but don't chain handoffs.
-        let sole = self.peers.len() == 1
-            && self.attached.is_empty()
-            && now >= self.total_deadline - METADATA_TOTAL_TIMEOUT / 2;
+        // Replace a sole large source only if it cannot meet the overall
+        // deadline, and don't chain handoffs after discovery.
+        let sole = self.peers.len() == 1 && self.attached.is_empty();
         // Keep the oldest standby first in line for the large buffer.
         self.peers
             .iter()
             .filter(|(_, peer)| {
-                peer.large() && (peer.next_piece == 0 || (sole && peer.started_in_time))
+                peer.large()
+                    && (peer.next_piece == 0
+                        || (sole
+                            && peer.started_in_time
+                            && peer.off_pace_sole(now, self.total_deadline)))
             })
             .map(|(&id, _)| id)
             .max_by_key(|id| id.0)
@@ -444,6 +456,7 @@ impl Fetch {
                         budget: UnsolicitedBudget::new(),
                         size: None,
                         bytes: Vec::new(),
+                        received: 0,
                         budget_cap: 0,
                         budget_paused: false,
                         requested: Vec::new(),
@@ -455,8 +468,9 @@ impl Fetch {
                         capacity: 0,
                         deadline: now + crate::engine::profile::METADATA_ADVERTISE_TIMEOUT,
                         started_in_time: false,
+                        started_at: None,
                         waited: handoff,
-                        yield_at: None,
+                        contested: None,
                     };
                     if peer.handshake.reserved[7] & 4 != 0 {
                         peer.queue(Message::HaveNone)?;
@@ -540,12 +554,13 @@ impl Fetch {
                 .values()
                 .any(|p| p.large() && p.next_piece == 0 && p.waited);
         self.peers.retain(|&id, peer| {
-            // A trickle of unverified data cannot monopolize the large buffer.
-            if contested && peer.large() && peer.next_piece != 0 {
-                peer.yield_at
-                    .get_or_insert(now + (self.total_deadline - now) / 2);
-            }
-            if contested && peer.yield_at.is_some_and(|at| now >= at) {
+            // A trickle that cannot meet the overall deadline cannot monopolize
+            // the large buffer while an alternative is waiting.
+            if contested
+                && peer
+                    .contested_deadline(now, self.total_deadline)
+                    .is_some_and(|at| now >= at)
+            {
                 self.error = Some("large metadata source timeout".into());
             } else if peer.timeout(fetching).is_none_or(|at| now < at) {
                 return true;
@@ -556,8 +571,9 @@ impl Fetch {
             {
                 // Some serial peers silently drop the rest of a batch.
                 peer.retry.append(&mut peer.requested);
+                peer.deadline = now + REQUEST_TIMEOUT;
                 return true;
-            } else if peer.requested.is_empty() && peer.hashes.is_none() {
+            } else if peer.requested.is_empty() && peer.retry.is_empty() && peer.hashes.is_none() {
                 self.error = Some("metadata peer advertisement timeout".into());
             } else {
                 self.error = Some("metadata peer request timeout".into());
@@ -747,13 +763,30 @@ impl Fetch {
         if self.budget_waiting {
             self.idle_deadline = now + METADATA_IDLE_TIMEOUT;
         }
+        let contested = fetching
+            && self
+                .peers
+                .values()
+                .any(|p| p.large() && p.next_piece == 0 && p.waited);
+        if contested {
+            for peer in self.peers.values_mut() {
+                if peer.large() && peer.next_piece != 0 {
+                    peer.contested.get_or_insert(Contested {
+                        since: now,
+                        base_received: peer.received,
+                    });
+                }
+            }
+        }
         if let Some(at) = self
             .peers
             .values()
             .flat_map(|peer| {
-                peer.timeout(fetching)
-                    .into_iter()
-                    .chain(peer.yield_at.filter(|_| contested))
+                peer.timeout(fetching).into_iter().chain(
+                    contested
+                        .then(|| peer.contested_deadline(now, self.total_deadline))
+                        .flatten(),
+                )
             })
             .min()
         {
@@ -808,12 +841,69 @@ impl Peer {
 
     fn reset_transfer(&mut self) {
         self.bytes = Vec::new();
+        self.received = 0;
         self.budget_cap = 0;
         self.budget_paused = false;
         self.requested.clear();
         self.retry.clear();
         self.serial = false;
         self.next_piece = 0;
+        self.started_at = None;
+        self.contested = None;
+    }
+
+    fn pace_deadline(
+        &self,
+        now: Instant,
+        since: Instant,
+        base_received: usize,
+        total_deadline: Instant,
+    ) -> Option<Instant> {
+        let size = self.size? as usize;
+        let grace = since + REQUEST_TIMEOUT;
+        if now < grace {
+            return Some(grace);
+        }
+        let budget_ms = total_deadline.saturating_duration_since(since).as_millis();
+        if budget_ms == 0 {
+            return Some(now);
+        }
+        let left_at_start = size.saturating_sub(base_received) as u128;
+        if left_at_start == 0 {
+            return None;
+        }
+        let elapsed_ms = now.saturating_duration_since(since).as_millis();
+        let gained = self.received.saturating_sub(base_received) as u128;
+        if gained * budget_ms < left_at_start * elapsed_ms {
+            return Some(now);
+        }
+        let covered_ms = (gained * budget_ms) / left_at_start;
+        let next = (since + Duration::from_millis(covered_ms as u64 + 1)).min(total_deadline);
+        Some(next.max(grace))
+    }
+
+    fn contested_deadline(&self, now: Instant, total_deadline: Instant) -> Option<Instant> {
+        if self.budget_paused {
+            return None;
+        }
+        let contested = self.contested.as_ref()?;
+        self.pace_deadline(
+            now,
+            contested.since,
+            contested.base_received,
+            total_deadline,
+        )
+    }
+
+    fn off_pace_sole(&self, now: Instant, total_deadline: Instant) -> bool {
+        if self.budget_paused {
+            return false;
+        }
+        let Some(since) = self.started_at else {
+            return false;
+        };
+        self.pace_deadline(now, since, 0, total_deadline)
+            .is_some_and(|at| now >= at)
     }
 
     fn next_batch_budget(&self, start: usize, size: u32) -> (usize, usize) {

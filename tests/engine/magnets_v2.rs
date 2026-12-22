@@ -1337,12 +1337,12 @@ async fn magnet_waiting_large_peers_yield_at_torrent_and_session_limits() {
 }
 
 #[tokio::test]
-async fn large_magnet_yields_at_half_time_with_one_slot_or_a_replaced_standby() {
+async fn large_magnet_yields_when_off_pace_with_one_slot_or_a_replaced_standby() {
     let meta = padded_manifest(100);
     let key = meta.info_hash().wire_key();
     let large = vec![0; 16 * 1024 * 1024 + 1];
     for peers in [1, 2] {
-        tokio::time::timeout(Duration::from_secs(930), async {
+        tokio::time::timeout(Duration::from_secs(90), async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let session = session_with_limits(Limits {
                 peers,
@@ -1359,25 +1359,38 @@ async fn large_magnet_yields_at_half_time_with_one_slot_or_a_replaced_standby() 
                 assert_eq!(requested(&mut slow).await, piece);
                 reject_block(&mut slow, piece).await;
             }
+            assert_eq!(requested(&mut slow).await, 0);
             let mut standby = None;
-            for piece in 0..35 {
-                assert_eq!(requested(&mut slow).await, piece);
-                if peers == 2 && matches!(piece, 0 | 18) {
-                    let next = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                    handle.add_peers(&[next.local_addr().unwrap()]).unwrap();
-                    let peer = advertise(&next, key, 91 + piece as u8, large.len()).await;
-                    standby = Some(peer);
-                }
-                if let Some(peer) = &mut standby
-                    && piece % 6 == 0
-                {
-                    expect_metadata_reject(peer).await;
-                }
-                advance(25).await;
-                answer(&mut slow, &large, piece).await;
+            if peers == 2 {
+                let first_standby = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                handle
+                    .add_peers(&[first_standby.local_addr().unwrap()])
+                    .unwrap();
+                let mut first = advertise(&first_standby, key, 91, large.len()).await;
+                expect_metadata_reject(&mut first).await;
+                standby = Some(first);
             }
-            assert_eq!(requested(&mut slow).await, 35);
-            advance(26).await;
+            // Deliver one block at t=0 (sets started_at for peers==1), then trickle
+            // at 16 KiB per 20 s (~0.8 KiB/s, far below the ~9.3 KiB/s needed for 30 min).
+            answer(&mut slow, &large, 0).await;
+            assert_eq!(requested(&mut slow).await, 1);
+            advance(20).await;
+            answer(&mut slow, &large, 1).await;
+            assert_eq!(requested(&mut slow).await, 2);
+            if peers == 2 {
+                // Replace the standby at t=20s; replacing it must not reset the
+                // 30-second contention grace started at t=0.
+                let replacement = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                handle
+                    .add_peers(&[replacement.local_addr().unwrap()])
+                    .unwrap();
+                let mut next = advertise(&replacement, key, 92, large.len()).await;
+                expect_metadata_reject(&mut next).await;
+                standby = Some(next);
+            }
+            // Advance 11 s (t=31s total: past 30s grace, well before slow's 30s
+            // request timeout at t=50s and well before replacement+30s at t=50s).
+            advance(11).await;
             if let Some(mut peer) = standby {
                 let piece = tokio::time::timeout(Duration::from_secs(2), requested(&mut peer))
                     .await
@@ -1387,7 +1400,7 @@ async fn large_magnet_yields_at_half_time_with_one_slot_or_a_replaced_standby() 
                 expect_metadata_reject(&mut slow).await;
                 let good = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 handle.add_peers(&[good.local_addr().unwrap()]).unwrap();
-                let mut peer = advertise(&good, key, 92, meta.info_bytes().len()).await;
+                let mut peer = advertise(&good, key, 93, meta.info_bytes().len()).await;
                 assert_eq!(requested(&mut peer).await, 0);
                 answer(&mut peer, meta.info_bytes(), 0).await;
                 assert_eq!(
@@ -1398,7 +1411,79 @@ async fn large_magnet_yields_at_half_time_with_one_slot_or_a_replaced_standby() 
             session.shutdown().await.unwrap();
         })
         .await
-        .expect("large transfer must yield to the alternative");
+        .expect("off-pace large transfer must yield to the alternative");
+    }
+}
+
+#[tokio::test]
+async fn productive_large_magnet_source_is_preserved_past_half_time_when_on_pace() {
+    // 32 MiB delivered at 32 KiB/s (~17 min): exceeds 15 min half-time, comfortably
+    // within the 30-minute overall deadline. Neither an idle conflicting standby
+    // (peers == 2) nor a newcomer arriving past 15 min (peers == 1) may evict it.
+    let meta = padded_manifest(32 * 1024 * 1024);
+    let info = meta.info_bytes();
+    let key = meta.info_hash().wire_key();
+    let count = info.len().div_ceil(16384);
+    for peers in [1, 2] {
+        tokio::time::timeout(Duration::from_secs(1200), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let session = session_with_limits(Limits {
+                peers,
+                ..Limits::default()
+            })
+            .await;
+            let mut opts = InspectOptions::new(magnet(&meta, "v1", ""));
+            opts.settings = settings();
+            opts.settings.trackers = false;
+            opts.initial_peers.push(listener.local_addr().unwrap());
+            let handle = session.inspect_with(opts).unwrap();
+            let mut source = advertise(&listener, key, 90, info.len()).await;
+            let mut standby = if peers == 2 {
+                let standby_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                handle
+                    .add_peers(&[standby_listener.local_addr().unwrap()])
+                    .unwrap();
+                let mut standby = advertise(&standby_listener, key, 91, info.len() + 1).await;
+                expect_metadata_reject(&mut standby).await;
+                Some(standby)
+            } else {
+                None
+            };
+            let newcomer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut newcomer_added = false;
+            let mut elapsed_s = 0u64;
+            for start in (0..count).step_by(16) {
+                let batch = start..(start + 16).min(count);
+                for piece in batch.clone() {
+                    assert_eq!(requested(&mut source).await, piece);
+                }
+                if start > 0 {
+                    // 256 KiB every 8 s = 32 KiB/s (~17 min for 32 MiB).
+                    advance(8).await;
+                    elapsed_s += 8;
+                    if let Some(peer) = &mut standby
+                        && elapsed_s.is_multiple_of(128)
+                    {
+                        expect_metadata_reject(peer).await;
+                    }
+                    if peers == 1 && !newcomer_added && elapsed_s >= 920 {
+                        newcomer_added = true;
+                        handle.add_peers(&[newcomer.local_addr().unwrap()]).unwrap();
+                    }
+                }
+                for piece in batch {
+                    answer(&mut source, info, piece).await;
+                }
+            }
+            assert!(
+                elapsed_s > 960,
+                "transfer must cross 15-minute half-time ({elapsed_s}s)"
+            );
+            assert_eq!(handle.wait_metadata().await.unwrap().info_bytes(), info);
+            session.shutdown().await.unwrap();
+        })
+        .await
+        .expect("productive on-pace large source must complete");
     }
 }
 
@@ -1676,8 +1761,7 @@ async fn large_magnet_pipelines_out_of_order_past_the_idle_timeout() {
         let mut peer = advertise(&listener, key, 91, info.len()).await;
         expect_metadata_reject(&mut peer).await;
         advance(31).await;
-        assert_eq!(requested(&mut stalled).await, 2);
-        advance(31).await;
+        assert!(crate::v2_peer::frame(&mut stalled).await.is_err());
         let count = info.len().div_ceil(16384);
         for start in (0..count).step_by(8) {
             let batch = start..(start + 8).min(count);

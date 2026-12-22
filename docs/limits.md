@@ -44,11 +44,12 @@ Magnet resolution has a 30-minute overall limit. Within that limit:
   piece-layer range starts a fresh 45-second window.
 - **Large sources:** Peers queued during discovery or blocked by a transfer
   that started during discovery get a turn if it fails. A handoff after discovery
-  can't start another round of retries with new peers. With a queued alternative,
-  the current source gets at most half the time remaining when the first
-  alternative queued. Replacing that alternative doesn't reset the timer.
-  If only one slot is available, a new connection can replace the original
-  large source after 15 minutes.
+  can't start another round of retries with new peers. A productive source on
+  pace to finish within the 30-minute overall limit is kept. If a queued
+  alternative is waiting (or a new connection arrives when only one peer slot is
+  available) and the current source has fallen behind the pace needed to finish
+  in time after a 30-second grace period, it yields to the alternative. Replacing
+  a queued alternative doesn't reset the grace period or pace window.
 
 Only the first 32 web seeds of a torrent are used.
 

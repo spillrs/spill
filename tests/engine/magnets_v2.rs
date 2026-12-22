@@ -545,6 +545,80 @@ async fn hybrid_inspection_without_hash_peers_releases_both_keys_on_stop_or_time
 }
 
 #[tokio::test]
+async fn hybrid_inspection_retries_direct_v2_peer_without_direct_backoff() {
+    use crate::v2_peer as raw;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let meta = spill::engine::parse_owned(HYBRID).unwrap();
+        let v2_key = meta.info_hash().v2().unwrap().wire_key();
+        let v1_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let v1_addr = v1_listener.local_addr().unwrap();
+        let v2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let v2_addr = v2_listener.local_addr().unwrap();
+
+        let v1_parked = std::sync::Arc::new(tokio::sync::Notify::new());
+        let parked = v1_parked.clone();
+        let v2_meta = meta.clone();
+        // Rejects v1 handshakes (triggering direct retry backoff) and serves layers on v2.
+        let v2_peer = tokio::spawn(async move {
+            let mut rejected = 0usize;
+            while let Ok((mut socket, _)) = v2_listener.accept().await {
+                let mut hello = [0; 68];
+                if socket.read_exact(&mut hello).await.is_err() {
+                    continue;
+                }
+                if hello[0] != 19 || hello[28..48] != v2_key {
+                    rejected += 1;
+                    drop(socket);
+                    if rejected == 2 {
+                        parked.notify_one();
+                    }
+                    continue;
+                }
+                hello[20..28].copy_from_slice(&[0, 0, 0, 0, 0, 0x10, 0, 0]);
+                hello[48..].fill(96);
+                socket.write_all(&hello).await.unwrap();
+                while let Ok(frame) = raw::frame(&mut socket).await {
+                    if frame.first() == Some(&21) {
+                        let reply = metadata_peer::hash_reply(&v2_meta, &frame[1..]);
+                        raw::send(&mut socket, 22, &reply).await;
+                    }
+                }
+            }
+        });
+
+        let v1_meta = meta.clone();
+        // Serves v1 metadata only after v2_peer has rejected v1 and entered the 30 s direct backoff.
+        let v1_peer = tokio::spawn(async move {
+            v1_parked.notified().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            metadata_peer::serve_full(v1_listener, v1_meta, 7).await;
+        });
+
+        let session = session().await;
+        let mut opts = InspectOptions::new(magnet(&meta, "v1", "http://example.invalid/announce"));
+        opts.settings = TorrentSettings {
+            trackers: false,
+            ..settings()
+        };
+        opts.initial_peers = vec![v1_addr, v2_addr];
+        opts.require_piece_layers = true;
+
+        let handle = session.inspect_with(opts).unwrap();
+        let resolved = handle.wait_metadata().await.unwrap();
+        assert!(!resolved.layers_pending());
+        assert!(handle.outcome().await.cleanup_complete);
+
+        session.shutdown().await.unwrap();
+        v1_peer.abort();
+        v2_peer.abort();
+    })
+    .await
+    .expect("direct v2 peer must retry immediately after v1 bootstrap");
+}
+
+#[tokio::test]
 async fn raw_magnets_authenticate_layers_download_and_own_learned_aliases() {
     tokio::time::timeout(Duration::from_secs(30), async {
         for (fixture, topic) in [

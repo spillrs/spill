@@ -265,7 +265,7 @@ impl crate::engine::torrent::Network {
                     } => {
                         match peers {
                             Some(peers) => {
-                                for key in identity.wire_keys() {
+                                for key in shell.info_hash().wire_keys() {
                                     let _ = contacts.add_direct(key, &peers);
                                 }
                                 for peer in peers {

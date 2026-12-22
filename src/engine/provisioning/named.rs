@@ -113,11 +113,14 @@ fn create_at(
     let lock = create_lock(&root)?;
     let _guard = lock.lock().unwrap();
     check_canceled(&canceled)?;
+    // A conflicting writer must not leave us with delete authority.
+    let large = PayloadPaths::large(meta.layout());
+    let directory = paths.lease_directory(&root, false, large)?;
     paths.reject_existing(&root, meta.layout())?;
     let binding = paths.binding(meta, false);
     record(&binding)?;
     check_canceled(&canceled)?;
-    open_writable(root, meta, paths, binding, true)
+    open_writable(root, meta, paths, binding, directory, large, true)
 }
 
 /// Opt-in writable adoption of an existing partial folder: checks every
@@ -235,7 +238,8 @@ pub(in crate::engine) fn reopen_for_recovery(
             .ok_or_else(|| invalid("seed payload is incomplete"))?;
         return finish_read_only(root, paths, meta, files, expected, false, &canceled);
     }
-    open_writable(root, meta, paths, expected, false)
+    let large = PayloadPaths::large(meta.layout());
+    open_writable(root, meta, paths, expected, None, large, false)
 }
 
 fn open_writable(
@@ -243,10 +247,14 @@ fn open_writable(
     meta: &OwnedMetainfo,
     paths: PayloadPaths,
     binding: DestinationBinding,
+    directory: Option<File>,
+    large: bool,
     create: bool,
 ) -> io::Result<FileStorage> {
-    let large = PayloadPaths::large(meta.layout());
-    let directory = paths.lease_directory(&root, true, large)?;
+    let directory = match directory {
+        Some(dir) => Some(dir),
+        None => paths.lease_directory(&root, true, large)?,
+    };
     let files = paths.files_at(&root, meta.layout(), create, large)?;
     Ok(
         FileStorage::named(meta.clone(), files, root, paths, directory, false)

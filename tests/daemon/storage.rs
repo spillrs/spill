@@ -335,7 +335,20 @@ async fn failed_add_does_not_claim_foreign_partial_files() {
     let mut daemon = Daemon::start(&root.0, DaemonConfig::default()).await;
     let foreign = root.0.join("downloads/test/a.part");
     std::fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+    let directory = std::fs::File::open(foreign.parent().unwrap()).unwrap();
+    rustix::fs::flock(
+        &directory,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    )
+    .unwrap();
+    let blocked = daemon.add(&bytes, None).await;
+    daemon.failed(&blocked).await;
     std::fs::write(&foreign, b"unrelated").unwrap();
+    drop(directory);
+    daemon
+        .call(json!({"op":"remove","id":blocked,"delete_payload":true}))
+        .await;
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"unrelated");
     let id = daemon.add(&bytes, None).await;
     let row = daemon.failed(&id).await;
     assert!(

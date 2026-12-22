@@ -1388,9 +1388,10 @@ async fn large_magnet_yields_when_off_pace_with_one_slot_or_a_replaced_standby()
                 expect_metadata_reject(&mut next).await;
                 standby = Some(next);
             }
-            // Advance 11 s (t=31s total: past 30s grace, well before slow's 30s
-            // request timeout at t=50s and well before replacement+30s at t=50s).
-            advance(11).await;
+            // Advance 15 s (t=35s total: past 30s batch slack + ~3.5s trickle
+            // credit, well before slow's 30s request timeout at t=50s and well
+            // before replacement+30s at t=50s).
+            advance(15).await;
             if let Some(mut peer) = standby {
                 let piece = tokio::time::timeout(Duration::from_secs(2), requested(&mut peer))
                     .await
@@ -1417,17 +1418,17 @@ async fn large_magnet_yields_when_off_pace_with_one_slot_or_a_replaced_standby()
 
 #[tokio::test]
 async fn productive_large_magnet_source_is_preserved_past_half_time_when_on_pace() {
-    // 32 MiB delivered in discrete 256 KiB batches every 12 s (~21.3 KiB/s,
-    // ~1,548 s total): exceeds 15 min half-time and lags the zero-slack
-    // continuous curve at 30 s (512 KiB vs ~546 KiB), yet finishes well within
-    // the 30-minute overall deadline. Neither an idle conflicting standby
-    // (peers == 2) nor a newcomer arriving past 15 min (peers == 1) may evict it.
-    let meta = padded_manifest(32 * 1024 * 1024);
+    // 17 MiB delivered in discrete 256 KiB batches every 24 s (~10.7 KiB/s,
+    // ~1,656 s / 27m36s total): exceeds both 15 min half-time and a half-timeout
+    // slack window, yet finishes within the 30-minute overall deadline. Neither
+    // an idle conflicting standby (peers == 2) nor a newcomer arriving past
+    // 15 min (peers == 1) may evict it.
+    let meta = padded_manifest(17 * 1024 * 1024);
     let info = meta.info_bytes();
     let key = meta.info_hash().wire_key();
     let count = info.len().div_ceil(16384);
     for peers in [1, 2] {
-        tokio::time::timeout(Duration::from_secs(1700), async {
+        tokio::time::timeout(Duration::from_secs(1800), async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let session = session_with_limits(Limits {
                 peers,
@@ -1459,9 +1460,9 @@ async fn productive_large_magnet_source_is_preserved_past_half_time_when_on_pace
                 for piece in batch.clone() {
                     assert_eq!(requested(&mut source).await, piece);
                 }
-                // 256 KiB every 12 s (~21.3 KiB/s, ~1,548 s for 32 MiB).
-                advance(12).await;
-                elapsed_s += 12;
+                // 256 KiB every 24 s (~10.7 KiB/s, ~27m36s for 17 MiB).
+                advance(24).await;
+                elapsed_s += 24;
                 if let Some(peer) = &mut standby
                     && elapsed_s.is_multiple_of(144)
                 {
@@ -1476,7 +1477,7 @@ async fn productive_large_magnet_source_is_preserved_past_half_time_when_on_pace
                 }
             }
             assert!(
-                elapsed_s > 1500,
+                elapsed_s > 1600,
                 "transfer must cross 15-minute half-time ({elapsed_s}s)"
             );
             assert_eq!(handle.wait_metadata().await.unwrap().info_bytes(), info);
@@ -1816,6 +1817,112 @@ async fn metadata_budget_wait_refreshes_idle_deadline_and_peerless_waiter_cannot
     })
     .await
     .expect("budget unblock and peerless waiter regression");
+}
+
+#[tokio::test]
+async fn budget_pause_does_not_penalize_productive_large_magnet_pace() {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let meta_a = padded_manifest(17 * 1024 * 1024);
+        let meta_b = padded_manifest(17 * 1024 * 1024 + 1);
+        let info_a = meta_a.info_bytes();
+        let info_b = meta_b.info_bytes();
+        let count_a = info_a.len().div_ceil(16384);
+        let count_b = info_b.len().div_ceil(16384);
+
+        // Enough for Magnet A's full ~17 MiB plus Magnet B's first 256 KiB batch,
+        // forcing B to pause locally before its second batch without A yielding it.
+        let session = session_with_limits(Limits {
+            metadata_memory_bytes: info_a.len() + 384 * 1024,
+            ..Default::default()
+        })
+        .await;
+
+        let la = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut opts_a = InspectOptions::new(magnet(&meta_a, "v1", ""));
+        opts_a.settings = settings();
+        opts_a.settings.trackers = false;
+        opts_a.initial_peers.push(la.local_addr().unwrap());
+        let handle_a = session.inspect_with(opts_a).unwrap();
+        let mut peer_a = advertise(&la, meta_a.info_hash().wire_key(), 90, info_a.len()).await;
+
+        // Drive A through piece 1024 so its reservation covers the full ~17 MiB.
+        for start in (0..1024).step_by(16) {
+            let batch = start..(start + 16).min(count_a);
+            for piece in batch.clone() {
+                assert_eq!(requested(&mut peer_a).await, piece);
+            }
+            for piece in batch {
+                answer(&mut peer_a, info_a, piece).await;
+            }
+        }
+        for piece in 1024..1040.min(count_a) {
+            assert_eq!(requested(&mut peer_a).await, piece);
+        }
+
+        // Start Magnet B with a productive large source and a queued standby.
+        let lb = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lb_standby = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut opts_b = InspectOptions::new(magnet(&meta_b, "v1", ""));
+        opts_b.settings = settings();
+        opts_b.settings.trackers = false;
+        opts_b.initial_peers.push(lb.local_addr().unwrap());
+        let handle_b = session.inspect_with(opts_b).unwrap();
+        let mut source_b = advertise(&lb, meta_b.info_hash().wire_key(), 91, info_b.len()).await;
+        handle_b
+            .add_peers(&[lb_standby.local_addr().unwrap()])
+            .unwrap();
+        let mut standby_b = advertise(
+            &lb_standby,
+            meta_b.info_hash().wire_key(),
+            92,
+            info_b.len() + 1,
+        )
+        .await;
+        expect_metadata_reject(&mut standby_b).await;
+
+        // B receives its first 256 KiB batch, then blocks on the local budget.
+        for piece in 0..16 {
+            assert_eq!(requested(&mut source_b).await, piece);
+        }
+        for piece in 0..16 {
+            answer(&mut source_b, info_b, piece).await;
+        }
+        expect_metadata_reject(&mut source_b).await;
+
+        // Hold A for 60 simulated seconds (>30 s pace grace) before releasing.
+        let remaining_starts: Vec<_> = (1024..count_a).step_by(16).collect();
+        for (idx, &start) in remaining_starts.iter().enumerate() {
+            let batch = start..(start + 16).min(count_a);
+            if idx > 0 {
+                for piece in batch.clone() {
+                    assert_eq!(requested(&mut peer_a).await, piece);
+                }
+            }
+            if idx < 3 {
+                advance(20).await;
+            }
+            for piece in batch {
+                answer(&mut peer_a, info_a, piece).await;
+            }
+        }
+        assert_eq!(handle_a.wait_metadata().await.unwrap().info_bytes(), info_a);
+
+        // After A releases capacity, source_b must resume at piece 16 rather than
+        // being evicted in favor of standby_b for the 60 s local budget wait.
+        for start in (16..count_b).step_by(16) {
+            let batch = start..(start + 16).min(count_b);
+            for piece in batch.clone() {
+                assert_eq!(requested(&mut source_b).await, piece);
+            }
+            for piece in batch {
+                answer(&mut source_b, info_b, piece).await;
+            }
+        }
+        assert_eq!(handle_b.wait_metadata().await.unwrap().info_bytes(), info_b);
+        session.shutdown().await.unwrap();
+    })
+    .await
+    .expect("local budget wait must not evict productive large source");
 }
 
 #[tokio::test]

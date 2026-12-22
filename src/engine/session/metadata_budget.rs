@@ -136,8 +136,11 @@ impl Lease {
         let freed = self.held - target;
         state.used -= freed;
         self.held = target;
-        if let Some(entry) = state.borrowers.iter_mut().find(|(id, _)| *id == self.id) {
-            entry.1 = target;
+        if let Some(pos) = state.borrowers.iter().position(|&(id, _)| id == self.id) {
+            state.borrowers[pos].1 = target;
+            if pos == 0 {
+                state.head_starved = false;
+            }
         }
         self.budget.changed.send_replace(());
     }

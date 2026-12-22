@@ -123,6 +123,9 @@ impl InfoMetainfo {
                 );
             }
         }
+        if layers.is_empty() && self.info_hash().v1().is_some() {
+            return self.inner.source_bytes().len();
+        }
         self.encoded_size(layers.into_values())
     }
     fn encoded_size(&self, layers: impl Iterator<Item = usize>) -> usize {

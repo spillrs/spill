@@ -114,6 +114,7 @@ fn info_only_metadata_requires_authenticated_layers_before_becoming_metainfo() {
             .map(|(root, value)| ((*root).try_into().unwrap(), bytes(value).to_vec()))
             .collect();
         let resolved = info.complete(&layers).unwrap();
+        assert_eq!(info.completed_size(), resolved.source_bytes().len());
         for piece in 0..complete.layout().piece_count() {
             assert_eq!(resolved.verification(piece), complete.verification(piece));
         }

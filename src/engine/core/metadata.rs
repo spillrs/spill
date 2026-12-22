@@ -10,6 +10,7 @@ use crate::protocol::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Clone, Copy)]
 struct Contested {
     since: Instant,
     base_received: usize,
@@ -36,7 +37,7 @@ struct Peer {
     capacity: usize,
     deadline: Instant,
     started_in_time: bool,
-    started_at: Option<Instant>,
+    started: Option<Contested>,
     waited: bool,
     contested: Option<Contested>,
 }
@@ -282,7 +283,10 @@ impl Fetch {
         }
         if peer.bytes.is_empty() {
             peer.started_in_time = now < self.idle_deadline;
-            peer.started_at = Some(now);
+            peer.started = Some(Contested {
+                since: now,
+                base_received: 0,
+            });
             peer.bytes.extend_from_slice(&self.info_prefix);
         }
         if end > peer.bytes.len() {
@@ -468,7 +472,7 @@ impl Fetch {
                         capacity: 0,
                         deadline: now + crate::engine::profile::METADATA_ADVERTISE_TIMEOUT,
                         started_in_time: false,
-                        started_at: None,
+                        started: None,
                         waited: handoff,
                         contested: None,
                     };
@@ -702,13 +706,15 @@ impl Fetch {
         let mut order: Vec<ConnectionId> = self.peers.keys().copied().collect();
         order.sort_unstable_by_key(|id| id.0);
         for id in order {
-            {
+            let was_paused = {
                 let peer = self.peers.get_mut(&id).expect("metadata peer");
+                let was_paused = peer.budget_paused;
                 peer.budget_paused = false;
                 if fetching && queue_open && peer.large() && large != Some(id) {
                     peer.waited = true;
                 }
-            }
+                was_paused
+            };
             loop {
                 let request = {
                     let peer = &self.peers[&id];
@@ -763,6 +769,23 @@ impl Fetch {
                 };
                 peer.capacity -= 1;
                 actions.push(Action::Send { id, msg });
+            }
+            if was_paused {
+                let peer = self.peers.get_mut(&id).expect("metadata peer");
+                if !peer.budget_paused {
+                    // Exclude locally imposed memory waits from peer pace
+                    // measurements without extending total_deadline.
+                    let anchor = Contested {
+                        since: now,
+                        base_received: peer.received,
+                    };
+                    if peer.contested.is_some() {
+                        peer.contested = Some(anchor);
+                    }
+                    if peer.started.is_some() {
+                        peer.started = Some(anchor);
+                    }
+                }
             }
         }
         if self.budget_waiting {
@@ -853,7 +876,7 @@ impl Peer {
         self.retry.clear();
         self.serial = false;
         self.next_piece = 0;
-        self.started_at = None;
+        self.started = None;
         self.contested = None;
     }
 
@@ -877,9 +900,10 @@ impl Peer {
         if left_at_start == 0 {
             return None;
         }
-        // Allow bounded slack for discrete BEP 9 batch delivery so on-pace
-        // sources are not evicted between batches while enforcing total_deadline.
-        let slack_ms = (REQUEST_TIMEOUT / 2).as_millis();
+        // Allow one request-timeout window of slack for discrete BEP 9 batch
+        // delivery so any periodic source on pace for total_deadline survives
+        // between batches, while stalled or trickling sources still yield.
+        let slack_ms = REQUEST_TIMEOUT.as_millis();
         let elapsed_ms = now
             .saturating_duration_since(since)
             .as_millis()
@@ -910,10 +934,10 @@ impl Peer {
         if self.budget_paused {
             return false;
         }
-        let Some(since) = self.started_at else {
+        let Some(started) = self.started else {
             return false;
         };
-        self.pace_deadline(now, since, 0, total_deadline)
+        self.pace_deadline(now, started.since, started.base_received, total_deadline)
             .is_some_and(|at| now >= at)
     }
 

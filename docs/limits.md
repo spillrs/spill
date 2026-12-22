@@ -139,27 +139,32 @@ when the connection closes or disables PEX.
 
 ## Measured baselines
 
-Measured on a Linux desktop (Intel Core Ultra 7 265, ext4) on a local network,
-against Transmission 4.1. These are historical workload measurements, not
-rankings or guarantees for the current release. Raw summaries, source revisions,
-and workload details are in
+Measured on a Linux desktop (Intel Core Ultra 7 265, 20 cores, ext4 on LUKS) on
+a local network, against Transmission 4.1.4 and libtorrent 2.1.3. These are
+controlled local workload measurements, not universal capacity guarantees.
+Historical validation records and workload details are in
 [the baseline records](https://github.com/spillrs/spill/tree/main/tests/interop/baselines).
 
 | Scenario | Result |
 |---|---|
-| 1 GiB from one Transmission seed | spill 11.2 s, Transmission 19.5 s |
-| 8 leechers × 256 MiB from one Transmission seed | spill ~10.6 s (p50 of 10 runs), Transmission 13.7 s |
-| 33 torrents, 768 MiB, 4 download slots | 35 MiB peak memory, 118 open files, 1.5 ms p95 control latency |
-| Restart with 33 complete torrents | 0.1 s, nothing downloaded again |
-| One torrent with 100,000 files | 184 MiB peak memory, 100,018 open files; restart 9.7 s |
+| 1 GiB from one Transmission seed (TCP, 1 MiB pieces) | spill 11.6 s total (1.25 s active payload, 862 MB/s, 76 MiB peak memory); Transmission 19.5 s total (9.06 s active payload, 118 MB/s) |
+| 8 leechers × 256 MiB from one Transmission seed (TCP, 1 MiB pieces) | spill 11.3 s total (2.05 s active payload, 1,046 MB/s aggregate, 713 MB seed upload); Transmission 13.7 s total (3.59 s active payload, 598 MB/s aggregate, 2,149 MB seed upload) |
+| 33 torrents, 768 MiB, 4 download slots (60 s soak) | 34.5 MiB peak memory, 62 open files, 4.4 ms p95 control latency |
+| Restart with 33 complete torrents | 0.11 s, 18.9 MiB peak memory, nothing downloaded again |
+| One torrent with 100,000 files (flat; 64 × 256 KiB nonempty) | 181.8 MiB peak memory, 53 open files, 0.88 ms p95 control latency; download 3.0 s, restart 1.18 s |
+| One torrent with 100,000 files (1,000 directories; 64 × 256 KiB nonempty) | 214.2 MiB peak memory, 1,052 open files, 0.91 ms p95 control latency; download 3.0 s, restart 1.44 s |
+| Create 1 GiB torrent (1 MiB pieces, warm cache, 20 cores) | spill 0.042 s v1 / 0.043 s v2 / 0.064 s hybrid (0.48 s at `-t 1`); transmission-create 0.48 s v1; libtorrent 0.48 s v1 / 0.71 s hybrid |
 
-The peer-wire comparisons include startup and choking delays. Filesystem caches
-were not dropped, some recorded source trees were dirty, and completion is not
-defined identically: spill includes its durability barrier; Transmission is
-observed through RPC progress. The 33-torrent workload uses local web seeds,
-not a peer-wire swarm. See the
+Total peer-wire times include startup and the seed's initial choking delay;
+active payload times run from the first observed payload byte to completion.
+Filesystem caches were not dropped, and completion is not defined identically:
+spill includes its `fsync` durability barrier, while Transmission is observed
+through RPC progress. The 33-torrent and 100,000-file workloads use local web
+seeds, not a peer-wire swarm. Creation timings are medians of three warm-cache
+runs using default flags (spill hashes pieces across available cores;
+transmission-create and libtorrent's Python API hash single-threaded). See the
 [measurement methodology](https://github.com/spillrs/spill/blob/main/tests/interop/README.md)
-and per-run notes before drawing comparisons.
+before drawing comparisons.
 
 ## Known gaps
 

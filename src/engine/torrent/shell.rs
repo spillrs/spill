@@ -140,7 +140,7 @@ impl Shell {
         hash: TorrentIdentity,
         peer_id: [u8; 20],
         profile: Profile,
-        discovery_bytes: usize,
+        info_prefix: Vec<u8>,
         require_piece_layers: bool,
         network: &super::Network,
         bandwidth: crate::engine::bandwidth::Throttle,
@@ -150,7 +150,7 @@ impl Shell {
             Instant::now().into_std(),
             hash,
             profile,
-            discovery_bytes,
+            info_prefix,
             require_piece_layers,
             bandwidth.clone(),
             [
@@ -173,6 +173,9 @@ impl Shell {
     }
     pub(in crate::engine) fn metadata_error(&self) -> Option<&str> {
         self.core.metadata_error()
+    }
+    pub(super) fn metadata_deadline(&self) -> Instant {
+        Instant::from_std(self.core.metadata_deadline())
     }
     pub(in crate::engine) fn storage_status(&self) -> Option<super::telemetry::StorageStatus> {
         self.writer.as_ref().map(Writer::snapshot)
@@ -544,6 +547,10 @@ impl Shell {
     pub(super) fn has_session_peer_capacity(&self) -> bool {
         self.peers.has_session_capacity()
     }
+    pub(super) fn can_attach_metadata_peer(&self) -> bool {
+        self.core.has_metadata_peer_capacity()
+            && (self.has_session_peer_capacity() || self.core.metadata_replacement(true).is_some())
+    }
     pub(in crate::engine) fn attach_peer(
         &mut self,
         socket: crate::engine::peer_io::Stream,
@@ -603,8 +610,15 @@ impl Shell {
                 ..Default::default()
             },
         };
-        let id = self.peers.attach_socket(socket)?;
-        self.feed(Input::PeerAttached { id, attachment })?;
+        let replaces = self
+            .core
+            .metadata_replacement(!self.has_session_peer_capacity());
+        let id = self.peers.attach_socket(socket, replaces)?;
+        self.feed(Input::PeerAttached {
+            id,
+            attachment,
+            replaces,
+        })?;
         Ok(id)
     }
     pub(in crate::engine) async fn tracker_changed(&mut self) -> io::Result<()> {

@@ -86,6 +86,7 @@ pub(in crate::engine) enum Input<'a> {
     PeerAttached {
         id: ConnectionId,
         attachment: PeerAttachment,
+        replaces: Option<ConnectionId>,
     },
     PeerConnected {
         id: ConnectionId,
@@ -473,7 +474,7 @@ impl Torrent {
                     self.retire_peer(position, io::Error::other("private tracker changed"))?;
                 }
             }
-            Input::PeerAttached { id, attachment } => self.on_attach(id, attachment)?,
+            Input::PeerAttached { id, attachment, .. } => self.on_attach(id, attachment)?,
             Input::PeerConnected { id, handshake } => {
                 if !self.remote_slots.contains_key(&id) {
                     self.on_attach(id, PeerAttachment::default())?;
@@ -787,7 +788,7 @@ impl Torrent {
     pub(in crate::engine) fn has_metadata_peer_capacity(&self) -> bool {
         self.metadata
             .as_ref()
-            .is_none_or(|fetch| fetch.has_peer_capacity(self.limits.peers))
+            .is_none_or(|fetch| fetch.has_peer_capacity(self.limits.peers, self.now))
     }
     pub(in crate::engine) fn can_connect(&self) -> bool {
         self.metadata.as_ref().map_or_else(
@@ -795,7 +796,7 @@ impl Torrent {
                 !self.wanted_complete()
                     && self.remotes.len() + self.dialing.len() < self.limits.peers
             },
-            |fetch| fetch.can_connect(self.limits.peers),
+            |fetch| fetch.can_connect(self.limits.peers, self.now),
         )
     }
     pub(in crate::engine) fn can_punch(&self) -> bool {

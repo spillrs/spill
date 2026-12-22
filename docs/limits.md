@@ -6,21 +6,46 @@ Torrents beyond these limits are refused when added.
 
 | Limit | Value |
 |---|---|
-| `.torrent` size | 512 MiB |
-| Magnet metadata size | 16 MiB |
-| Bencode nodes in metainfo (including dictionary keys) | 50,000,000 for `.torrent`, 2,000,000 for magnets |
+| `.torrent` or resolved magnet metadata size | 512 MiB |
+| Bencode nodes in metainfo (including dictionary keys) | 50,000,000 |
 | Pieces per torrent | 2,097,152 |
 | Piece size | 512 MiB |
 | Data files per torrent (excluding padding) | 2,000,000 |
 
 V2 expanded piece commitments, cached proof-tree nodes above the piece layer,
-and expanded paths share a separate admission budget of 512 MiB for `.torrent`
-files or 16 MiB for magnets. Proof trees are
+and expanded paths share a separate admission budget of 512 MiB. Proof trees are
 cached per file root on first use. Long paths and hybrid layouts can hit the
 metadata limits before the file count limit.
 Magnet size admission includes its trackers and required piece layers and runs
-before layer acquisition. Up to three peers can supply metadata concurrently.
-Receive buffers grow as data arrives. Use a `.torrent` file for larger manifests.
+before layer acquisition.
+
+Up to three peers can independently supply a magnet's info dictionary. For
+dictionaries up to 16 MiB, spill requests one block at a time from each peer.
+Only one peer at a time can supply a larger dictionary. It gets batches of up
+to 16 blocks. If a batch is rejected or only partly answered, spill retries
+missing blocks one at a time. Small transfers continue independently. When
+the metadata slots or the session peer limit are full, a new inbound or
+outbound connection can replace a peer still waiting to start a large transfer.
+
+Buffers grow as replies arrive. A magnet can buffer up to 544 MiB of info
+data (one large transfer and two small ones). Trackers, piece layers, parsing
+and file layouts use additional memory.
+
+Magnet resolution has a 30-minute overall limit. Within that limit:
+
+- **Peer response:** A peer has 30 seconds to answer a request. Each requested
+  block received renews that peer's timer. A serial retry gets its own 30 seconds.
+- **Resolution progress:** Discovery lasts 45 seconds. Transfers that supplied
+  data during discovery can finish on their own response timers. Failed attempts
+  don't restart discovery. Only a validated info dictionary or a new verified
+  piece-layer range starts a fresh 45-second window.
+- **Large sources:** Peers queued during discovery or blocked by a transfer
+  that started during discovery get a turn if it fails. A handoff after discovery
+  can't start another round of retries with new peers. With a queued alternative,
+  the current source gets at most half the time remaining when the first
+  alternative queued. Replacing that alternative doesn't reset the timer.
+  If only one slot is available, a new connection can replace the original
+  large source after 15 minutes.
 
 Only the first 32 web seeds of a torrent are used.
 
@@ -54,8 +79,9 @@ Canonical peer replacement (BEP 40) may retain one waiting socket per torrent
 while the evicted peer task joins. The waiting socket starts no peer task until
 capacity is released. Running TCP and uTP peers share a session-wide limit;
 idle torrents do not reserve connection slots, and no torrent is guaranteed a
-share. New outbound dials wait when the session is full. Pending listener
-handshakes and dials have separate limits.
+share. New outbound dials wait when the session is full unless they can
+replace a metadata peer as described above. Pending listener handshakes and dials have
+separate limits.
 
 ## Holepunch coordination
 

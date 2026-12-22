@@ -211,6 +211,12 @@ enum Finished {
     Closed(ConnectionId, io::Result<()>),
 }
 
+struct PendingSocket {
+    connection: ConnectionId,
+    socket: PeerSocket,
+    replaces: Option<ConnectionId>,
+}
+
 pub(in crate::engine) struct Peers {
     peer_slots: Arc<Semaphore>,
     incoming: Arc<std::sync::Mutex<crate::engine::session::incoming::Incoming>>,
@@ -224,7 +230,7 @@ pub(in crate::engine) struct Peers {
     next_id: u64,
     entries: HashMap<ConnectionId, Entry>,
     tasks: JoinSet<ConnectionId>,
-    pending: Option<(ConnectionId, PeerSocket)>,
+    pending: Option<PendingSocket>,
     events_tx: mpsc::Sender<PeerEvent>,
     events: mpsc::Receiver<PeerEvent>,
     failure: Option<io::Error>,
@@ -290,6 +296,7 @@ impl Peers {
     pub(in crate::engine) fn attach_socket(
         &mut self,
         socket: PeerSocket,
+        replaces: Option<ConnectionId>,
     ) -> io::Result<ConnectionId> {
         self.reap_ready();
         if self.pending.is_some()
@@ -299,10 +306,15 @@ impl Peers {
         }
         let connection = ConnectionId(self.next_id);
         self.next_id += 1;
-        if self.tasks.len() + self.finished_errors.len() >= self.limits.peers {
+        if replaces.is_some() || self.tasks.len() + self.finished_errors.len() >= self.limits.peers
+        {
             // The core rejects this candidate or evicts an incumbent. Do not
             // start its task until that incumbent's closure has been consumed.
-            self.pending = Some((connection, socket));
+            self.pending = Some(PendingSocket {
+                connection,
+                socket,
+                replaces,
+            });
         } else {
             self.start_socket(connection, socket)?;
         }
@@ -440,7 +452,7 @@ impl Peers {
         if self
             .pending
             .as_ref()
-            .is_some_and(|(id, _)| *id == connection)
+            .is_some_and(|pending| pending.connection == connection)
         {
             self.pending = None;
             self.finished_errors
@@ -623,7 +635,14 @@ impl Peers {
                 return Some(PeerEvent::Closed { connection, result });
             }
             if self.tasks.len() < self.limits.peers
-                && let Some((connection, socket)) = self.pending.take()
+                && self.pending.as_ref().is_some_and(|pending| {
+                    pending
+                        .replaces
+                        .is_none_or(|id| !self.entries.contains_key(&id))
+                })
+                && let Some(PendingSocket {
+                    connection, socket, ..
+                }) = self.pending.take()
                 && let Err(error) = self.start_socket(connection, socket)
             {
                 return Some(PeerEvent::Closed {

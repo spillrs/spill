@@ -105,6 +105,17 @@ impl Torrent {
             .as_ref()
             .and_then(|fetch| fetch.error.as_deref())
     }
+    pub(in crate::engine) fn metadata_replacement(
+        &self,
+        session_full: bool,
+    ) -> Option<ConnectionId> {
+        let fetch = self.metadata.as_ref()?;
+        if session_full || fetch.full(self.limits.peers) {
+            fetch.standby()
+        } else {
+            None
+        }
+    }
     pub(in crate::engine) fn promote(
         &mut self,
         now: Instant,
@@ -307,14 +318,16 @@ impl Fetch {
         actions: &mut Vec<Action>,
     ) -> io::Result<Option<OwnedMetainfo>> {
         match input {
-            Input::PeerAttached { id, attachment } => {
+            Input::PeerAttached {
+                id,
+                attachment,
+                replaces,
+            } => {
                 if let Some(addr) = attachment.endpoint {
                     self.dialing.retain(|old| *old != addr);
                 }
-                if self.full(profile.peers)
-                    && let Some(waiting) = self.standby()
-                {
-                    self.peers.remove(&waiting);
+                if let Some(waiting) = replaces {
+                    self.peers.remove(&waiting).expect("metadata standby");
                     actions.push(Action::Disconnect { id: waiting });
                 }
                 if self.full(profile.peers) {

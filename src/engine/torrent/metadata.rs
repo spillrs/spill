@@ -205,7 +205,7 @@ impl crate::engine::torrent::Network {
                 if *stop.borrow() {return Err(io::Error::new(io::ErrorKind::Interrupted,"metadata stopped"));}
                 progress.retain_peers(shell);
                 shell.resolve_negotiations(&mut contacts);
-                while shell.has_session_peer_capacity()
+                while shell.can_attach_metadata_peer()
                     && shell.can_connect()
                     && contacts.has_entries()
                     && dials.ready()
@@ -223,7 +223,7 @@ impl crate::engine::torrent::Network {
                     }
                     dial_keys.insert(address, (entry.hash, entry.source));
                 }
-                if !shell.has_session_peer_capacity()
+                if !shell.can_attach_metadata_peer()
                     || !shell.can_connect()
                     || !contacts.has_entries()
                 {
@@ -287,7 +287,7 @@ impl crate::engine::torrent::Network {
                             contacts.dial_completed(event.address,event.transport(),event.tcp_failed,event.utp_failed);
                             match event.result {
                                 Ok(socket)=>{
-                                    if !shell.has_metadata_peer_capacity() {
+                                    if !shell.can_attach_metadata_peer() {
                                         drop(socket);
                                         contacts.negotiated(event.address, crate::engine::session::dial::NegotiationOutcome::Deferred);
                                         shell.connect_failed(event.address, false)?;
@@ -304,7 +304,7 @@ impl crate::engine::torrent::Network {
                         }
                     }
                     Some(socket)=self.sockets.recv()=>{
-                        if !shell.has_metadata_peer_capacity() {
+                        if !shell.can_attach_metadata_peer() {
                             continue;
                         }
                         let (socket, prepared) = match socket.into_stream() {

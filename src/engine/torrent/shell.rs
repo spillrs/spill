@@ -547,6 +547,10 @@ impl Shell {
     pub(super) fn has_session_peer_capacity(&self) -> bool {
         self.peers.has_session_capacity()
     }
+    pub(super) fn can_attach_metadata_peer(&self) -> bool {
+        self.core.has_metadata_peer_capacity()
+            && (self.has_session_peer_capacity() || self.core.metadata_replacement(true).is_some())
+    }
     pub(in crate::engine) fn attach_peer(
         &mut self,
         socket: crate::engine::peer_io::Stream,
@@ -606,8 +610,15 @@ impl Shell {
                 ..Default::default()
             },
         };
-        let id = self.peers.attach_socket(socket)?;
-        self.feed(Input::PeerAttached { id, attachment })?;
+        let replaces = self
+            .core
+            .metadata_replacement(!self.has_session_peer_capacity());
+        let id = self.peers.attach_socket(socket, replaces)?;
+        self.feed(Input::PeerAttached {
+            id,
+            attachment,
+            replaces,
+        })?;
         Ok(id)
     }
     pub(in crate::engine) async fn tracker_changed(&mut self) -> io::Result<()> {

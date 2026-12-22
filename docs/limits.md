@@ -24,8 +24,8 @@ dictionaries up to 16 MiB, spill requests one block at a time from each peer.
 Only one peer at a time can supply a larger dictionary. It gets batches of up
 to 16 blocks. If a batch is rejected or only partly answered, spill retries
 missing blocks one at a time. Small transfers continue independently. When
-all metadata slots are occupied, a new connection can replace a peer still
-waiting to start a large transfer.
+the metadata slots or the session peer limit are full, a new inbound or
+outbound connection can replace a peer still waiting to start a large transfer.
 
 Buffers grow as replies arrive. A magnet can buffer up to 544 MiB of info
 data (one large transfer and two small ones). Trackers, piece layers, parsing
@@ -76,8 +76,9 @@ Canonical peer replacement (BEP 40) may retain one waiting socket per torrent
 while the evicted peer task joins. The waiting socket starts no peer task until
 capacity is released. Running TCP and uTP peers share a session-wide limit;
 idle torrents do not reserve connection slots, and no torrent is guaranteed a
-share. New outbound dials wait when the session is full. Pending listener
-handshakes and dials have separate limits.
+share. New outbound dials wait when the session is full unless they can
+replace a waiting metadata peer. Pending listener handshakes and dials have
+separate limits.
 
 ## Holepunch coordination
 

@@ -86,6 +86,7 @@ pub(in crate::engine) enum Input<'a> {
     PeerAttached {
         id: ConnectionId,
         attachment: PeerAttachment,
+        replaces: Option<ConnectionId>,
     },
     PeerConnected {
         id: ConnectionId,
@@ -473,7 +474,7 @@ impl Torrent {
                     self.retire_peer(position, io::Error::other("private tracker changed"))?;
                 }
             }
-            Input::PeerAttached { id, attachment } => self.on_attach(id, attachment)?,
+            Input::PeerAttached { id, attachment, .. } => self.on_attach(id, attachment)?,
             Input::PeerConnected { id, handshake } => {
                 if !self.remote_slots.contains_key(&id) {
                     self.on_attach(id, PeerAttachment::default())?;

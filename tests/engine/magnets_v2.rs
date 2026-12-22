@@ -15,6 +15,10 @@ const V2: &[u8] = include_bytes!("../protocol/fixtures/v2.torrent");
 const HYBRID: &[u8] = include_bytes!("../protocol/fixtures/libtorrent-hybrid.torrent");
 
 async fn session() -> Session {
+    session_with_limits(Limits::default()).await
+}
+
+async fn session_with_limits(limits: Limits) -> Session {
     Session::bind(
         NetworkOptions {
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -23,7 +27,7 @@ async fn session() -> Session {
             peer_encryption: PeerEncryption::Allowed,
             ..Default::default()
         },
-        Limits::default(),
+        limits,
     )
     .await
     .unwrap()
@@ -1272,55 +1276,64 @@ async fn overlapping_corrupt_candidates_cannot_chain_response_windows() {
 }
 
 #[tokio::test]
-async fn magnet_waiting_large_peers_yield_to_an_inbound_source() {
+async fn magnet_waiting_large_peers_yield_at_torrent_and_session_limits() {
     use crate::v2_peer as raw;
     tokio::time::timeout(Duration::from_secs(10), async {
         let meta = padded_manifest(100);
-        let (url, tracker) = metadata_peer::tracker(&[]).await;
-        let session = session().await;
-        let profile = Profile {
-            peers: 3,
-            ..Profile::default()
-        };
-        let handle = session
-            .inspect(magnet(&meta, "v1", &url), profile, settings())
-            .unwrap();
-        let mut peers = Vec::new();
-        let limit = 16 * 1024 * 1024;
-        for (idx, size) in [limit + 1, limit + 2, limit + 3, meta.info_bytes().len()]
-            .into_iter()
-            .enumerate()
+        let key = meta.info_hash().wire_key();
+        for (torrent_peers, session_peers, outbound) in
+            [(3, 4, false), (8, 3, false), (8, 3, true), (8, 2, true)]
         {
-            let mut peer = tokio::net::TcpStream::connect(session.local_addr())
-                .await
-                .unwrap();
-            raw::initiate(
-                &mut peer,
-                meta.info_hash().wire_key(),
-                90 + idx as u8,
-                false,
-            )
+            let (url, tracker) = metadata_peer::tracker(&[]).await;
+            let session = session_with_limits(Limits {
+                peers: session_peers,
+                ..Limits::default()
+            })
             .await;
-            raw::next(&mut peer, 20).await;
-            let hello = format!("\0d1:md11:ut_metadatai3ee13:metadata_sizei{size}ee");
-            raw::send(&mut peer, 20, hello.as_bytes()).await;
-            if idx == 0 || idx == 3 {
-                assert_eq!(requested(&mut peer).await, 0);
-            } else {
-                expect_metadata_reject(&mut peer).await;
+            let profile = Profile {
+                peers: torrent_peers,
+                ..Profile::default()
+            };
+            let handle = session
+                .inspect(magnet(&meta, "v1", &url), profile, settings())
+                .unwrap();
+            let addr = session.local_addr();
+            let inbound = |id, size| async move {
+                let mut peer = tokio::net::TcpStream::connect(addr).await.unwrap();
+                raw::initiate(&mut peer, key, id, false).await;
+                raw::next(&mut peer, 20).await;
+                let hello = format!("\0d1:md11:ut_metadatai3ee13:metadata_sizei{size}ee");
+                raw::send(&mut peer, 20, hello.as_bytes()).await;
+                peer
+            };
+            let mut peers = Vec::new();
+            for idx in 0..torrent_peers.min(session_peers) {
+                let mut peer = inbound(90 + idx as u8, 16 * 1024 * 1024 + idx + 1).await;
+                if idx == 0 {
+                    assert_eq!(requested(&mut peer).await, 0);
+                } else {
+                    expect_metadata_reject(&mut peer).await;
+                }
+                peers.push(peer);
             }
-            peers.push(peer);
+            let info = meta.info_bytes();
+            let mut replacement = if outbound {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                handle.add_peers(&[listener.local_addr().unwrap()]).unwrap();
+                advertise(&listener, key, 94, info.len()).await
+            } else {
+                inbound(94, info.len()).await
+            };
+            assert_eq!(requested(&mut replacement).await, 0);
+            assert!(raw::frame(peers.last_mut().unwrap()).await.is_err());
+            answer(&mut replacement, info, 0).await;
+            assert_eq!(handle.wait_metadata().await.unwrap().info_bytes(), info);
+            session.shutdown().await.unwrap();
+            tracker.abort();
         }
-        answer(&mut peers[3], meta.info_bytes(), 0).await;
-        assert_eq!(
-            handle.wait_metadata().await.unwrap().info_bytes(),
-            meta.info_bytes()
-        );
-        session.shutdown().await.unwrap();
-        tracker.abort();
     })
     .await
-    .expect("waiting large peers must not exclude an inbound source");
+    .expect("a new metadata source can replace a standby at either peer limit");
 }
 
 #[tokio::test]

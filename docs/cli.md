@@ -535,4 +535,5 @@ always disables DHT, PEX, and `announce_all_tiers`, including initial overrides.
 is still fetched when adding paused; payload transfer and discovery wait for
 `resume`. `remove` returns `{"removed": ID, "delete_payload": bool, "deleted_payload": bool}`.
 Responses are `{"code":0,"data":…,"error":null}`;
-`code` uses the exit codes above. Requests are limited to about 22 MiB.
+`code` uses the exit codes above. Requests are limited to about 683 MiB,
+including base64 encoding and the terminating newline.

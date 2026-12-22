@@ -442,6 +442,8 @@ async fn fresh_and_selective_recovery_leave_unchecked_pieces_unverified() {
 
 #[tokio::test]
 async fn nested_partial_adoptions_conflict_in_either_order() {
+    use std::os::unix::fs::PermissionsExt;
+
     let mut bytes = two_file_v1_metainfo(8, b"aaaa", b"bbbb", None);
     // The last file evicts the first from the large writer's handle cache.
     let offset = bytes.windows(5).position(|w| w == b"1:aee").unwrap() + 5;
@@ -451,42 +453,63 @@ async fn nested_partial_adoptions_conflict_in_either_order() {
     bytes.splice(offset..offset, empty.bytes());
     let large = spill::engine::parse_owned(&bytes).unwrap();
     let single = spill::engine::parse_owned(&seed_metainfo("a", b"x", None)).unwrap();
+    let mut bytes = two_file_v1_metainfo(2, b"x", b"y", None);
+    let offset = bytes.windows(3).position(|w| w == b"1:a").unwrap();
+    bytes.splice(offset..offset, b"4:test".iter().copied());
+    let multi = spill::engine::parse_owned(&bytes).unwrap();
     let session = Session::bind(NetworkOptions::default(), Limits::default())
         .await
         .unwrap();
-    for large_first in [true, false] {
+    for (small, small_output, large_output) in [(single, "test", ""), (multi, "", "test")] {
         let root = Temp::new();
-        let nested = root.0.join("test");
-        std::fs::create_dir(&nested).unwrap();
-        let file = nested.join("a");
+        let downloads = root.0.join("downloads");
+        let large_root = downloads.join(large_output);
+        let small_root = downloads.join(small_output);
+        let file = large_root.join("test/a");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, b"data").unwrap();
-        let outer = TorrentOptions::new(
-            TorrentSource::Metainfo(large.clone()),
-            Destination::AdoptPartial(root.0.clone()),
-        );
-        let inner = TorrentOptions::new(
-            TorrentSource::Metainfo(single.clone()),
-            Destination::AdoptPartial(nested),
-        );
-        let (first, mut second) = if large_first {
-            (outer, inner)
-        } else {
-            (inner, outer)
-        };
-        let mut active = session.admit(first).unwrap();
-        while !active.snapshot().progress.recovered {
-            assert!(active.changed().await);
+        std::fs::set_permissions(&root.0, std::fs::Permissions::from_mode(0o100)).unwrap();
+        let mut small_binding = None;
+        for large_first in [false, true] {
+            let large_options = TorrentOptions::new(
+                TorrentSource::Metainfo(large.clone()),
+                Destination::AdoptPartial(large_root.clone()),
+            );
+            let small_options = TorrentOptions::new(
+                TorrentSource::Metainfo(small.clone()),
+                Destination::AdoptPartial(small_root.clone()),
+            );
+            let (first, mut second) = if large_first {
+                (large_options, small_options)
+            } else {
+                (small_options, large_options)
+            };
+            let mut active = session.admit(first).unwrap();
+            while !active.snapshot().progress.recovered {
+                assert!(active.changed().await);
+            }
+            let before = std::fs::read(&file).unwrap();
+            second.run = RunPolicy::Recheck;
+            let blocked = session.admit(second).unwrap();
+            assert_eq!(
+                blocked.join().await.unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            assert!(blocked.recovery().is_none());
+            if large_first {
+                let err = spill::engine::provisioning::remove(
+                    &small_root,
+                    small_binding.as_ref().unwrap(),
+                )
+                .unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+            } else {
+                small_binding = Some(active.recovery().unwrap().binding);
+            }
+            assert_eq!(std::fs::read(&file).unwrap(), before);
+            active.stop().await.unwrap();
         }
-        let before = std::fs::read(&file).unwrap();
-        second.run = RunPolicy::Recheck;
-        let blocked = session.admit(second).unwrap();
-        assert_eq!(
-            blocked.join().await.unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
-        assert!(blocked.recovery().is_none());
-        assert_eq!(std::fs::read(file).unwrap(), before);
-        active.stop().await.unwrap();
+        std::fs::set_permissions(&root.0, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     session.shutdown().await.unwrap();
 }

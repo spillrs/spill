@@ -6,7 +6,7 @@ use super::{
 use crate::protocol::metainfo::{FileKind, Layout, OwnedMetainfo};
 use rustix::fs::{AtFlags, Mode, RenameFlags, mkdirat, renameat_with, statat, unlinkat};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     ffi::OsStr,
     fs::File,
     io,
@@ -71,11 +71,6 @@ pub(super) fn safe_name(raw: &[u8]) -> io::Result<Vec<u8>> {
 pub(super) struct PartialLeases {
     files: Vec<Option<Payload>>,
     seen: HashSet<(u64, u64)>,
-}
-
-pub(super) struct DirectoryLeases {
-    _ancestors: Vec<File>,
-    pub(super) torrent: Option<File>,
 }
 
 /// Validated on-disk paths, built once and indexed for file observations.
@@ -153,63 +148,20 @@ impl PayloadPaths {
         }
         Ok(())
     }
-    // A nested output root can bypass the torrent name entirely. Hold shared
-    // leases up to the filesystem root so either acquisition order conflicts.
     pub(super) fn lease_directories(
         &self,
         root: &File,
-        create: bool,
-        large: bool,
-    ) -> io::Result<DirectoryLeases> {
-        let mut ancestors = Vec::new();
-        let mut dir = open_directory(root, OsStr::new("."))?;
-        let mut meta = dir.metadata()?;
-        loop {
-            super::lock_shared(&dir)?;
-            let parent = open_directory(&dir, OsStr::new(".."))?;
-            ancestors.push(dir);
-            let next = parent.metadata()?;
-            if (next.dev(), next.ino()) == (meta.dev(), meta.ino()) {
-                break;
-            }
-            dir = parent;
-            meta = next;
-        }
-        Ok(DirectoryLeases {
-            _ancestors: ancestors,
-            torrent: self.lease_directory(root, create, large)?,
-        })
-    }
-
-    pub(super) fn lease_directory(
-        &self,
-        root: &File,
-        create: bool,
-        large: bool,
-    ) -> io::Result<Option<File>> {
-        let Some(path) = self.paths.first() else {
-            return Ok(None);
-        };
-        let Some(end) = path.iter().position(|&b| b == b'/') else {
-            return Ok(None);
-        };
-        let name = OsStr::from_bytes(&path[..end]);
-        if create {
-            match mkdirat(root, name, Mode::from_raw_mode(0o777)) {
-                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        let dir = match open_directory(root, name) {
-            Err(error) if !create && error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            result => result?,
-        };
-        if large {
-            super::lock(&dir)?
-        } else {
-            super::lock_shared(&dir)?
-        }
-        Ok(Some(dir))
+        layout: &Layout<'_>,
+        writable: bool,
+    ) -> io::Result<Vec<File>> {
+        let paths = self
+            .paths
+            .iter()
+            .zip(layout.files())
+            .filter(|(_, file)| file.kind() == FileKind::Data)
+            .map(|(path, _)| path.as_slice());
+        let dirs = lease_parents(root, paths, writable, writable && Self::large(layout))?;
+        Ok(dirs.into_values().collect())
     }
     pub(super) fn files_at(
         &self,
@@ -231,7 +183,7 @@ impl PayloadPaths {
                     }
                     // A crash may lose unsynced directory entries. Bound downloads
                     // can recreate missing files; their new fingerprint forces recheck.
-                    let parent = batch_parent(&mut last, payload, path, true)?;
+                    let parent = batch_parent(&mut last, payload, path)?;
                     let existing = stored_name(parent, path)?;
                     if create && existing.is_some() {
                         return Err(io::Error::new(
@@ -400,7 +352,7 @@ impl PayloadPaths {
                     }
                     return Payload::new(file, large, partial).map(Some);
                 }
-                let parent = parent(payload, path, true)?;
+                let parent = parent(payload, path, false)?;
                 if stored_name(&parent, path)?.is_some() {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
@@ -488,7 +440,7 @@ impl PayloadPaths {
                 if entry.kind() != FileKind::Data {
                     continue;
                 }
-                let parent = match batch_parent(&mut last, root, path, false) {
+                let parent = match batch_parent(&mut last, root, path) {
                     Ok(parent) => parent,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
                     Err(e) => return Err(e),
@@ -568,13 +520,12 @@ impl PayloadPaths {
     }
     pub(in crate::engine) fn remove_at(&self, payload: &File) -> io::Result<()> {
         let large = self.paths.len() > super::file::PIN_LIMIT;
-        let _directories = self.lease_directories(payload, false, large)?;
+        let parents = lease_parents(payload, self.paths.iter().map(Vec::as_slice), false, large)?;
         let mut leases = Vec::new();
-        let mut last = None;
         // Validate all surviving payloads before any deletion. Missing parents
         // are permitted only for interrupted cleanup; symlinks are never followed.
         for path in &self.paths {
-            if let Some(parent) = optional_parent(&mut last, payload, path)? {
+            if let Some(parent) = parents.get(prefix(path)) {
                 let Some(name) = stored_name(parent, path)? else {
                     continue;
                 };
@@ -591,9 +542,8 @@ impl PayloadPaths {
             }
         }
         let mut directories = BTreeSet::new();
-        last = None;
         for path in &self.paths {
-            if let Some(parent) = optional_parent(&mut last, payload, path)?
+            if let Some(parent) = parents.get(prefix(path))
                 && let Some(name) = stored_name(parent, path)?
             {
                 if large {
@@ -611,6 +561,7 @@ impl PayloadPaths {
             }
         }
         // Lexicographic reverse order visits descendants before their parents.
+        let mut last = None;
         for path in directories.into_iter().rev() {
             if let Some(parent) = optional_parent(&mut last, payload, path)? {
                 match unlinkat(parent, filename(path), AtFlags::REMOVEDIR) {
@@ -667,16 +618,48 @@ fn component(bytes: &[u8]) -> io::Result<()> {
 fn filename(path: &[u8]) -> &OsStr {
     OsStr::from_bytes(path.rsplit(|&b| b == b'/').next().expect("validated path"))
 }
+fn prefix(path: &[u8]) -> &[u8] {
+    &path[..path.len() - filename(path).len()]
+}
+// Overlapping destinations share the file's immediate parent, regardless of
+// output root. A writer that evicts file locks needs that parent exclusively.
+fn lease_parents<'a>(
+    root: &File,
+    paths: impl Iterator<Item = &'a [u8]>,
+    create: bool,
+    exclusive: bool,
+) -> io::Result<HashMap<&'a [u8], File>> {
+    let mut parents = HashMap::new();
+    for path in paths {
+        if let std::collections::hash_map::Entry::Vacant(slot) = parents.entry(prefix(path)) {
+            // A dup of the output root would carry its lock into the seed pool.
+            let dir = if slot.key().is_empty() {
+                open_directory(root, OsStr::new("."))?
+            } else {
+                match parent(root, path, create) {
+                    Err(e) if !create && e.kind() == io::ErrorKind::NotFound => continue,
+                    result => result?,
+                }
+            };
+            if exclusive {
+                super::lock(&dir)?;
+            } else {
+                super::lock_shared(&dir)?;
+            }
+            slot.insert(dir);
+        }
+    }
+    Ok(parents)
+}
 // Consecutive siblings need only one descriptor-relative directory walk.
 fn batch_parent<'a, 'p>(
     last: &'a mut Option<(&'p [u8], File)>,
     root: &File,
     path: &'p [u8],
-    create: bool,
 ) -> io::Result<&'a File> {
-    let prefix = &path[..path.len() - filename(path).len()];
+    let prefix = prefix(path);
     if last.as_ref().is_none_or(|(prev, _)| *prev != prefix) {
-        *last = Some((prefix, parent(root, path, create)?));
+        *last = Some((prefix, parent(root, path, false)?));
     }
     Ok(&last.as_ref().unwrap().1)
 }
@@ -704,7 +687,7 @@ fn optional_parent<'a, 'p>(
     directory: &File,
     path: &'p [u8],
 ) -> io::Result<Option<&'a File>> {
-    match batch_parent(last, directory, path, false) {
+    match batch_parent(last, directory, path) {
         Ok(parent) => Ok(Some(parent)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),

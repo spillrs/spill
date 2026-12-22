@@ -294,7 +294,9 @@ threads. Acknowledgement failures fail the execution. Callbacks must not wait
 synchronously for their own execution or session to stop.
 
 Metadata acknowledgement precedes destination preparation; binding acknowledgement
-precedes file creation. For `AdoptPartial` and `AdoptSelected`, `Persistence::binding`
+precedes payload file creation. spill may create empty parent directories
+before acknowledgement to acquire [directory locks](limits.md).
+For `AdoptPartial` and `AdoptSelected`, `Persistence::binding`
 can be called twice—first with a pending adoption binding before sizing or
 creating files, and again with the finalized binding once provisioning finishes.
 Callers should replace any previously stored binding; if interrupted before

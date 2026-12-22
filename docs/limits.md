@@ -98,12 +98,13 @@ when the connection closes or disables PEX.
   root. During verification, recovery and downloads, torrents with up to 512
   data files keep those files open. Larger torrents cache up to 32 payload
   handles per torrent and check file identity when reopening a file. At
-  completion, the writer can sync up to 16 batches concurrently. Large
-  writable torrents require exclusive use of their top-level torrent directory
-  until seeding or shutdown. Overlapping downloads are refused even if their
-  output directory is nested inside that tree. Each active file backend also
-  holds a shared lock per directory from its output directory up to the
-  filesystem root until it switches to the seed pool or closes.
+  completion, the writer can sync up to 16 batches concurrently. Until seeding
+  or shutdown, each torrent also holds one handle per distinct directory
+  directly containing payload files. Large writable torrents lock these
+  directories exclusively, so another torrent cannot write or remove even
+  unrelated files in the same directory. Smaller torrents share directory
+  locks and lock individual files. A layout with one file per directory
+  still needs a directory handle per file.
   The daemon raises its soft descriptor limit at startup on
   Linux to the hard limit. On macOS it uses the smaller of the hard limit and
   `kern.maxfilesperproc`; see [Troubleshooting](troubleshooting.md#macos-file-descriptor-limit).

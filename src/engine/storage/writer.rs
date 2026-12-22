@@ -38,8 +38,14 @@ use tracing::Instrument;
 mod object_writer;
 
 pub(in crate::engine) enum Storage {
-    Local(Arc<FileStorage>),
+    Local(Arc<FileStorage>, Recovery),
     Remote(Box<super::remote::Remote>),
+}
+
+pub(in crate::engine) enum Recovery {
+    Full,
+    Resume(Vec<u8>),
+    Scan(Vec<u32>),
 }
 
 // Preserve two-way write/hash overlap for common pieces without letting the
@@ -153,13 +159,10 @@ pub(in crate::engine) struct Writer {
     s3_stats: Option<Arc<StdMutex<crate::engine::torrent::telemetry::S3Status>>>,
 }
 impl Writer {
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::engine) fn spawn(
         storage: Storage,
         mut meta: OwnedMetainfo,
         profile: Profile,
-        recheck: bool,
-        initial_resume: Option<Vec<u8>>,
         persistence: Persistence,
         rechecks: Arc<Semaphore>,
         upload_reads: Arc<Semaphore>,
@@ -177,11 +180,11 @@ impl Writer {
         let capacity_changed = Arc::new(Notify::new());
         let changed = capacity_changed.clone();
         let assembly = match &storage {
-            Storage::Local(_) => None,
+            Storage::Local(..) => None,
             Storage::Remote(remote) => Some((remote.budget(), remote.read_window())),
         };
         let s3_stats = match &storage {
-            Storage::Local(_) => None,
+            Storage::Local(..) => None,
             Storage::Remote(remote) => Some(remote.stats.clone()),
         };
         let jobs = Arc::new(Mutex::new(Jobs::default()));
@@ -218,7 +221,7 @@ impl Writer {
                     )
                     .await
                 }
-                Storage::Local(mut storage) => async {
+                Storage::Local(mut storage, recovery) => async {
                     let checkpoint: Arc<dyn Fn(Vec<u8>) -> io::Result<()> + Send + Sync> =
                         persistence.checkpoint.expect("writer checkpoint").into();
                     let resolved: Arc<dyn Fn(OwnedMetainfo) -> io::Result<()> + Send + Sync> =
@@ -227,7 +230,7 @@ impl Writer {
                             .expect("writer metadata acknowledgement")
                             .into();
                 let Some((mut verified, mut dirty)) = recover(
-                    &storage, &meta, if recheck { None } else { initial_resume }, (&canceled, cancel_rx.clone()), &rechecks, &mut jobs, &observed,
+                    &storage, &meta, recovery, (&canceled, cancel_rx.clone()), &rechecks, &mut jobs, &observed,
                 ).await? else {
                     // Do not checkpoint a partial scan: unchecked candidates must
                     // remain subject to the previous fingerprint on the next run.
@@ -898,7 +901,7 @@ async fn save(
 async fn recover(
     storage: &Arc<FileStorage>,
     meta: &OwnedMetainfo,
-    initial_resume: Option<Vec<u8>>,
+    recovery: Recovery,
     (canceled, mut cancel_rx): (&Arc<AtomicBool>, watch::Receiver<bool>),
     rechecks: &Arc<Semaphore>,
     jobs: &mut Jobs,
@@ -913,22 +916,25 @@ async fn recover(
         return Ok(None);
     }
     let count = meta.layout().piece_count();
-    let saved = initial_resume.and_then(|blob| match resume::decode(meta, &blob) {
-        Ok(record) => Some(record),
-        Err(error) => {
-            tracing::debug!(%error, "resume_rejected");
-            None
-        }
-    });
-    let (mut verified, candidates) = if let Some(saved) = saved {
-        let storage = storage.clone();
-        let changed = crate::engine::run_blocking(changed_job, move || {
-            storage.changed_since(&saved.fingerprint)
-        })
-        .await?;
-        (saved.verified, changed)
-    } else {
-        (vec![0; count.div_ceil(8) as usize], (0..count).collect())
+    let empty = || vec![0; count.div_ceil(8) as usize];
+    let full_scan = || (empty(), (0..count).collect());
+    let (mut verified, candidates) = match recovery {
+        Recovery::Resume(blob) => match resume::decode(meta, &blob) {
+            Ok(saved) => {
+                let storage = storage.clone();
+                let changed = crate::engine::run_blocking(changed_job, move || {
+                    storage.changed_since(&saved.fingerprint)
+                })
+                .await?;
+                (saved.verified, changed)
+            }
+            Err(error) => {
+                tracing::debug!(%error, "resume_rejected");
+                full_scan()
+            }
+        },
+        Recovery::Full => full_scan(),
+        Recovery::Scan(indices) => (empty(), indices),
     };
     for &index in &candidates {
         clear(&mut verified, index);

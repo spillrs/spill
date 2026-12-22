@@ -47,7 +47,8 @@ pub enum TorrentSource {
 pub enum Destination {
     /// Create payload or verify and adopt an already complete read-only seed.
     Open(PathBuf),
-    /// Create new payload, refusing existing files.
+    /// Create new payload, refusing existing files. Skip the initial piece scan
+    /// unless explicitly rechecking.
     Create(PathBuf),
     /// Verify an existing read-only seed without taking write/delete authority.
     Adopt(PathBuf),
@@ -56,6 +57,10 @@ pub enum Destination {
     /// missing files as `.part`, and verifies every piece to retain matching
     /// data and download only missing or mismatched pieces.
     AdoptPartial(PathBuf),
+    /// Like [`Destination::AdoptPartial`], but only check pieces overlapping
+    /// the initial selection. Other pieces remain unverified. An explicit
+    /// [`RunPolicy::Recheck`] still checks the entire torrent.
+    AdoptSelected(PathBuf),
     /// Reopen payload authorized by a previous binding in its original root.
     Recover { root: PathBuf, state: RecoveryState },
     /// Store verified pieces as S3 objects with external checkpoint persistence.
@@ -110,7 +115,8 @@ pub struct Persistence {
     /// Content completion does not wait for rebuilt layers; stop can cancel the rebuild.
     pub resolved: Option<Box<dyn Fn(OwnedMetainfo) -> io::Result<()> + Send + Sync>>,
     /// Acknowledge the destination binding before creating or modifying payload files.
-    /// During [`Destination::AdoptPartial`], this callback can be invoked twice: first with a
+    /// For [`Destination::AdoptPartial`] and [`Destination::AdoptSelected`],
+    /// this callback can be invoked twice: first with a
     /// pending adoption binding before sizing or creating files, and again with the finalized
     /// binding once provisioning completes. Callers should replace any previously stored binding.
     pub binding: Option<Box<dyn Fn(DestinationBinding) -> io::Result<()> + Send + Sync>>,

@@ -1,7 +1,8 @@
 use super::*;
 use crate::engine::{
     provisioning::{self, FileStorage},
-    storage::writer::{Storage, Writer},
+    selection::FilePriority,
+    storage::writer::{Recovery, Storage, Writer},
 };
 use std::fs::File;
 use tokio::sync::Semaphore;
@@ -199,8 +200,6 @@ pub(super) async fn run(
                 Storage::Remote(Box::new(remote)),
                 meta.clone(),
                 options.profile,
-                false,
-                None,
                 Persistence {
                     resolved: Some(Box::new(move |meta| resolved(meta))),
                     ..Default::default()
@@ -213,6 +212,8 @@ pub(super) async fn run(
         local => (Some(local), Vec::new()),
     };
     let completed_announces = if let Some(destination) = destination.0 {
+        let fresh = matches!(destination, Destination::Create(_));
+        let selected = matches!(destination, Destination::AdoptSelected(_));
         let prepared_meta = meta.clone();
         let recovery = context.recovery.clone();
         let binding_callback = options.persistence.binding.take();
@@ -266,12 +267,14 @@ pub(super) async fn run(
                     record(storage.binding())?;
                     Ok(storage)
                 }
-                Destination::AdoptPartial(root) => provisioning::adopt_partial_cancellable(
-                    File::open(root)?,
-                    &prepared_meta,
-                    record,
-                    canceled,
-                ),
+                Destination::AdoptPartial(root) | Destination::AdoptSelected(root) => {
+                    provisioning::adopt_partial_cancellable(
+                        File::open(root)?,
+                        &prepared_meta,
+                        record,
+                        canceled,
+                    )
+                }
                 Destination::Recover { root, state } => {
                     if state.binding.is_adopt_partial() && state.resume.is_none() {
                         provisioning::resume_adopt_partial(
@@ -322,12 +325,26 @@ pub(super) async fn run(
         if let Networking::Online(network) = &context.networking {
             storage.set_seed_pool(network.seed_files.clone());
         }
+        let scan = if options.run == RunPolicy::Recheck {
+            Recovery::Full
+        } else if fresh {
+            Recovery::Scan(Vec::new())
+        } else if selected {
+            Recovery::Scan(
+                selection
+                    .piece_priorities()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &p)| (p != FilePriority::Skip).then_some(i as u32))
+                    .collect(),
+            )
+        } else {
+            resume.map_or(Recovery::Full, Recovery::Resume)
+        };
         resources.runtime.writer = Some(Writer::spawn(
-            Storage::Local(Arc::new(storage)),
+            Storage::Local(Arc::new(storage), scan),
             meta.clone(),
             options.profile,
-            options.run == RunPolicy::Recheck,
-            resume,
             Persistence {
                 checkpoint: Some(Box::new(move |resume| {
                     if let Some(callback) = &checkpoint {

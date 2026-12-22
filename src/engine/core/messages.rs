@@ -183,8 +183,15 @@ impl Torrent {
             return Ok(None);
         }
         if let Message::Hashes { request, .. } | Message::HashReject(request) = message {
-            if self.remotes[position].promoted_hash == Some(request) {
-                self.remotes[position].promoted_hash = None;
+            if let Some((file, expected)) = self.remotes[position].promoted_hash.take()
+                && request == expected
+            {
+                if let Message::Hashes { hashes, .. } = message
+                    && let Err(error) =
+                        request.verify(self.meta.layout().files()[file].length(), 512, hashes)
+                {
+                    self.retire_peer(position, invalid_data(error))?;
+                }
                 return Ok(None);
             }
             self.retire_peer(position, invalid_data_text("unsolicited hash response"))?;

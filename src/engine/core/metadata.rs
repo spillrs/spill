@@ -27,6 +27,8 @@ struct Peer {
     pending: VecDeque<Frame>,
     capacity: usize,
     deadline: Instant,
+    started_in_time: bool,
+    waited: bool,
     yield_at: Option<Instant>,
 }
 pub(super) struct Fetch {
@@ -90,7 +92,13 @@ impl Torrent {
     }
     pub(in crate::engine) fn metadata_deadline(&self) -> Instant {
         let fetch = self.metadata.as_ref().expect("metadata phase");
-        fetch.idle_deadline.min(fetch.total_deadline)
+        // Eligible attempts have their own response deadlines. Removing a
+        // failed attempt also removes its claim on the remaining time.
+        if fetch.info.is_none() && fetch.peers.values().any(|p| p.started_in_time || p.waited) {
+            fetch.total_deadline
+        } else {
+            fetch.idle_deadline.min(fetch.total_deadline)
+        }
     }
     pub(in crate::engine) fn metadata_error(&self) -> Option<&str> {
         self.metadata
@@ -141,7 +149,7 @@ impl Torrent {
             }
             if let Some(&slot) = payload.remote_slots.get(&id) {
                 payload.remotes[slot].unsolicited = peer.budget;
-                payload.remotes[slot].promoted_hash = peer.hashes.map(|(_, request)| request);
+                payload.remotes[slot].promoted_hash = peer.hashes;
             }
         }
         let actions = std::mem::take(&mut payload.actions);
@@ -183,7 +191,6 @@ impl Fetch {
     ) -> io::Result<()> {
         let peer = self.peers.get_mut(&id).expect("metadata peer");
         peer.deadline = now + REQUEST_TIMEOUT;
-        self.idle_deadline = now + METADATA_IDLE_TIMEOUT;
         let size = peer.size.expect("requested size");
         let start = self.info_prefix.len();
         let offset = start + (piece * metadata::PIECE_LENGTH) as usize;
@@ -196,6 +203,7 @@ impl Fetch {
             peer.bytes.reserve_exact(capacity - peer.bytes.len());
         }
         if peer.bytes.is_empty() {
+            peer.started_in_time = now < self.idle_deadline;
             peer.bytes.extend_from_slice(&self.info_prefix);
         }
         if end > peer.bytes.len() {
@@ -230,6 +238,7 @@ impl Fetch {
             peer.next_piece = 0;
         }
         self.hash = known;
+        self.idle_deadline = now + METADATA_IDLE_TIMEOUT;
         // Index once: a large file tree must not be walked for every peer event.
         if known.v2().is_some() && (self.require_piece_layers || known.v1().is_none()) {
             let piece_length = u64::from(info.layout().piece_length());
@@ -355,6 +364,8 @@ impl Fetch {
                         pending: VecDeque::new(),
                         capacity: 0,
                         deadline: now + crate::engine::profile::METADATA_ADVERTISE_TIMEOUT,
+                        started_in_time: false,
+                        waited: false,
                         yield_at: None,
                     };
                     if peer.handshake.reserved[7] & 4 != 0 {
@@ -431,7 +442,11 @@ impl Fetch {
             _ => {}
         }
         let fetching = self.info.is_none();
-        let contested = fetching && self.peers.values().filter(|p| p.large()).count() > 1;
+        let contested = fetching
+            && self
+                .peers
+                .values()
+                .any(|p| p.large() && p.next_piece == 0 && p.waited);
         self.peers.retain(|&id, peer| {
             // A trickle of unverified data cannot monopolize the large buffer.
             if contested && peer.large() && peer.next_piece != 0 {
@@ -446,6 +461,7 @@ impl Fetch {
                 return true;
             } else if fetching
                 && peer.pipelined()
+                && !peer.requested.is_empty()
                 && (!peer.bytes.is_empty() || !peer.retry.is_empty())
             {
                 // Some serial peers silently drop the rest of a batch.
@@ -551,14 +567,21 @@ impl Fetch {
                 peer.deadline = now + REQUEST_TIMEOUT;
             }
         }
-        // Keep the current large transfer, then prefer the oldest waiting connection.
+        // Keep the current transfer, then give queued sources their turn in order.
         let large = self
             .peers
             .iter()
             .filter(|(_, peer)| peer.large())
-            .min_by_key(|(id, peer)| (peer.next_piece == 0, id.0))
+            .min_by_key(|(id, peer)| (peer.next_piece == 0, !peer.waited, id.0))
             .map(|(&id, _)| id);
+        // Sources blocked by an original transfer get a turn. A handoff
+        // after discovery cannot create another round of waiting sources.
+        let queue_open =
+            now < self.idle_deadline || large.is_some_and(|id| self.peers[&id].started_in_time);
         for (&id, peer) in &mut self.peers {
+            if fetching && queue_open && peer.large() && large != Some(id) {
+                peer.waited = true;
+            }
             while peer.capacity > 0 {
                 if fetching
                     && peer.pending.is_empty()
@@ -603,17 +626,15 @@ impl Fetch {
         else {
             return Err(invalid("uncorrelated hashes"));
         };
-        let key = (file, request.index);
-        if !self.missing.contains(&key) {
-            // Another peer already supplied this authenticated range.
-            return Ok(());
-        }
         let info = self.info.as_ref().expect("validated info");
         let length = info.layout().files()[file].length();
         request.verify(length, 512, hashes).map_err(invalid_data)?;
+        if !self.missing.remove(&(file, request.index)) {
+            // Another peer already supplied this authenticated range.
+            return Ok(());
+        }
         let count = length.div_ceil(u64::from(info.layout().piece_length())) as u32;
         let used = request.length.min(count - request.index) as usize * 32;
-        self.missing.remove(&key);
         self.layers
             .entry(request.pieces_root)
             .or_default()
@@ -640,8 +661,8 @@ impl Peer {
         if self.size.is_none() || self.remote.id_for(b"ut_metadata").is_none() {
             return Some(self.deadline);
         }
-        if self.requested.is_empty() {
-            return self.yield_at;
+        if self.next_piece == 0 {
+            return None;
         }
         Some(
             self.yield_at

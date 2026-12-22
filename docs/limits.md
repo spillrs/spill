@@ -31,10 +31,18 @@ Buffers grow as replies arrive. A magnet can buffer up to 544 MiB of info
 data (one large transfer and two small ones). Trackers, piece layers, parsing
 and file layouts use additional memory.
 
-Resolution times out after 45 seconds without a new metadata block or verified
-piece-layer range, or after 30 minutes overall. Each requested block or batch
-has a 30-second timeout, renewed by data replies. If another large source is
-waiting, the current one gets half the remaining overall time before handoff.
+Magnet resolution has a 30-minute overall limit. Within that limit:
+
+- **Peer response:** A peer has 30 seconds to answer a request. Each requested
+  block received renews that peer's timer. A serial retry gets its own 30 seconds.
+- **Resolution progress:** Discovery lasts 45 seconds. Transfers that supplied
+  data during discovery can finish on their own response timers. Failed attempts
+  don't restart discovery. Only a validated info dictionary or a new verified
+  piece-layer range starts a fresh 45-second window.
+- **Large sources:** Peers queued during discovery or blocked by a transfer
+  that started during discovery get a turn if it fails. A handoff after discovery
+  can't start another round of retries with new peers. With a queued alternative,
+  the current source gets at most half the remaining overall time.
 
 Only the first 32 web seeds of a torrent are used.
 

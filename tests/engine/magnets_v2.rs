@@ -176,18 +176,34 @@ async fn shared_root_ranges_are_disjoint_and_reassigned_after_reject_or_timeout(
                                 raw::send(&mut socket, 20, &reply).await;
                             }
                             [21, header @ ..] => {
-                                let (response, wait) = tokio::sync::oneshot::channel();
+                                let (response, wait) = tokio::sync::oneshot::channel::<(
+                                    bool,
+                                    Option<tokio::sync::oneshot::Sender<()>>,
+                                )>();
                                 requests.send((id, header.to_vec(), response)).unwrap();
                                 match wait.await {
-                                    Ok(true) => {
+                                    Ok((true, sync)) => {
                                         raw::send(
                                             &mut socket,
                                             22,
                                             &metadata_peer::hash_reply(&meta, header),
                                         )
-                                        .await
+                                        .await;
+                                        if let Some(done) = sync {
+                                            // Wait for a FIFO ut_metadata reject so the late reply
+                                            // is guaranteed processed before advancing the clock.
+                                            let mut probe = vec![metadata_id.unwrap()];
+                                            probe.extend_from_slice(b"d8:msg_typei0e5:piecei0ee");
+                                            raw::send(&mut socket, 20, &probe).await;
+                                            while let Ok(frame) = raw::frame(&mut socket).await {
+                                                if frame.starts_with(&[20, 3]) {
+                                                    let _ = done.send(());
+                                                    break;
+                                                }
+                                            }
+                                        }
                                     }
-                                    Ok(false) => raw::send(&mut socket, 23, header).await,
+                                    Ok((false, _)) => raw::send(&mut socket, 23, header).await,
                                     Err(_) => return,
                                 }
                             }
@@ -212,7 +228,7 @@ async fn shared_root_ranges_are_disjoint_and_reassigned_after_reject_or_timeout(
             }
             assert_eq!(assigned.keys().copied().collect::<Vec<_>>(), [0, 512, 1024]);
             let (tail_peer, response) = assigned.remove(&1024).unwrap();
-            response.send(true).unwrap();
+            response.send((true, None)).unwrap();
             while handle.snapshot().progress.hash_bytes != 3 * 32 {
                 tokio::task::yield_now().await;
             }
@@ -220,13 +236,15 @@ async fn shared_root_ranges_are_disjoint_and_reassigned_after_reject_or_timeout(
             assert_eq!(duplicate_peer, tail_peer);
             let duplicate_index = u32::from_be_bytes(header[36..40].try_into().unwrap());
             assert!(matches!(duplicate_index, 0 | 512));
-            assigned.remove(&0).unwrap().1.send(true).unwrap();
+            assigned.remove(&0).unwrap().1.send((true, None)).unwrap();
             while handle.snapshot().progress.hash_bytes != 515 * 32 {
                 tokio::task::yield_now().await;
             }
             if duplicate_index == 0 {
                 // The late reply releases its claim even though range 0 is stored.
-                duplicate_reply.send(true).unwrap();
+                let (done, cleared) = tokio::sync::oneshot::channel();
+                duplicate_reply.send((true, Some(done))).unwrap();
+                cleared.await.unwrap();
                 let (peer, header, response) = received.recv().await.unwrap();
                 assert_ne!(peer, assigned.get(&512).unwrap().0);
                 assert_eq!(u32::from_be_bytes(header[36..40].try_into().unwrap()), 512);
@@ -236,12 +254,12 @@ async fn shared_root_ranges_are_disjoint_and_reassigned_after_reject_or_timeout(
             assert!(received.try_recv().is_err(), "at most two claims per range");
             let (failed_peer, response) = assigned.remove(&512).unwrap();
             let pending_duplicate = if reject {
-                response.send(false).unwrap();
+                response.send((false, None)).unwrap();
                 let (peer, header, response) = received.recv().await.unwrap();
                 assert_ne!(peer, failed_peer);
                 assert_ne!(peer, duplicate_peer);
                 assert_eq!(u32::from_be_bytes(header[36..40].try_into().unwrap()), 512);
-                duplicate_reply.send(true).unwrap();
+                duplicate_reply.send((true, None)).unwrap();
                 Some(response)
             } else {
                 tokio::time::pause();
@@ -253,7 +271,7 @@ async fn shared_root_ranges_are_disjoint_and_reassigned_after_reject_or_timeout(
                 assert_ne!(peer, failed_peer);
                 assert_ne!(peer, duplicate_peer);
                 assert_eq!(u32::from_be_bytes(header[36..40].try_into().unwrap()), 512);
-                response.send(true).unwrap();
+                response.send((true, None)).unwrap();
                 None
             };
             let resolved = handle.wait_metadata().await.unwrap();

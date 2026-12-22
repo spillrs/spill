@@ -6,21 +6,34 @@ Torrents beyond these limits are refused when added.
 
 | Limit | Value |
 |---|---|
-| `.torrent` size | 512 MiB |
-| Magnet metadata size | 16 MiB |
-| Bencode nodes in metainfo (including dictionary keys) | 50,000,000 for `.torrent`, 2,000,000 for magnets |
+| `.torrent` or resolved magnet metadata size | 512 MiB |
+| Bencode nodes in metainfo (including dictionary keys) | 50,000,000 |
 | Pieces per torrent | 2,097,152 |
 | Piece size | 512 MiB |
 | Data files per torrent (excluding padding) | 2,000,000 |
 
 V2 expanded piece commitments, cached proof-tree nodes above the piece layer,
-and expanded paths share a separate admission budget of 512 MiB for `.torrent`
-files or 16 MiB for magnets. Proof trees are
+and expanded paths share a separate admission budget of 512 MiB. Proof trees are
 cached per file root on first use. Long paths and hybrid layouts can hit the
 metadata limits before the file count limit.
 Magnet size admission includes its trackers and required piece layers and runs
-before layer acquisition. Up to three peers can supply metadata concurrently.
-Receive buffers grow as data arrives. Use a `.torrent` file for larger manifests.
+before layer acquisition.
+
+Up to three peers can independently supply a magnet's info dictionary. For
+dictionaries up to 16 MiB, spill requests one block at a time from each peer.
+Only one peer at a time can supply a larger dictionary. It gets batches of up
+to 16 blocks. If a batch is rejected or only partly answered, spill retries
+missing blocks one at a time. Small transfers continue independently.
+
+Buffers grow as replies arrive. A magnet can buffer up to 544 MiB of info
+data (one large transfer and two small ones). Trackers, piece layers, parsing
+and file layouts use additional memory.
+
+Resolution allows 45 seconds for initial discovery and between progress
+updates, and 30 minutes overall. Each requested block or batch has a 30-second
+timeout, renewed by replies. Starting a large transfer or retrying a stalled
+batch serially restarts the 45-second timer. If another large source is
+waiting, the current one gets half the remaining overall time before handoff.
 
 Only the first 32 web seeds of a torrent are used.
 

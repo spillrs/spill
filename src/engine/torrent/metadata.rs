@@ -86,19 +86,11 @@ impl crate::engine::torrent::Network {
             .filter(|_| settings.dht)
             .map(|lsd| lsd.register(identity));
 
-        let discovery_bytes = if magnet.trackers().next().is_some() {
-            20 + magnet
-                .trackers()
-                .map(|url| url.len().to_string().len() + 3 + url.len())
-                .sum::<usize>()
-        } else {
-            0
-        };
         resources.shell = Some(Shell::magnet(
             identity,
             peer_id,
             profile,
-            discovery_bytes,
+            info_prefix(magnet),
             inspection.is_some(),
             self,
             bandwidth,
@@ -204,7 +196,6 @@ impl crate::engine::torrent::Network {
         };
         let lookup = lookup_for(identity);
         tokio::pin!(lookup);
-        let deadline = Instant::now() + crate::engine::profile::TOTAL_TIMEOUT;
         let mut report = tokio::time::interval(Duration::from_secs(2));
         report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut maintenance = tokio::time::interval(Duration::from_millis(250));
@@ -241,7 +232,7 @@ impl crate::engine::torrent::Network {
                 tokio::select! {
                     biased;
                     _=stop.changed()=>{},
-                    _=tokio::time::sleep_until(deadline)=>return Err(io::Error::new(io::ErrorKind::TimedOut,"metadata resolution deadline")),
+                    _=tokio::time::sleep_until(shell.metadata_deadline())=>return Err(io::Error::new(io::ErrorKind::TimedOut,"metadata resolution deadline")),
                     event=announce(managers)=>{
                         let (key, event) = event?;
                         match event {
@@ -364,7 +355,7 @@ impl crate::engine::torrent::Network {
                             });
                         }
                         if let Some(meta)=resolved {
-                            return retain_trackers(meta,magnet);
+                            return Ok(meta);
                         }
                     }
                     _=maintenance.tick()=>{},
@@ -409,9 +400,9 @@ async fn announce(
     )
     .await
 }
-fn retain_trackers(meta: OwnedMetainfo, magnet: &Magnet) -> io::Result<OwnedMetainfo> {
+fn info_prefix(magnet: &Magnet) -> Vec<u8> {
     if magnet.trackers().next().is_none() {
-        return Ok(meta);
+        return b"d4:info".to_vec();
     }
     let mut bytes = b"d13:announce-listl".to_vec();
     let mut seen = std::collections::HashSet::new();
@@ -421,7 +412,6 @@ fn retain_trackers(meta: OwnedMetainfo, magnet: &Magnet) -> io::Result<OwnedMeta
         bytes.extend_from_slice(tracker);
         bytes.push(b'e');
     }
-    bytes.push(b'e');
-    bytes.extend_from_slice(&meta.source_bytes()[1..]);
-    crate::engine::profile::parse_owned(&bytes).map_err(Into::into)
+    bytes.extend_from_slice(b"e4:info");
+    bytes
 }

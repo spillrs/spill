@@ -15,10 +15,12 @@ pub fn parse_owned(bytes: &[u8]) -> Result<OwnedMetainfo, AdmissionError> {
 }
 
 pub(in crate::engine) fn parse_info(
-    bytes: &[u8],
+    bytes: Vec<u8>,
+    info_start: usize,
 ) -> Result<crate::protocol::metainfo::InfoMetainfo, AdmissionError> {
-    let info = crate::protocol::metainfo::InfoMetainfo::parse(bytes, super::MAGNET_LIMITS)
-        .map_err(AdmissionError::Metainfo)?;
+    let info =
+        crate::protocol::metainfo::InfoMetainfo::parse_wrapped(bytes, info_start, META_LIMITS)
+            .map_err(AdmissionError::Metainfo)?;
     validate_layout(info.layout())?;
     Ok(info)
 }

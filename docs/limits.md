@@ -6,21 +6,28 @@ Torrents beyond these limits are refused when added.
 
 | Limit | Value |
 |---|---|
-| `.torrent` size | 512 MiB |
-| Magnet metadata size | 16 MiB |
-| Bencode nodes in metainfo (including dictionary keys) | 50,000,000 for `.torrent`, 2,000,000 for magnets |
+| `.torrent` or resolved magnet metadata size | 512 MiB |
+| Bencode nodes in metainfo (including dictionary keys) | 50,000,000 |
 | Pieces per torrent | 2,097,152 |
 | Piece size | 512 MiB |
 | Data files per torrent (excluding padding) | 2,000,000 |
 
 V2 expanded piece commitments, cached proof-tree nodes above the piece layer,
-and expanded paths share a separate admission budget of 512 MiB for `.torrent`
-files or 16 MiB for magnets. Proof trees are
+and expanded paths share a separate admission budget of 512 MiB. Proof trees are
 cached per file root on first use. Long paths and hybrid layouts can hit the
 metadata limits before the file count limit.
 Magnet size admission includes its trackers and required piece layers and runs
-before layer acquisition. Up to three peers can supply metadata concurrently.
-Receive buffers grow as data arrives. Use a `.torrent` file for larger manifests.
+before layer acquisition. Up to three peers share a single receive buffer per
+magnet. It grows as blocks arrive. Parsing and file layouts require additional
+memory, so resolving several large magnets at once can be expensive.
+
+Magnet resolution times out after 45 seconds without a new metadata block or
+verified piece-layer range, or after 30 minutes overall. An unanswered metadata
+request times out after 30 seconds. When all remaining blocks are in flight,
+idle peers can request the same block. If peers disagree on the size, spill
+prefers the size advertised by more peers, then the one with less left to
+download. It reserves half the remaining resolution time for an alternative
+while the disagreement persists.
 
 Only the first 32 web seeds of a torrent are used.
 

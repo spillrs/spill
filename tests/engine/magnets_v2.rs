@@ -1012,7 +1012,7 @@ async fn oversized_magnet_metadata_is_rejected_before_requesting_pieces() {
         raw::send(
             &mut peer,
             20,
-            b"\0d1:md11:ut_metadatai3ee13:metadata_sizei16777217ee",
+            b"\0d1:md11:ut_metadatai3ee13:metadata_sizei536870913ee",
         )
         .await;
         while let Ok(frame) = raw::frame(&mut peer).await {
@@ -1024,6 +1024,181 @@ async fn oversized_magnet_metadata_is_rejected_before_requesting_pieces() {
     })
     .await
     .expect("oversized metadata peer disconnected");
+}
+
+fn padded_manifest(padding: usize) -> OwnedMetainfo {
+    let mut bytes = format!("d4:infod6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:012345678901234567891:x{padding}:").into_bytes();
+    bytes.resize(bytes.len() + padding, 0);
+    bytes.extend_from_slice(b"ee");
+    spill::engine::parse_owned(&bytes).unwrap()
+}
+
+async fn advertise(
+    listener: &TcpListener,
+    key: [u8; 20],
+    id: u8,
+    size: usize,
+) -> tokio::net::TcpStream {
+    use crate::v2_peer as raw;
+    let (mut peer, _) = listener.accept().await.unwrap();
+    raw::accept(&mut peer, key, id).await;
+    raw::next(&mut peer, 20).await;
+    let hello = format!("\0d1:md11:ut_metadatai3ee13:metadata_sizei{size}ee");
+    raw::send(&mut peer, 20, hello.as_bytes()).await;
+    peer
+}
+
+async fn requested(peer: &mut tokio::net::TcpStream) -> usize {
+    use spill::protocol::bencode::{self, Value};
+    let frame = crate::v2_peer::next(peer, 20).await;
+    assert_eq!(frame[1], 3);
+    let doc = bencode::decode(&frame[2..], Default::default()).unwrap();
+    let Value::Integer(piece) = doc.get(b"piece").unwrap().value() else {
+        unreachable!()
+    };
+    *piece as usize
+}
+
+async fn answer(peer: &mut tokio::net::TcpStream, info: &[u8], piece: usize, corrupt: bool) {
+    let mut reply = format!(
+        "\x01d8:msg_typei1e5:piecei{piece}e10:total_sizei{}ee",
+        info.len()
+    )
+    .into_bytes();
+    let start = piece * 16384;
+    reply.extend_from_slice(&info[start..(start + 16384).min(info.len())]);
+    if corrupt {
+        *reply.last_mut().unwrap() ^= 1;
+    }
+    crate::v2_peer::send(peer, 20, &reply).await;
+}
+
+#[tokio::test]
+async fn large_magnet_pipelines_out_of_order_past_the_idle_timeout() {
+    tokio::time::timeout(Duration::from_secs(75), async {
+        let meta = padded_manifest(16 * 1024 * 1024);
+        let info = meta.info_bytes();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (url, tracker) = metadata_peer::tracker(&[listener.local_addr().unwrap()]).await;
+        let session = session().await;
+        let handle = session
+            .inspect(magnet(&meta, "v1", &url), Profile::default(), settings())
+            .unwrap();
+        let mut peer = advertise(&listener, meta.info_hash().wire_key(), 91, info.len()).await;
+        let count = info.len().div_ceil(16384);
+        for start in (0..count).step_by(8) {
+            let batch = start..(start + 8).min(count);
+            for piece in batch.clone() {
+                assert_eq!(requested(&mut peer).await, piece);
+            }
+            if matches!(start, 32 | 64 | 96) {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(16)).await;
+                tokio::time::resume();
+            }
+            for piece in batch.rev() {
+                answer(&mut peer, info, piece, false).await;
+            }
+        }
+        let resolved = handle.wait_metadata().await.unwrap();
+        assert_eq!(resolved.info_bytes(), info);
+        assert_eq!(resolved.tracker_tiers(), vec![vec![url.into_bytes()]]);
+        session.shutdown().await.unwrap();
+        tracker.abort();
+    })
+    .await
+    .expect("pipelined large magnet");
+}
+
+#[tokio::test]
+async fn magnet_uses_ready_peers_despite_a_stalled_or_conflicting_first_source() {
+    let meta = padded_manifest(100);
+    let info = meta.info_bytes();
+    let key = meta.info_hash().wire_key();
+    for size in [info.len(), info.len() - 1, 32 * 16384] {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let good = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (url, tracker) = metadata_peer::tracker(&[
+                first.local_addr().unwrap(),
+                good.local_addr().unwrap(),
+                other.local_addr().unwrap(),
+            ])
+            .await;
+            let session = session().await;
+            let handle = session
+                .inspect(magnet(&meta, "v1", &url), Profile::default(), settings())
+                .unwrap();
+            let mut first = advertise(&first, key, 91, size).await;
+            assert_eq!(requested(&mut first).await, 0);
+            let wrong = vec![0; size];
+            if size > 16384 {
+                answer(&mut first, &wrong, 0, false).await;
+                while requested(&mut first).await != 16 {}
+            }
+            let mut good = advertise(&good, key, 92, info.len()).await;
+            let _other = advertise(&other, key, 93, info.len()).await;
+            assert_eq!(requested(&mut good).await, 0);
+            if size > 16384 {
+                answer(&mut first, &wrong, 1, false).await;
+            }
+            answer(&mut good, info, 0, false).await;
+            assert_eq!(handle.wait_metadata().await.unwrap().info_bytes(), info);
+            session.shutdown().await.unwrap();
+            tracker.abort();
+        })
+        .await
+        .expect("ready source must not wait for a request timeout");
+    }
+}
+
+#[tokio::test]
+async fn magnet_recovers_conflicting_sizes_abandoned_requests_and_mixed_corruption() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let meta = padded_manifest(32 * 16384);
+        let info = meta.info_bytes();
+        let key = meta.info_hash().wire_key();
+        let wrong = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (url, tracker) = metadata_peer::tracker(&[
+            wrong.local_addr().unwrap(),
+            bad.local_addr().unwrap(),
+            good.local_addr().unwrap(),
+        ])
+        .await;
+        let session = session().await;
+        let handle = session
+            .inspect(magnet(&meta, "v1", &url), Profile::default(), settings())
+            .unwrap();
+        let mut wrong = advertise(&wrong, key, 91, 123).await;
+        assert_eq!(requested(&mut wrong).await, 0);
+        let mut bad = advertise(&bad, key, 92, info.len()).await;
+        crate::v2_peer::send(&mut wrong, 20, b"\x01d8:msg_typei2e5:piecei0ee").await;
+        assert_eq!(requested(&mut bad).await, 0);
+        let mut good = advertise(&good, key, 93, info.len()).await;
+        let first = requested(&mut good).await;
+        assert_ne!(first, 0);
+        answer(&mut bad, info, 0, true).await;
+        while requested(&mut bad).await != 32 {}
+        drop(bad);
+        answer(&mut good, info, first, false).await;
+        answer(&mut good, info, first, true).await;
+        let count = info.len().div_ceil(16384);
+        for n in 2..=2 * count - 1 {
+            let piece = requested(&mut good).await;
+            if n < count {
+                assert_ne!(piece, 0, "keep received blocks until verification");
+            }
+            answer(&mut good, info, piece, false).await;
+        }
+        assert_eq!(handle.wait_metadata().await.unwrap().info_bytes(), info);
+        session.shutdown().await.unwrap();
+        tracker.abort();
+    })
+    .await
+    .expect("single-source retry after mixed corruption");
 }
 
 #[tokio::test]

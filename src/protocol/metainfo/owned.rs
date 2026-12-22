@@ -24,7 +24,7 @@ pub struct OwnedMetainfo {
 
 #[derive(Debug)]
 struct Data {
-    source: Arc<[u8]>,
+    source: Box<[u8]>,
     index: Index,
     limits: Limits,
 }
@@ -54,14 +54,29 @@ pub struct InfoMetainfo {
 
 impl InfoMetainfo {
     pub fn parse(info: &[u8], limits: Limits) -> Result<Self, Error> {
-        // Reject trailing values before wrapping, so they cannot become outer keys.
-        bencode::decode_deferred(info, limits, &[b"files"]).map_err(Error::Bencode)?;
-        let mut source = b"d4:info".to_vec();
+        if info.len() + 8 > limits.max_input_len {
+            return Err(Error::MetadataLimit);
+        }
+        let mut source = Vec::with_capacity(info.len() + 8);
+        source.extend_from_slice(b"d4:info");
         source.extend_from_slice(info);
+        Self::parse_wrapped(source, 7, limits)
+    }
+
+    pub(crate) fn parse_wrapped(
+        mut source: Vec<u8>,
+        info_start: usize,
+        limits: Limits,
+    ) -> Result<Self, Error> {
+        let end = source.len();
         source.push(b'e');
         let document = bencode::decode_deferred(&source, limits, &[b"info", b"files"])
             .map_err(Error::Bencode)?;
         let node = required(&document, "info")?;
+        // A trailing value in the authenticated bytes must not become an outer key.
+        if span(&source, node.raw_bytes().expect("decoded info")) != (info_start..end) {
+            return Err(Error::InvalidField("info"));
+        }
         dictionary(node, "info")?;
         let parsed = if let Some(version) = node.get(b"meta version") {
             if !matches!(version.value(), Value::Integer(2)) {
@@ -78,7 +93,7 @@ impl InfoMetainfo {
         let info = Self {
             inner: OwnedMetainfo {
                 data: Arc::new(Data {
-                    source: Arc::from(source),
+                    source: source.into_boxed_slice(),
                     index,
                     limits,
                 }),
@@ -89,7 +104,7 @@ impl InfoMetainfo {
         }
         Ok(info)
     }
-    /// Exact encoded size of the completed document, excluding discovery fields.
+    /// Exact encoded size of the completed document, including required layers.
     pub fn completed_size(&self) -> usize {
         let mut layers = std::collections::BTreeMap::new();
         if self.info_hash().v2().is_some() {
@@ -111,7 +126,7 @@ impl InfoMetainfo {
         self.encoded_size(layers.into_values())
     }
     fn encoded_size(&self, layers: impl Iterator<Item = usize>) -> usize {
-        8 + self.info_bytes().len()
+        self.inner.source_bytes().len()
             + if self.info_hash().v2().is_some() {
                 piece_layers_size(layers)
             } else {
@@ -138,7 +153,24 @@ impl InfoMetainfo {
         &self,
         layers: &std::collections::BTreeMap<[u8; 32], Vec<u8>>,
     ) -> Result<OwnedMetainfo, Error> {
-        self.inner.with_piece_layers(layers)
+        if self.info_hash().v2().is_none() {
+            return if layers.is_empty() {
+                Ok(self.inner.clone())
+            } else {
+                Err(Error::InvalidField("unused piece layer"))
+            };
+        }
+        let size = self.encoded_size(layers.values().map(Vec::len));
+        let limits = self.inner.data.limits;
+        if size > limits.max_input_len {
+            return Err(Error::MetadataLimit);
+        }
+        // The wrapper ends with info, so layers can be appended without decoding it.
+        let mut source = Vec::with_capacity(size);
+        source.extend_from_slice(&self.inner.source_bytes()[..self.inner.data.index.info.end]);
+        encode_layers(&mut source, layers);
+        source.push(b'e');
+        OwnedMetainfo::parse_source(Cow::Owned(source), limits)
     }
 }
 
@@ -147,13 +179,17 @@ impl OwnedMetainfo {
     /// any spare capacity in a caller's Vec. Temporary decoder metadata is freed
     /// after validation/indexing; owned-allocation work is input/node bounded.
     pub fn parse(input: &[u8], limits: Limits) -> Result<Self, Error> {
-        let document = bencode::decode_deferred(input, limits, &[b"info", b"files"])
+        Self::parse_source(Cow::Borrowed(input), limits)
+    }
+
+    fn parse_source(input: Cow<'_, [u8]>, limits: Limits) -> Result<Self, Error> {
+        let document = bencode::decode_deferred(&input, limits, &[b"info", b"files"])
             .map_err(Error::Bencode)?;
         let parsed = Metainfo::from_document(document, limits)?;
-        let index = Index::new(input, parsed);
+        let index = Index::new(&input, parsed);
         Ok(Self {
             data: Arc::new(Data {
-                source: Arc::from(input),
+                source: input.into_owned().into_boxed_slice(),
                 index,
                 limits,
             }),
@@ -189,10 +225,16 @@ impl OwnedMetainfo {
         &self,
         layers: &std::collections::BTreeMap<[u8; 32], Vec<u8>>,
     ) -> Result<Self, Error> {
-        if self.info_hash().v2().is_none() && !layers.is_empty() {
-            return Err(Error::InvalidField("unused piece layer"));
+        if self.info_hash().v2().is_none() {
+            return if layers.is_empty() {
+                Ok(self.clone())
+            } else {
+                Err(Error::InvalidField("unused piece layer"))
+            };
         }
-        let document = self.decode_document();
+        let document =
+            bencode::decode_deferred(&self.data.source, self.data.limits, &[b"info", b"files"])
+                .expect("validated metainfo");
         let Value::Dictionary(entries) = document.value() else {
             unreachable!("validated document")
         };
@@ -207,17 +249,13 @@ impl OwnedMetainfo {
                         + node.raw_bytes().expect("decoded field").len()
                 })
                 .sum::<usize>()
-            + if self.info_hash().v2().is_some() {
-                piece_layers_size(layers.values().map(Vec::len))
-            } else {
-                0
-            };
+            + piece_layers_size(layers.values().map(Vec::len));
         if size > self.data.limits.max_input_len {
             return Err(Error::MetadataLimit);
         }
         let mut source = Vec::with_capacity(size);
         source.push(b'd');
-        let mut pending = self.info_hash().v2().is_some().then_some(layers);
+        let mut pending = Some(layers);
         for (key, node) in fields {
             if *key > b"piece layers".as_slice()
                 && let Some(layers) = pending.take()
@@ -232,7 +270,7 @@ impl OwnedMetainfo {
             encode_layers(&mut source, layers);
         }
         source.push(b'e');
-        Self::parse(&source, self.data.limits)
+        Self::parse_source(Cow::Owned(source), self.data.limits)
     }
     pub fn name(&self) -> &[u8] {
         &self.data.source[self.data.index.name.clone()]

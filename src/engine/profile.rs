@@ -100,15 +100,6 @@ pub const META_LIMITS: crate::protocol::bencode::Limits = crate::protocol::benco
     max_nodes: 25 * MAX_FILES,
     max_depth: 64,
 };
-// Magnet resolution can receive independent copies from several peers.
-pub(in crate::engine) const MAGNET_LIMITS: crate::protocol::bencode::Limits =
-    crate::protocol::bencode::Limits {
-        max_input_len: 16 * 1024 * 1024,
-        max_string_len: 16 * 1024 * 1024,
-        max_output_len: 16 * 1024 * 1024,
-        max_nodes: 2_000_000,
-        max_depth: 64,
-    };
 pub(in crate::engine) const MAX_PIECES: u32 = 1 << 21;
 pub const BLOCK_LEN: u32 = 16 * 1024;
 pub(in crate::engine) const MAX_REQUEST_QUEUE: usize = 32;
@@ -132,7 +123,9 @@ pub(in crate::engine) const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(in crate::engine) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
 pub(in crate::engine) const MAX_URL_BYTES: usize = 2048;
 pub(in crate::engine) const MAX_TOTAL_URL_BYTES: usize = 16384;
-pub(in crate::engine) const TOTAL_TIMEOUT: Duration = Duration::from_secs(45);
+pub(in crate::engine) const METADATA_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+pub(in crate::engine) const METADATA_TOTAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+pub(in crate::engine) const METADATA_WINDOW: usize = 16;
 pub(in crate::engine) const METADATA_PEERS: usize = 3;
 pub(in crate::engine) const METADATA_DIALS: usize = 8;
 pub(in crate::engine) const METADATA_ADVERTISE_TIMEOUT: Duration = Duration::from_secs(10);

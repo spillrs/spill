@@ -140,7 +140,7 @@ impl Shell {
         hash: TorrentIdentity,
         peer_id: [u8; 20],
         profile: Profile,
-        discovery_bytes: usize,
+        info_prefix: Vec<u8>,
         require_piece_layers: bool,
         network: &super::Network,
         bandwidth: crate::engine::bandwidth::Throttle,
@@ -150,7 +150,7 @@ impl Shell {
             Instant::now().into_std(),
             hash,
             profile,
-            discovery_bytes,
+            info_prefix,
             require_piece_layers,
             bandwidth.clone(),
             [
@@ -173,6 +173,9 @@ impl Shell {
     }
     pub(in crate::engine) fn metadata_error(&self) -> Option<&str> {
         self.core.metadata_error()
+    }
+    pub(super) fn metadata_deadline(&self) -> Instant {
+        Instant::from_std(self.core.metadata_deadline())
     }
     pub(in crate::engine) fn storage_status(&self) -> Option<super::telemetry::StorageStatus> {
         self.writer.as_ref().map(Writer::snapshot)

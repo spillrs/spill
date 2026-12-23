@@ -123,6 +123,7 @@ async fn multi_block_download_and_parallel_recheck_preserve_piece_membership() {
     let profile = spill::engine::profile::Profile {
         peers: 1,
         write_queue_bytes: 2 * spill::engine::profile::BLOCK_LEN as usize,
+        ..Default::default()
     };
     let meta = spill::engine::parse_owned(&bytes).unwrap();
     let address = daemon.call(json!({"op":"health"})).await["listen"]

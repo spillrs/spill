@@ -58,6 +58,7 @@ pub struct Config {
     #[serde(deserialize_with = "mapping_gateway")]
     pub port_mapping_gateway: Option<spill::engine::session::port_map::Gateway>,
     pub peers: usize,
+    pub upload_slots: usize,
     pub session_peers: Option<usize>,
     pub session_download_limit: u64,
     pub session_upload_limit: u64,
@@ -186,6 +187,7 @@ impl Default for Config {
             port_mapping: true,
             port_mapping_gateway: None,
             peers: Profile::DEFAULT.peers,
+            upload_slots: Profile::DEFAULT.upload_slots.expect("default upload slots"),
             session_peers: None,
             session_download_limit: 0,
             session_upload_limit: 0,
@@ -285,6 +287,7 @@ impl Config {
         Profile {
             peers: self.peers,
             write_queue_bytes: self.write_queue_bytes,
+            upload_slots: (self.upload_slots != 0).then_some(self.upload_slots),
         }
     }
 }

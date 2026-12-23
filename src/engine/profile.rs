@@ -66,6 +66,10 @@ pub struct Profile {
     /// Per-torrent connection cap, including connecting and not-yet-joined peers.
     pub peers: usize,
     pub write_queue_bytes: usize,
+    /// Maximum simultaneously unchoked peers for this torrent.
+    /// `Some(n)` uses rate-based choking with `n` slots (`1..=4096`);
+    /// `None` unchokes every interested peer.
+    pub upload_slots: Option<usize>,
 }
 impl Default for Profile {
     fn default() -> Self {
@@ -75,7 +79,10 @@ impl Default for Profile {
 impl Profile {
     pub fn validate(&self) -> io::Result<()> {
         let buffer_range = BLOCK_LEN as usize..=1024 * 1024 * 1024;
-        if !(1..=4096).contains(&self.peers) || !buffer_range.contains(&self.write_queue_bytes) {
+        if !(1..=4096).contains(&self.peers)
+            || !buffer_range.contains(&self.write_queue_bytes)
+            || self.upload_slots.is_some_and(|n| !(1..=4096).contains(&n))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid torrent resource limits",
@@ -87,6 +94,7 @@ impl Profile {
     pub const DEFAULT: Self = Self {
         peers: 50,
         write_queue_bytes: 16 * 1024 * 1024,
+        upload_slots: Some(UPLOAD_SLOTS),
     };
 }
 

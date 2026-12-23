@@ -667,31 +667,40 @@ impl Torrent {
         self.expire_requests()?;
         self.turn_over_peers()?;
         self.expire_holepunches();
-        if self.choker_dirty
-            || (!self.remotes.is_empty() && self.choker.due(self.now, self.wanted_complete()))
-        {
-            let candidates: Vec<_> = self
-                .remotes
-                .iter()
-                .map(|p| Candidate {
-                    id: p.connection,
-                    eligible: p.established && p.remote_interested && !p.retiring,
-                    downloaded: p.download_rate.total(),
-                    uploaded: p.uploaded,
-                })
-                .collect();
-            self.choker.update(
-                self.now,
-                self.wanted_complete(),
-                crate::engine::profile::UPLOAD_SLOTS.min(self.limits.peers),
-                &candidates,
-            );
+        if let Some(upload_slots) = self.limits.upload_slots {
+            if self.choker_dirty
+                || (!self.remotes.is_empty() && self.choker.due(self.now, self.wanted_complete()))
+            {
+                let candidates: Vec<_> = self
+                    .remotes
+                    .iter()
+                    .map(|p| Candidate {
+                        id: p.connection,
+                        eligible: p.established && p.remote_interested && !p.retiring,
+                        downloaded: p.download_rate.total(),
+                        uploaded: p.uploaded,
+                    })
+                    .collect();
+                self.choker.update(
+                    self.now,
+                    self.wanted_complete(),
+                    upload_slots.min(self.limits.peers),
+                    &candidates,
+                );
+                self.choker_dirty = false;
+                self.mark_all_dirty();
+            }
+        } else {
             self.choker_dirty = false;
-            self.mark_all_dirty();
         }
         for peer in 0..self.remotes.len() {
             self.remotes[peer].output_blocked = self.remotes[peer].output_capacity == 0;
-            self.remotes[peer].upload_granted = self.choker.granted(self.remotes[peer].connection);
+            self.remotes[peer].upload_granted = if self.limits.upload_slots.is_some() {
+                self.choker.granted(self.remotes[peer].connection)
+            } else {
+                let p = &self.remotes[peer];
+                p.established && p.remote_interested && !p.retiring
+            };
             if !self.remotes[peer].upload_granted {
                 if self.remotes[peer].rejects_requests() {
                     let queued: Vec<_> = self.remotes[peer].uploads.drain(..).collect();
@@ -753,7 +762,11 @@ impl Torrent {
                     .flat_map(|p| p.kept.iter().map(|(_, at)| *at)),
             )
             .chain(self.punches.iter().map(|p| p.deadline))
-            .chain(self.choker.deadline())
+            .chain(
+                self.limits
+                    .upload_slots
+                    .and_then(|_| self.choker.deadline()),
+            )
             .chain(self.rate_deadline)
             .chain(self.endgame_grace.filter(|&due| due > self.now))
             .chain((!self.remotes.is_empty()).then_some(self.turnover_due))

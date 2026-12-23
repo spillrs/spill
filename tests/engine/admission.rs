@@ -333,6 +333,7 @@ async fn invalid_profiles_do_not_panic_or_consume_admission() {
     let profile = Profile {
         peers: 1,
         write_queue_bytes: BLOCK_LEN as usize,
+        upload_slots: Some(8),
     };
     let meta = spill::engine::parse_owned(&seed_metainfo("x", b"abc", None)).unwrap();
     let session = Session::offline(Limits {
@@ -371,6 +372,14 @@ async fn invalid_profiles_do_not_panic_or_consume_admission() {
         },
         Profile {
             write_queue_bytes: 1024 * 1024 * 1024 + 1,
+            ..profile
+        },
+        Profile {
+            upload_slots: Some(0),
+            ..profile
+        },
+        Profile {
+            upload_slots: Some(4097),
             ..profile
         },
     ] {

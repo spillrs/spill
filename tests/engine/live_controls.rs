@@ -1880,3 +1880,87 @@ async fn sequential_and_first_last_piece_priority_order_and_live_toggle() {
     .await
     .expect("sequential and first/last piece priority test");
 }
+
+#[tokio::test]
+async fn configurable_upload_slots_enforces_cap_and_supports_unchoke_all() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let seed_root = Temp::new();
+        let payload = vec![0x5Au8; 16 * 1024];
+        std::fs::write(seed_root.0.join("data"), &payload).unwrap();
+        let meta = spill::engine::parse_owned(&seed_metainfo("data", &payload, None)).unwrap();
+        let key = meta.info_hash().wire_key();
+
+        for (upload_slots, peer_count, expected_unchoked) in
+            [(Some(1), 3usize, 1usize), (None, 10, 10)]
+        {
+            let seeder = Session::bind(
+                NetworkOptions {
+                    listen: "127.0.0.1:0".parse().unwrap(),
+                    allow_local_network: true,
+                    utp: false,
+                    peer_encryption: PeerEncryption::Allowed,
+                    ..Default::default()
+                },
+                Limits::default(),
+            )
+            .await
+            .unwrap();
+            let mut options = TorrentOptions::new(
+                TorrentSource::Metainfo(meta.clone()),
+                Destination::Adopt(seed_root.0.clone()),
+            );
+            options.diagnostics = true;
+            options.profile = Profile {
+                peers: 20,
+                upload_slots,
+                ..Profile::default()
+            };
+            options.settings = TorrentSettings {
+                trackers: false,
+                dht: false,
+                pex: false,
+                web_seeds: false,
+                ..Default::default()
+            };
+            let mut handle = seeder.admit(options).unwrap();
+            handle.wait_complete().await.unwrap();
+
+            let mut peers = Vec::with_capacity(peer_count);
+            for i in 0..peer_count {
+                let mut peer = TcpStream::connect(seeder.local_addr()).await.unwrap();
+                raw::initiate(&mut peer, key, (100 + i) as u8, false).await;
+                // Consume initial bitfield/HaveAll, then signal Interested.
+                let _ = raw::read_frame(&mut peer).await.unwrap();
+                raw::send(&mut peer, 2, &[]).await;
+                peers.push(peer);
+            }
+
+            let unchoked = loop {
+                if let Some(diag) = &handle.snapshot().diagnostics
+                    && diag.peers.len() == peer_count
+                    && diag.peers.iter().all(|p| p.detail.remote_interested)
+                {
+                    let granted = diag.peers.iter().filter(|p| p.detail.upload_slot).count();
+                    if granted == expected_unchoked {
+                        break granted;
+                    }
+                }
+                assert!(handle.changed().await);
+            };
+            assert_eq!(unchoked, expected_unchoked);
+
+            // For UnchokeAll, also verify every peer receives an actual Unchoke frame.
+            if upload_slots.is_none() {
+                for peer in &mut peers {
+                    raw::next(peer, 1).await;
+                }
+            }
+
+            drop(peers);
+            handle.stop().await.unwrap();
+            seeder.shutdown().await.unwrap();
+        }
+    })
+    .await
+    .expect("configurable upload slots test");
+}

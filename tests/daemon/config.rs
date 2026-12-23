@@ -62,6 +62,7 @@ listen = "127.0.0.1:0"
             "session_peers must be between 1 and 262144",
         ),
         ("write_queue_bytes = 0", "invalid torrent resource limits"),
+        ("upload_slots = 4097", "invalid torrent resource limits"),
     ] {
         std::fs::write(&config, format!("{base}{invalid}\n")).unwrap();
         let result = tokio::time::timeout(

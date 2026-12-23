@@ -119,7 +119,9 @@ future executions; the library does not persist rate changes.
   wanted content is complete),
   and `TorrentHandle::set_tracker_tiers(Option<Vec<Vec<String>>>)` updates
   BEP 12 tracker tiers live without restarting a running torrent.
-- `Limits` bounds aggregate resources; each torrent has a `Profile` and
+- `Limits` bounds aggregate resources; each torrent has a `Profile` (including
+  per-torrent `peers`, `write_queue_bytes`, and `upload_slots`, where `Some(n)`
+  uses rate-based choking and `None` unchokes every interested peer) and
   `TorrentSettings` (including `sequential` and `prioritize_first_last` piece
   picking). See [Limits](limits.md) and the API reference.
 - `RunPolicy::Persistent` keeps serving after completion; `UntilComplete` stops

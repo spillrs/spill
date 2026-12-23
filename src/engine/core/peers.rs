@@ -175,6 +175,8 @@ impl Torrent {
         assert!(self.remotes.is_empty() && self.picker.pieces().len() == 0);
         self.excluded.clone_from(&self.verified);
         self.picker.set_priorities(selection.piece_priorities());
+        self.picker
+            .set_edge_pieces(selection.edge_pieces(self.meta.layout()));
         self.wanted_remaining = 0;
         for (index, priority) in selection.piece_priorities().iter().enumerate() {
             if *priority == crate::engine::selection::FilePriority::Skip {
@@ -202,6 +204,8 @@ impl Torrent {
         let was_complete = self.wanted_complete();
         self.excluded.clone_from(&self.verified);
         self.picker.set_priorities(selection.piece_priorities());
+        self.picker
+            .set_edge_pieces(selection.edge_pieces(self.meta.layout()));
         self.wanted_remaining = 0;
         for (index, priority) in selection.piece_priorities().iter().enumerate() {
             if *priority == crate::engine::selection::FilePriority::Skip {

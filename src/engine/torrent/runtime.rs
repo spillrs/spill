@@ -102,6 +102,8 @@ async fn serve(
     let mut reannounce = options.reannounce.clone();
     let mut file_priorities = options.file_priorities.clone();
     let mut file_priorities_open = true;
+    let mut picking_policy = options.picking_policy.clone();
+    let mut picking_policy_open = true;
     let mut tracker_tiers = options.tracker_tiers.clone();
     let mut tracker_tiers_open = true;
     let mut inbound_open = true;
@@ -200,6 +202,17 @@ async fn serve(
                     a.reannounce();
                 }
                 discovery_dirty = true;
+            },
+            changed = picking_policy.changed(), if picking_policy_open => {
+                match changed {
+                    Ok(()) => {
+                        let (sequential, prioritize_first_last) = *picking_policy.borrow_and_update();
+                        options.settings.sequential = sequential;
+                        options.settings.prioritize_first_last = prioritize_first_last;
+                        transfer.set_picking_policy(sequential, prioritize_first_last)?;
+                    }
+                    Err(_) => picking_policy_open = false,
+                }
             },
             changed = file_priorities.changed(), if file_priorities_open => {
                 match changed {
@@ -538,6 +551,9 @@ pub(super) async fn run(
     {
         options.settings.tracker_tiers = tiers;
     }
+    let (sequential, prioritize_first_last) = *options.picking_policy.borrow_and_update();
+    options.settings.sequential = sequential;
+    options.settings.prioritize_first_last = prioritize_first_last;
     let pieces: Arc<[bool]> = (0..options.metainfo.layout().piece_count())
         .map(|i| crate::engine::bitfield::has(&verified, i))
         .collect();

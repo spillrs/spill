@@ -793,12 +793,20 @@ impl Control {
                     download_limit: settings.download_limit,
                     upload_limit: settings.upload_limit,
                     file_priorities: settings.file_priorities.clone(),
+                    sequential: settings.sequential,
+                    prioritize_first_last: settings.prioritize_first_last,
                     tracker_tiers: settings.tracker_tiers.clone(),
                     ..row.settings.clone()
                 } == settings;
                 let priorities_changed = row.settings.file_priorities != settings.file_priorities;
+                let picking_changed = row.settings.sequential != settings.sequential
+                    || row.settings.prioritize_first_last != settings.prioritize_first_last;
                 let trackers_changed = row.settings.tracker_tiers != settings.tracker_tiers;
-                let settings = if live_only && !priorities_changed && !trackers_changed {
+                let settings = if live_only
+                    && !priorities_changed
+                    && !picking_changed
+                    && !trackers_changed
+                {
                     let settings = supervisor.db.set_bandwidth(
                         &row.id,
                         settings.download_limit,
@@ -824,6 +832,13 @@ impl Control {
                     if priorities_changed {
                         live_applied &= supervisor
                             .set_torrent_file_priorities(&row.id, &settings.file_priorities)?;
+                    }
+                    if picking_changed {
+                        live_applied &= supervisor.set_torrent_picking_policy(
+                            &row.id,
+                            settings.sequential,
+                            settings.prioritize_first_last,
+                        )?;
                     }
                     if trackers_changed {
                         live_applied &= supervisor

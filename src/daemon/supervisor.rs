@@ -555,6 +555,8 @@ impl Supervisor {
                 "upload_limit": row.settings.upload_limit,
                 "seed_ratio": row.settings.seed_ratio,
                 "seed_time": row.settings.seed_time,
+                "sequential": row.settings.sequential,
+                "prioritize_first_last": row.settings.prioritize_first_last,
                 "trackers": row.settings.trackers,
                 "announce_all_tiers": row.settings.announce_all_tiers,
                 "dht": row.settings.dht,
@@ -1197,6 +1199,27 @@ impl Supervisor {
             return Ok(false);
         }
         match running.handle.set_file_priorities(priorities) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+    pub fn set_torrent_picking_policy(
+        &self,
+        id: &str,
+        sequential: bool,
+        prioritize_first_last: bool,
+    ) -> io::Result<bool> {
+        let Some(running) = self.running.get(id) else {
+            return Ok(false);
+        };
+        if running.recheck || running.quarantined {
+            return Ok(false);
+        }
+        match running
+            .handle
+            .set_picking_policy(sequential, prioritize_first_last)
+        {
             Ok(()) => Ok(true),
             Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(false),
             Err(error) => Err(error),

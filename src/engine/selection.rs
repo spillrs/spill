@@ -139,6 +139,26 @@ impl FileSelection {
         &self.pieces
     }
 
+    /// MSB-first piece bitmap marking the first and last piece of every wanted
+    /// non-empty data file.
+    pub(in crate::engine) fn edge_pieces(&self, layout: &Layout<'_>) -> Vec<u8> {
+        let mut edges = vec![0u8; layout.piece_count().div_ceil(8) as usize];
+        let piece_length = u64::from(layout.piece_length());
+        for (file, &priority) in layout.files().iter().zip(&self.files) {
+            if file.kind() == FileKind::Padding
+                || priority == FilePriority::Skip
+                || file.length() == 0
+            {
+                continue;
+            }
+            let first = (file.offset() / piece_length) as u32;
+            let last = ((file.offset() + file.length() - 1) / piece_length) as u32;
+            crate::engine::bitfield::set(&mut edges, first);
+            crate::engine::bitfield::set(&mut edges, last);
+        }
+        edges
+    }
+
     /// Selected data bytes only, excluding skipped boundary bytes and padding.
     pub fn wanted_bytes(&self) -> u64 {
         self.wanted_bytes

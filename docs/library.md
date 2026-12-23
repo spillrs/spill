@@ -120,7 +120,8 @@ future executions; the library does not persist rate changes.
   and `TorrentHandle::set_tracker_tiers(Option<Vec<Vec<String>>>)` updates
   BEP 12 tracker tiers live without restarting a running torrent.
 - `Limits` bounds aggregate resources; each torrent has a `Profile` and
-  `TorrentSettings`. See [Limits](limits.md) and the API reference.
+  `TorrentSettings` (including `sequential` and `prioritize_first_last` piece
+  picking). See [Limits](limits.md) and the API reference.
 - `RunPolicy::Persistent` keeps serving after completion; `UntilComplete` stops
   after selected-content completion (allowing up to 5 seconds for pending
   completed tracker announces). `Recheck` runs under `TorrentPhase::Checking`
@@ -156,7 +157,10 @@ future executions; the library does not persist rate changes.
   latest-value updates, returning `false` after the final report.
   `handle.file_priorities()` returns the effective priorities once metadata is
   available (including BEP 53 `so=` selections), `handle.set_file_priorities(&priorities)`
-  updates file priorities live without restarting a running torrent, and
+  updates file priorities live without restarting a running torrent,
+  `handle.set_sequential(bool)`, `handle.set_prioritize_first_last(bool)`, and
+  `handle.set_picking_policy(sequential, prioritize_first_last)`
+  update picking policy live, and
   `handle.file_verified_bytes()` reports verified data bytes per manifest file.
 - `wait_complete()` waits for wanted-content completion, not termination.
   `join()` joins termination and returns any execution error (even on a clean

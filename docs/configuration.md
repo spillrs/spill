@@ -204,7 +204,8 @@ See [Troubleshooting](troubleshooting.md#where-are-the-logs) for systemd and mac
 These are the per-torrent settings. They are copied into each new torrent and
 can be changed per torrent later with `spill set ID key=value` or the web
 interface. Changes limited to `download_limit`, `upload_limit`,
-`file_priorities`, or `tracker_tiers` (once metadata is resolved) take effect
+`file_priorities`, `sequential`, `prioritize_first_last`, or `tracker_tiers`
+(once metadata is resolved) take effect
 live without restarting the torrent and are saved across daemon restarts.
 
 | Key | Default | Meaning |
@@ -214,6 +215,8 @@ live without restarting the torrent and are saved across daemon restarts.
 | `seed_ratio` | `0.0` | Pause after uploading this multiple of the torrent's data size (excluding virtual padding). `0` disables the rule. Must be finite and not negative. |
 | `seed_time` | `0` | Pause after this many seconds of active seeding (at most 10 years, `315360000` seconds). Paused time and downtime do not count. `0` disables the rule. |
 | `file_priorities` | `[]` | `[]` downloads every file, except that magnet `so` supplies the initial selection when the list is empty. Otherwise one of `"skip"`, `"normal"` or `"high"` per file, in `spill files` order (`spill set` also accepts sparse index objects like `{"1":"skip"}`). Only meaningful per torrent. |
+| `sequential` | `false` | Pick missing pieces in ascending index order within each priority tier instead of rarest-first. |
+| `prioritize_first_last` | `false` | Prioritize the first and last pieces of each wanted file within its priority tier. |
 | `trackers` | `true` | Announce to the torrent's trackers. |
 | `tracker_tiers` | `null` | Explicit BEP 12 tracker tiers overriding the metainfo or magnet list (`[["https://a"], ["https://b"]]`; `spill set`/`add` also accept a flat list `["https://a", "https://b"]` with one tier per URL). `null` uses the source's trackers; `[]` clears them. At most 128 URLs (`http`, `https`, or `udp`, up to 2048 bytes each). |
 | `announce_all_tiers` | `false` | Announce to one working tracker per BEP 12 tier on public torrents instead of stopping at the first working tier. Always off for private torrents. |

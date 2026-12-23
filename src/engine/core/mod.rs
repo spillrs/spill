@@ -133,6 +133,10 @@ pub(in crate::engine) enum Input<'a> {
     Contacts(Vec<SocketAddr>),
     Settings(TorrentSettings),
     SelectFiles(selection::FileSelection),
+    PickingPolicy {
+        sequential: bool,
+        prioritize_first_last: bool,
+    },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::engine) enum AnnounceEvent {
@@ -617,6 +621,8 @@ impl Torrent {
                 if !settings.dht {
                     self.dht_ports = None;
                 }
+                self.picker
+                    .set_picking_policy(settings.sequential, settings.prioritize_first_last);
                 let selected = selection::FileSelection::from_priorities(
                     self.meta.layout(),
                     &settings.file_priorities,
@@ -639,6 +645,14 @@ impl Torrent {
             }
             Input::SelectFiles(selected) => {
                 self.select_files_live(selected);
+            }
+            Input::PickingPolicy {
+                sequential,
+                prioritize_first_last,
+            } => {
+                self.picker
+                    .set_picking_policy(sequential, prioritize_first_last);
+                self.mark_all_dirty();
             }
         }
         Ok(())

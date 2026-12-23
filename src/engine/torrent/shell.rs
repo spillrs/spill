@@ -749,6 +749,16 @@ impl Shell {
     ) -> io::Result<()> {
         self.feed(Input::SelectFiles(selection))
     }
+    pub(in crate::engine) fn set_picking_policy(
+        &mut self,
+        sequential: bool,
+        prioritize_first_last: bool,
+    ) -> io::Result<()> {
+        self.feed(Input::PickingPolicy {
+            sequential,
+            prioritize_first_last,
+        })
+    }
     pub(in crate::engine) fn writer_free_slots(&self) -> usize {
         self.writer.as_ref().map_or(0, Writer::capacity)
     }

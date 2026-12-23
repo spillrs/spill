@@ -74,6 +74,10 @@ pub(in crate::engine) struct Picker {
     unrequested_count: u32,
     availability: Vec<u32>,
     priorities: Vec<FilePriority>,
+    max_priority: FilePriority,
+    edge_pieces: Vec<u8>,
+    sequential: bool,
+    prioritize_first_last: bool,
     random: Cell<u64>,
     window: usize,
     max_pieces: usize,
@@ -117,6 +121,24 @@ impl Picker {
 
     pub(in crate::engine) fn set_priorities(&mut self, priorities: &[FilePriority]) {
         self.priorities = priorities.to_vec();
+        self.max_priority = priorities
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(FilePriority::Normal);
+    }
+
+    pub(in crate::engine) fn set_edge_pieces(&mut self, edge_pieces: Vec<u8>) {
+        self.edge_pieces = edge_pieces;
+    }
+
+    pub(in crate::engine) fn set_picking_policy(
+        &mut self,
+        sequential: bool,
+        prioritize_first_last: bool,
+    ) {
+        self.sequential = sequential;
+        self.prioritize_first_last = prioritize_first_last;
     }
 
     pub(in crate::engine) fn restore_missing(&mut self, piece_count: u32, verified: &[u8]) {
@@ -179,6 +201,10 @@ impl Picker {
             unrequested_count: 0,
             availability: Vec::new(),
             priorities: Vec::new(),
+            max_priority: FilePriority::Normal,
+            edge_pieces: Vec::new(),
+            sequential: false,
+            prioritize_first_last: false,
             random: Cell::new(seed.max(1)),
             window,
             max_pieces,
@@ -230,7 +256,10 @@ impl Picker {
         self.random.set(value);
         value
     }
-    /// Random first four verified pieces, then rarest-first with random ties.
+    /// File selection precedes edge priority and rarity, including during
+    /// initial random picking. When sequential is enabled, picks the lowest
+    /// piece index within the highest available priority tier; otherwise random
+    /// first four verified pieces, then rarest-first with random ties.
     /// Admitted pieces are handled before new selection by the scheduler.
     pub(in crate::engine) fn select_piece<'a, I>(
         &self,
@@ -242,31 +271,16 @@ impl Picker {
         I: IntoIterator<Item = &'a [u8]>,
         I::IntoIter: Clone,
     {
-        self.select_prioritized_piece(available, verified, verified_count, &self.priorities)
-    }
-
-    /// File selection precedes rarity, including during initial random picking.
-    /// An empty priorities slice preserves the all-files scheduling policy.
-    pub(in crate::engine) fn select_prioritized_piece<'a, I>(
-        &self,
-        available: I,
-        verified: &[u8],
-        verified_count: u32,
-        priorities: &[FilePriority],
-    ) -> Option<u32>
-    where
-        I: IntoIterator<Item = &'a [u8]>,
-        I::IntoIter: Clone,
-    {
         let remaining = self.remaining_bytes()?;
         if remaining == 0 {
             return None;
         }
         let available = available.into_iter();
         let initial = verified_count < 4;
+        let max_rank = (self.max_priority, self.prioritize_first_last);
         let mut best = None;
         let mut rarity = u32::MAX;
-        let mut priority = FilePriority::Skip;
+        let mut best_rank = (FilePriority::Skip, false);
         let mut ties = 0;
         for (byte, &done) in verified.iter().enumerate() {
             // Skip whole bytes with nothing both offered and still needed.
@@ -278,25 +292,41 @@ impl Picker {
                 let bit = wanted.leading_zeros();
                 wanted &= !(0x80 >> bit);
                 let index = byte as u32 * 8 + bit;
-                let candidate_priority = if priorities.is_empty() {
+                let candidate_priority = if self.priorities.is_empty() {
                     FilePriority::Normal
                 } else {
-                    priorities
+                    self.priorities
                         .get(index as usize)
                         .copied()
                         .unwrap_or(FilePriority::Skip)
                 };
                 if candidate_priority == FilePriority::Skip
-                    || candidate_priority < priority
                     || self.pieces.contains_key(&index)
                     || !self.fits(index, remaining)
                 {
                     continue;
                 }
-                if candidate_priority > priority {
-                    priority = candidate_priority;
+                let rank = (
+                    candidate_priority,
+                    self.prioritize_first_last && super::has(&self.edge_pieces, index),
+                );
+                if rank < best_rank {
+                    continue;
+                }
+                if rank > best_rank {
+                    best_rank = rank;
                     rarity = u32::MAX;
                     ties = 0;
+                    best = None;
+                }
+                if self.sequential {
+                    if best.is_none() {
+                        if rank == max_rank {
+                            return Some(index);
+                        }
+                        best = Some(index);
+                    }
+                    continue;
                 }
                 let count = if initial {
                     0

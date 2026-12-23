@@ -178,6 +178,7 @@ pub(in crate::engine) struct RuntimeOptions {
     pub(in crate::engine) reannounce: watch::Receiver<()>,
     pub(in crate::engine) file_priorities:
         watch::Receiver<Option<crate::engine::selection::FileSelection>>,
+    pub(in crate::engine) picking_policy: watch::Receiver<(bool, bool)>,
     pub(in crate::engine) tracker_tiers: watch::Receiver<TrackerTiersUpdate>,
     pub(in crate::engine) completed_announces: Vec<([u8; 20], bool)>,
     pub(in crate::engine) announce_checkpoint:
@@ -375,6 +376,7 @@ pub struct TorrentHandle {
     bandwidth: crate::engine::bandwidth::Throttle,
     reannounce: watch::Sender<()>,
     file_priorities: watch::Sender<Option<crate::engine::selection::FileSelection>>,
+    picking_policy: watch::Sender<(bool, bool)>,
     tracker_tiers: watch::Sender<TrackerTiersUpdate>,
     direct_peers: tokio::sync::mpsc::Sender<Vec<SocketAddr>>,
     stop: watch::Sender<bool>,
@@ -500,6 +502,54 @@ impl TorrentHandle {
         self.file_priorities
             .send(Some(selection))
             .map_err(|_| io::Error::new(io::ErrorKind::NotConnected, "torrent is not running"))
+    }
+    /// Toggles sequential piece picking on a running torrent without restarting it.
+    /// Rejected for metadata inspections, rechecks, or stopped executions.
+    /// This does not persist across restarts.
+    pub fn set_sequential(&self, enabled: bool) -> io::Result<()> {
+        self.update_picking_policy(|policy| policy.0 = enabled)
+    }
+    /// Toggles first/last piece priority on a running torrent without restarting it.
+    /// Rejected for metadata inspections, rechecks, or stopped executions.
+    /// This does not persist across restarts.
+    pub fn set_prioritize_first_last(&self, enabled: bool) -> io::Result<()> {
+        self.update_picking_policy(|policy| policy.1 = enabled)
+    }
+    /// Updates sequential and first/last piece picking atomically on a running
+    /// torrent without restarting it. Rejected for metadata inspections,
+    /// rechecks, or stopped executions. This does not persist across restarts.
+    pub fn set_picking_policy(
+        &self,
+        sequential: bool,
+        prioritize_first_last: bool,
+    ) -> io::Result<()> {
+        self.update_picking_policy(|policy| *policy = (sequential, prioritize_first_last))
+    }
+    fn update_picking_policy(&self, update: impl FnOnce(&mut (bool, bool))) -> io::Result<()> {
+        if self.inspection {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "metadata inspection has no payload",
+            ));
+        }
+        if self.recheck {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "recheck cannot change picking policy",
+            ));
+        }
+        if self.picking_policy.is_closed() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "torrent is not running",
+            ));
+        }
+        self.picking_policy.send_if_modified(|policy| {
+            let before = *policy;
+            update(policy);
+            *policy != before
+        });
+        Ok(())
     }
     /// Replaces this execution's BEP 12 tracker tiers without restarting it.
     /// `None` restores the metainfo's built-in trackers; `Some(vec![])` clears them.
@@ -705,6 +755,10 @@ impl TorrentHandle {
         });
         let (reannounce, requests) = watch::channel(());
         let (file_priorities_tx, file_priorities_rx) = watch::channel(None);
+        let (picking_policy_tx, picking_policy_rx) = watch::channel((
+            options.settings.sequential,
+            options.settings.prioritize_first_last,
+        ));
         let (tracker_tiers_tx, tracker_tiers_rx) = watch::channel(TrackerTiersUpdate::Unchanged);
         let (direct_peers, direct_peers_rx) = tokio::sync::mpsc::channel(64);
         let (stop, stopping) = watch::channel(false);
@@ -732,6 +786,7 @@ impl TorrentHandle {
                         upload_reads,
                         requests,
                         file_priorities: file_priorities_rx,
+                        picking_policy: picking_policy_rx,
                         tracker_tiers: tracker_tiers_rx,
                         direct_peers: direct_peers_rx,
                         stop: stopping,
@@ -788,6 +843,7 @@ impl TorrentHandle {
                 bandwidth: live_bandwidth,
                 reannounce,
                 file_priorities: file_priorities_tx,
+                picking_policy: picking_policy_tx,
                 tracker_tiers: tracker_tiers_tx,
                 direct_peers,
                 stop,

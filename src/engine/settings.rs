@@ -32,6 +32,10 @@ pub struct TorrentSettings {
     /// Explicit priorities override a magnet's BEP 53 selection. Empty uses `so`
     /// when present, otherwise every non-padding file at normal priority.
     pub file_priorities: Vec<FilePriority>,
+    /// Pick missing pieces in ascending index order within each priority tier.
+    pub sequential: bool,
+    /// Prioritize the first and last pieces of each wanted file within its priority tier.
+    pub prioritize_first_last: bool,
     pub trackers: bool,
     /// Explicit BEP 12 tracker tiers overriding the metainfo or magnet's list.
     /// `None` uses the source's built-in trackers; `Some(vec![])` clears them.
@@ -50,6 +54,8 @@ impl Default for TorrentSettings {
             download_limit: 0,
             upload_limit: 0,
             file_priorities: Vec::new(),
+            sequential: false,
+            prioritize_first_last: false,
             trackers: true,
             tracker_tiers: None,
             announce_all_tiers: false,

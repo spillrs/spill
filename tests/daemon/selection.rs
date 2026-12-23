@@ -356,7 +356,42 @@ async fn live_file_priority_change_does_not_restart_or_disconnect_peers() {
         assert_eq!(files["files"][0]["verified_bytes"], 4);
         assert_eq!(files["files"][1]["verified_bytes"], 4);
         assert_eq!(files["files"][2]["verified_bytes"], 0);
+
+        // Combined picking-policy update also applies live without disconnecting the peer
+        // and persists across a daemon restart.
+        let updated = daemon
+            .call(json!({
+                "op": "set",
+                "id": id,
+                "values": {"sequential": true, "prioritize_first_last": true}
+            }))
+            .await;
+        assert_eq!(updated["sequential"], true);
+        assert_eq!(updated["prioritize_first_last"], true);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), async {
+                loop {
+                    crate::v2_peer::read_frame(&mut peer)
+                        .await
+                        .expect("peer disconnected after live picking-policy update");
+                }
+            })
+            .await
+            .is_err()
+        );
+        let summary = daemon.call(json!({"op": "list", "summary": true})).await;
+        assert_eq!(summary["torrents"][0]["settings"]["sequential"], true);
+        assert_eq!(
+            summary["torrents"][0]["settings"]["prioritize_first_last"],
+            true
+        );
         drop(peer);
+        daemon.stop().await;
+
+        let mut daemon = Daemon::start_config(&root.0).await;
+        let persisted = daemon.call(json!({"op": "get", "id": id})).await;
+        assert_eq!(persisted["settings"]["sequential"], true);
+        assert_eq!(persisted["settings"]["prioritize_first_last"], true);
         daemon.stop().await;
     })
     .await

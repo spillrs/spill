@@ -1708,3 +1708,175 @@ async fn bep31_retry_in_disables_never_and_honors_minute_delay() {
     .await
     .expect("BEP 31 retry in test");
 }
+
+#[tokio::test]
+async fn sequential_and_first_last_piece_priority_order_and_live_toggle() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        // Unaligned file boundary mid-piece 3:
+        // File A = 3 * 16KiB + 4KiB (pieces 0..=3, edges 0 & 3)
+        // File B = 3 * 16KiB + 12KiB (pieces 3..=6, edges 3 & 6)
+        let piece_len = 16 * 1024;
+        let file_a: Vec<u8> = (0..3 * piece_len + 4096).map(|i| (i % 251) as u8).collect();
+        let file_b: Vec<u8> = (0..3 * piece_len + 12288)
+            .map(|i| ((i + 7) % 251) as u8)
+            .collect();
+        let mut combined = Vec::with_capacity(file_a.len() + file_b.len());
+        combined.extend_from_slice(&file_a);
+        combined.extend_from_slice(&file_b);
+        let bytes = two_file_v1_metainfo(piece_len, &file_a, &file_b, None);
+        let meta = spill::engine::parse_owned(&bytes).unwrap();
+        let key = meta.info_hash().wire_key();
+
+        let session = Session::bind(
+            NetworkOptions {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                allow_local_network: true,
+                utp: false,
+                peer_encryption: PeerEncryption::Allowed,
+                ..Default::default()
+            },
+            Limits::default(),
+        )
+        .await
+        .unwrap();
+
+        // 1) Admission-time sequential + prioritize_first_last with unaligned boundary piece 3:
+        //    High file B (pieces 3..=6): edges [3, 6], middle [4, 5];
+        //    Normal file A remaining (pieces 0..=2): edge [0], middle [1, 2].
+        let root = Temp::new();
+        let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut options = TorrentOptions::new(
+            TorrentSource::Metainfo(meta.clone()),
+            Destination::Open(root.0.clone()),
+        );
+        options.run = RunPolicy::Persistent;
+        options.initial_peers = vec![peer_listener.local_addr().unwrap()];
+        options.settings = TorrentSettings {
+            file_priorities: vec![FilePriority::Normal, FilePriority::High],
+            sequential: true,
+            prioritize_first_last: true,
+            trackers: false,
+            dht: false,
+            pex: false,
+            web_seeds: false,
+            ..Default::default()
+        };
+        let handle = session.admit(options).unwrap();
+        let (mut socket, _) = peer_listener.accept().await.unwrap();
+        raw::accept(&mut socket, key, 61).await;
+        raw::send(&mut socket, 5, &[0xfe]).await;
+        raw::send(&mut socket, 1, &[]).await;
+
+        let mut requested = Vec::new();
+        let mut blocks = 0usize;
+        while blocks < 8 {
+            let frame = raw::read_frame(&mut socket).await.unwrap();
+            if frame.len() == 13 && frame[0] == 6 {
+                let index = u32::from_be_bytes(frame[1..5].try_into().unwrap());
+                let begin = u32::from_be_bytes(frame[5..9].try_into().unwrap()) as usize;
+                let len = u32::from_be_bytes(frame[9..13].try_into().unwrap()) as usize;
+                if requested.last() != Some(&index) {
+                    requested.push(index);
+                }
+                blocks += 1;
+                let start = index as usize * piece_len + begin;
+                raw::send(
+                    &mut socket,
+                    7,
+                    &[&frame[1..9], &combined[start..start + len]].concat(),
+                )
+                .await;
+            }
+        }
+        assert_eq!(requested, vec![3, 6, 4, 5, 0, 1, 2]);
+        handle.wait_complete().await.unwrap();
+        handle.stop().await.unwrap();
+        assert_eq!(
+            handle.set_sequential(false).unwrap_err().kind(),
+            std::io::ErrorKind::NotConnected
+        );
+        assert_eq!(
+            handle.set_prioritize_first_last(false).unwrap_err().kind(),
+            std::io::ErrorKind::NotConnected
+        );
+        assert_eq!(
+            handle.set_picking_policy(false, false).unwrap_err().kind(),
+            std::io::ErrorKind::NotConnected
+        );
+        drop(socket);
+
+        // 2) Live enabling of both sequential and prioritize_first_last:
+        //    Download File A (pieces 0..=3, including 2-block boundary piece 3), then enable
+        //    picking policy live and unskip File B; File B's last piece (6) must precede [4, 5].
+        let root2 = Temp::new();
+        let peer_listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut options = TorrentOptions::new(
+            TorrentSource::Metainfo(meta),
+            Destination::Open(root2.0.clone()),
+        );
+        options.run = RunPolicy::Persistent;
+        options.initial_peers = vec![peer_listener2.local_addr().unwrap()];
+        options.settings = TorrentSettings {
+            file_priorities: vec![FilePriority::Normal, FilePriority::Skip],
+            sequential: false,
+            prioritize_first_last: false,
+            trackers: false,
+            dht: false,
+            pex: false,
+            web_seeds: false,
+            ..Default::default()
+        };
+        let handle = session.admit(options).unwrap();
+        let (mut socket, _) = peer_listener2.accept().await.unwrap();
+        raw::accept(&mut socket, key, 62).await;
+        raw::send(&mut socket, 5, &[0xfe]).await;
+        raw::send(&mut socket, 1, &[]).await;
+
+        let mut served_a = 0usize;
+        while served_a < 5 {
+            let frame = raw::read_frame(&mut socket).await.unwrap();
+            if frame.len() == 13 && frame[0] == 6 {
+                let index = u32::from_be_bytes(frame[1..5].try_into().unwrap());
+                let begin = u32::from_be_bytes(frame[5..9].try_into().unwrap()) as usize;
+                let len = u32::from_be_bytes(frame[9..13].try_into().unwrap()) as usize;
+                assert!((0..4).contains(&index));
+                served_a += 1;
+                let start = index as usize * piece_len + begin;
+                raw::send(
+                    &mut socket,
+                    7,
+                    &[&frame[1..9], &combined[start..start + len]].concat(),
+                )
+                .await;
+            }
+        }
+        handle.wait_complete().await.unwrap();
+        handle.set_picking_policy(true, true).unwrap();
+        handle
+            .set_file_priorities(&[FilePriority::Normal, FilePriority::Normal])
+            .unwrap();
+
+        let mut requested_b = Vec::new();
+        while requested_b.len() < 3 {
+            let frame = raw::read_frame(&mut socket).await.unwrap();
+            if frame.len() == 13 && frame[0] == 6 {
+                let index = u32::from_be_bytes(frame[1..5].try_into().unwrap());
+                let begin = u32::from_be_bytes(frame[5..9].try_into().unwrap()) as usize;
+                let len = u32::from_be_bytes(frame[9..13].try_into().unwrap()) as usize;
+                requested_b.push(index);
+                let start = index as usize * piece_len + begin;
+                raw::send(
+                    &mut socket,
+                    7,
+                    &[&frame[1..9], &combined[start..start + len]].concat(),
+                )
+                .await;
+            }
+        }
+        assert_eq!(requested_b, vec![6, 4, 5]);
+        handle.stop().await.unwrap();
+        session.shutdown().await.unwrap();
+    })
+    .await
+    .expect("sequential and first/last piece priority test");
+}

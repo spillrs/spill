@@ -161,6 +161,7 @@ Keys are the [`[defaults]` keys](configuration.md#torrent-defaults-defaults)
 spill set ID download_limit=2MiB upload_limit=512KiB
 spill set ID download_limit=1048576 upload_limit=524288
 spill set ID seed_ratio=2 seed_time=24h
+spill set ID sequential=true prioritize_first_last=true
 spill set ID trackers=true announce_all_tiers=true dht=false pex=false web_seeds=true
 spill set ID 'tracker_tiers=["https://tracker.example/announce"]'
 spill set ID 'tracker_tiers=[["https://a/announce"],["https://b/announce"]]'
@@ -172,7 +173,8 @@ spill set ID 'file_priorities=[]'      # back to all files
 
 - Quote values that contain braces, brackets, or spaces so your shell passes them intact.
 - `download_limit` and `upload_limit` accept raw bytes/second or binary units (`B`, `K`/`KiB`, `M`/`MiB`, `G`/`GiB`, with optional `/s`). `seed_time` accepts raw seconds or duration units (`s`, `m`, `h`, `d`).
-- Changing only `download_limit`, `upload_limit`, `file_priorities`, or
+- Changing only `download_limit`, `upload_limit`, `file_priorities`,
+  `sequential`, `prioritize_first_last`, or
   `tracker_tiers` (once metadata is resolved) applies live without restarting a
   running torrent and is saved across daemon restarts. Other changes stop and
   restart a running torrent with the new settings. A paused torrent stays paused.

@@ -39,6 +39,7 @@ pub(super) struct Context {
     pub upload_reads: Arc<Semaphore>,
     pub requests: watch::Receiver<()>,
     pub file_priorities: watch::Receiver<Option<crate::engine::selection::FileSelection>>,
+    pub picking_policy: watch::Receiver<(bool, bool)>,
     pub tracker_tiers: watch::Receiver<TrackerTiersUpdate>,
     pub direct_peers: tokio::sync::mpsc::Receiver<Vec<std::net::SocketAddr>>,
     pub stop: watch::Receiver<bool>,
@@ -384,6 +385,7 @@ pub(super) async fn run(
     let runtime_options = RuntimeOptions {
         reannounce: context.requests,
         file_priorities: context.file_priorities,
+        picking_policy: context.picking_policy,
         tracker_tiers: context.tracker_tiers,
         completed_announces,
         announce_checkpoint: Arc::new(move |hash, delivered| {

@@ -1576,3 +1576,135 @@ async fn metadata_disconnects_silent_post_handshake_peers_after_advertisement_de
     .await
     .expect("silent post-handshake peers disconnect after 10s advertisement deadline");
 }
+
+#[tokio::test]
+async fn bep31_retry_in_disables_never_and_honors_minute_delay() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        async fn serve_failure(
+            status: &'static str,
+            body: &'static [u8],
+        ) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/announce", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move {
+                loop {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut socket = BufReader::new(socket);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if socket.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut socket = socket.into_inner();
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                    let _ = socket.write_all(body).await;
+                }
+            });
+            (url, task)
+        }
+
+        let (never_200_url, never_200_task) = serve_failure(
+            "200 OK",
+            b"d14:failure reason12:unregistered8:intervali999999999999e8:retry in5:nevere",
+        )
+        .await;
+        let (delay_503_url, delay_503_task) = serve_failure(
+            "503 Service Unavailable",
+            b"d14:failure reason10:overloaded8:retry in2:10e",
+        )
+        .await;
+        let (zero_503_url, zero_503_task) = serve_failure(
+            "503 Service Unavailable",
+            b"d14:failure reason4:busy8:retry in1:0e",
+        )
+        .await;
+        let (never_503_url, never_503_task) = serve_failure(
+            "503 Service Unavailable",
+            b"d14:failure reason4:gone8:retry in5:nevere",
+        )
+        .await;
+
+        let root = Temp::new();
+        std::fs::write(root.0.join("x"), b"abc").unwrap();
+        let meta = spill::engine::parse_owned(&seed_metainfo("x", b"abc", None)).unwrap();
+        let session = Session::bind(
+            NetworkOptions {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                allow_local_network: true,
+                utp: false,
+                ..Default::default()
+            },
+            Limits::default(),
+        )
+        .await
+        .unwrap();
+        let mut options = TorrentOptions::new(
+            TorrentSource::Metainfo(meta),
+            Destination::Adopt(root.0.clone()),
+        );
+        options.diagnostics = true;
+        options.settings = TorrentSettings {
+            trackers: true,
+            tracker_tiers: Some(vec![
+                vec![never_200_url.clone()],
+                vec![delay_503_url.clone()],
+                vec![zero_503_url.clone()],
+                vec![never_503_url.clone()],
+            ]),
+            announce_all_tiers: true,
+            dht: false,
+            pex: false,
+            web_seeds: false,
+            ..Default::default()
+        };
+        let mut handle = session.admit(options).unwrap();
+        let statuses = loop {
+            if let Some(diag) = &handle.snapshot().diagnostics {
+                let found: Vec<_> = [&never_200_url, &delay_503_url, &zero_503_url, &never_503_url]
+                    .into_iter()
+                    .filter_map(|url| diag.trackers.iter().find(|t| &t.url == url).cloned())
+                    .collect();
+                if found.len() == 4 && found.iter().all(|t| t.failures >= 1) {
+                    break found;
+                }
+            }
+            assert!(handle.changed().await);
+        };
+        // HTTP 200 "never" with oversized secondary interval still disables the tracker.
+        assert_eq!(statuses[0].next_announce_ms, None);
+        assert_eq!(statuses[0].error.as_deref(), Some("unregistered"));
+        // Non-200 positive minute retry in extends retry wait to ~10 minutes.
+        let delay_ms = statuses[1].next_announce_ms.expect("scheduled 503 retry");
+        assert!(
+            (540_000..=610_000).contains(&delay_ms),
+            "expected ~10m BEP 31 retry delay, got {delay_ms}ms"
+        );
+        // Non-200 zero-minute retry in is ignored, falling back to normal ~17s backoff.
+        let zero_ms = statuses[2].next_announce_ms.expect("scheduled zero retry");
+        assert!(
+            zero_ms <= 25_000,
+            "expected normal first-failure backoff for zero-minute retry in, got {zero_ms}ms"
+        );
+        // Non-200 "never" disables the tracker.
+        assert_eq!(statuses[3].next_announce_ms, None);
+        assert_eq!(statuses[3].error.as_deref(), Some("gone"));
+
+        handle.stop().await.unwrap();
+        session.shutdown().await.unwrap();
+        for task in [never_200_task, delay_503_task, zero_503_task, never_503_task] {
+            task.abort();
+        }
+    })
+    .await
+    .expect("BEP 31 retry in test");
+}

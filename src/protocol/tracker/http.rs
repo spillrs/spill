@@ -53,6 +53,13 @@ impl DictionaryPeer<'_> {
     }
 }
 
+/// BEP 31 failure retry directive from a tracker response's `retry in` field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetryIn {
+    Never,
+    Minutes(u64),
+}
+
 /// One complete response dictionary, with borrowed peers/strings. A tracker
 /// failure is a valid response, not a codec error, and exposes no candidates.
 #[derive(Clone, Debug)]
@@ -126,6 +133,27 @@ impl<'a> AnnounceResponse<'a> {
 
     pub fn warning_message(&self) -> Option<&'a [u8]> {
         bytes(&self.document, b"warning message")
+    }
+
+    /// Untrusted BEP 31 `retry in` hint (`"never"` or positive minutes).
+    /// Accepts both the BEP 31 ASCII byte string and a bencoded integer.
+    pub fn retry_in(&self) -> Option<RetryIn> {
+        match self.document.get(b"retry in")?.value() {
+            Value::Bytes(b"never") => Some(RetryIn::Never),
+            Value::Bytes(raw) if !raw.is_empty() && raw.iter().all(u8::is_ascii_digit) => {
+                std::str::from_utf8(raw)
+                    .ok()?
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&minutes| minutes > 0)
+                    .map(RetryIn::Minutes)
+            }
+            Value::Integer(value) => u64::try_from(*value)
+                .ok()
+                .filter(|&minutes| minutes > 0)
+                .map(RetryIn::Minutes),
+            _ => None,
+        }
     }
 
     pub fn tracker_id(&self) -> Option<&'a [u8]> {

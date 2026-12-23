@@ -18,6 +18,9 @@ use tokio::time::{Instant, timeout, timeout_at};
 use url::Url;
 
 const MIN_INTERVAL: Duration = Duration::from_secs(300);
+// Cap BEP 31 `retry in` hints at 24 hours so extreme values cannot overflow
+// `Instant` deadlines or wedge retries indefinitely.
+const MAX_RETRY_IN: Duration = Duration::from_secs(24 * 60 * 60);
 const BODY_CAP: usize = 64 * 1024;
 const PEER_CAP: usize = 200;
 const CODEC: udp::Limits = udp::Limits {
@@ -848,7 +851,33 @@ impl Announcer {
     }
 }
 
-fn failed_reply(error: io::Error, interval: Duration, disabled: bool) -> Reply {
+fn http_failure_reply(
+    reply: Option<&http::AnnounceResponse<'_>>,
+    error: io::Error,
+    default_interval: Duration,
+    disabled: bool,
+) -> Reply {
+    let retry_in = reply.and_then(http::AnnounceResponse::retry_in);
+    let (retry_delay, retry_disabled) = match retry_in {
+        Some(http::RetryIn::Never) => (Duration::ZERO, true),
+        Some(http::RetryIn::Minutes(minutes)) => (
+            Duration::from_secs(minutes.saturating_mul(60)).min(MAX_RETRY_IN),
+            false,
+        ),
+        None => (Duration::ZERO, false),
+    };
+    // Malformed or oversized secondary `interval` values on failure replies are
+    // ignored so they cannot discard a valid `failure reason` or `retry in`.
+    let interval = match reply
+        .and_then(http::AnnounceResponse::interval_secs)
+        .and_then(|seconds| u32::try_from(seconds).ok())
+    {
+        Some(seconds) => Duration::from_secs(seconds.into())
+            .max(MIN_INTERVAL)
+            .max(retry_delay),
+        None if retry_in.is_some() => retry_delay,
+        None => default_interval,
+    };
     Reply {
         interval,
         min_interval: Duration::ZERO,
@@ -856,9 +885,11 @@ fn failed_reply(error: io::Error, interval: Duration, disabled: bool) -> Reply {
         seeders: None,
         leechers: None,
         tracker_id: None,
-        warning: None,
+        warning: reply
+            .and_then(http::AnnounceResponse::warning_message)
+            .map(|message| String::from_utf8_lossy(message).into_owned()),
         error: Some(error),
-        disabled,
+        disabled: disabled || retry_disabled,
     }
 }
 
@@ -944,23 +975,24 @@ async fn http_announce(
             || io::Error::other(format!("tracker HTTP status {status}")),
             tracker_failure,
         );
-        let interval = reply
-            .as_ref()
-            .and_then(|reply| reply.interval_secs())
-            .and_then(|seconds| u32::try_from(seconds).ok())
-            .map_or(Duration::ZERO, |seconds| {
-                Duration::from_secs(seconds.into()).max(MIN_INTERVAL)
-            });
-        let mut failure = failed_reply(error, interval, status == reqwest::StatusCode::GONE);
-        failure.warning = reply
-            .as_ref()
-            .and_then(|reply| reply.warning_message())
-            .map(|message| String::from_utf8_lossy(message).into_owned());
-        return Ok(failure);
+        return Ok(http_failure_reply(
+            reply.as_ref(),
+            error,
+            Duration::ZERO,
+            status == reqwest::StatusCode::GONE,
+        ));
     }
     let bytes = body?;
     let reply =
         http::AnnounceResponse::parse(&bytes, limits, BODY_CAP / 6).map_err(|_| invalid())?;
+    if let Some(reason) = reply.failure_reason() {
+        return Ok(http_failure_reply(
+            Some(&reply),
+            tracker_failure(reason),
+            Duration::from_secs(1800),
+            false,
+        ));
+    }
     let interval = Duration::from_secs(u64::from(
         u32::try_from(reply.interval_secs().unwrap_or(1800)).map_err(|_| invalid())?,
     ))
@@ -968,13 +1000,6 @@ async fn http_announce(
     let min_interval = Duration::from_secs(u64::from(
         u32::try_from(reply.min_interval_secs().unwrap_or(30)).map_err(|_| invalid())?,
     ));
-    if let Some(reason) = reply.failure_reason() {
-        let mut failure = failed_reply(tracker_failure(reason), interval, false);
-        failure.warning = reply
-            .warning_message()
-            .map(|m| String::from_utf8_lossy(m).into_owned());
-        return Ok(failure);
-    }
     if !reply.peers_v4().remainder().is_empty() || !reply.peers_v6().remainder().is_empty() {
         return Err(invalid());
     }

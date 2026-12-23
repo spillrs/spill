@@ -169,9 +169,11 @@ against bundled Mozilla roots, not the OS trust store; this also applies to
   [Private trackers](private-trackers.md).
 - Failed trackers wait before retrying and are skipped while waiting. Consecutive
   failures use `min(3600, 5 + failures² × 12.5)` seconds, rounded down: 17, 55,
-  117, 205… seconds. A tracker error reply's retry interval can extend that wait.
+  117, 205… seconds. A tracker error reply's retry interval or BEP 31 `retry in`
+  (positive minutes, capped at 24 hours) can extend that wait.
   Success resets consecutive failures; diagnostic failure totals remain cumulative.
-  HTTP 410 disables that tracker for the current announce lifecycle.
+  HTTP 410 and BEP 31 `retry in: "never"` disable that tracker for the current
+  announce lifecycle.
 - Successful announce intervals have a 300-second minimum and no upper clamp.
   HTTP replies default to a 1800-second interval and 30-second `min interval`;
   UDP uses a 60-second minimum interval. Explicit HTTP minimum intervals are

@@ -424,7 +424,7 @@ fn krpc_queries_replies_and_errors_roundtrip() {
 
 #[test]
 fn http_tracker_reply_and_query_bounds() {
-    use spill::protocol::tracker::http::{AnnounceRequest, AnnounceResponse};
+    use spill::protocol::tracker::http::{AnnounceRequest, AnnounceResponse, RetryIn};
     let wire = b"d8:intervali1800e5:peers6:\x7f\0\0\x01\x1a\xe1e";
     let response = AnnounceResponse::parse(wire, Limits::default(), 1).unwrap();
     assert_eq!(
@@ -432,11 +432,42 @@ fn http_tracker_reply_and_query_bounds() {
         wire
     );
     assert_eq!(response.peers_v4().iter().next().unwrap().port(), 6881);
+    assert_eq!(response.retry_in(), None);
     assert!(AnnounceResponse::parse(wire, Limits::default(), 0).is_err());
     for end in 0..wire.len() {
         assert!(AnnounceResponse::parse(&wire[..end], Limits::default(), 1).is_err());
     }
     assert!(AnnounceResponse::parse(b"i1e", Limits::default(), 1).is_err());
+    for (wire, expected) in [
+        (
+            b"d14:failure reason4:gone8:retry in5:nevere".as_slice(),
+            Some(RetryIn::Never),
+        ),
+        (
+            b"d14:failure reason4:busy8:retry in2:10e",
+            Some(RetryIn::Minutes(10)),
+        ),
+        (
+            b"d14:failure reason4:busy8:retry in1:1e",
+            Some(RetryIn::Minutes(1)),
+        ),
+        (
+            b"d14:failure reason4:busy8:retry ini15ee",
+            Some(RetryIn::Minutes(15)),
+        ),
+        (b"d14:failure reason4:busy8:retry in1:0e", None),
+        (b"d14:failure reason4:busy8:retry in2:00e", None),
+        (b"d14:failure reason4:busy8:retry ini0ee", None),
+        (b"d14:failure reason3:bad8:retry in0:e", None),
+        (b"d14:failure reason3:bad8:retry in2:-1e", None),
+        (b"d14:failure reason3:bad8:retry in2:+5e", None),
+        (b"d14:failure reason3:bad8:retry in2:5me", None),
+        (b"d14:failure reason3:bad8:retry ini-5ee", None),
+        (b"d14:failure reason3:bad8:retry inlee", None),
+    ] {
+        let parsed = AnnounceResponse::parse(wire, Limits::default(), 1).unwrap();
+        assert_eq!(parsed.retry_in(), expected);
+    }
     let warning = AnnounceResponse::parse(
         b"d8:intervali30e12:min intervali120e5:peers0:10:tracker id3:tag15:warning message9:Low ratioe",
         Limits::default(), 1,

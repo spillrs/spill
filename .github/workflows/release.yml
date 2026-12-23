@@ -94,9 +94,9 @@ jobs:
 
   build-macos:
     needs: verify
-    runs-on: [self-hosted, macOS, ARM64, mac-mini]
+    runs-on: macos-15
     continue-on-error: true
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: read
     outputs:
@@ -115,7 +115,6 @@ jobs:
         env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          rm -rf dist
           mkdir dist
           for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
             cargo build --release --locked --target "$TARGET"

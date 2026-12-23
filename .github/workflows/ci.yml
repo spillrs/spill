@@ -10,26 +10,8 @@ permissions:
 
 jobs:
   check:
-    if: github.event_name != 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Update stable Rust
-        run: rustup update stable --no-self-update
-      - name: Install lint components
-        run: rustup component add rustfmt clippy
-      - name: Formatting
-        run: cargo fmt --all -- --check
-      - name: Lints
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Build
-        run: cargo build --workspace --locked
-
-  check-macos:
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: [self-hosted, macOS, ARM64, mac-mini]
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && 'macos-15' || 'ubuntu-latest' }}
+    continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@v4
         with:

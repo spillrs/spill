@@ -68,14 +68,15 @@ Daemon-wide limits:
 | Connections per torrent (`peers`) | 4096 (default 50) |
 | Running peer-wire connections per session | `session_peers` (defaults to `min(active_downloads + active_seeds, 64) × peers`) |
 | Session magnet metadata receive budget | `metadata_memory_bytes` (default 512 MiB, minimum 64 KiB) |
-| Peers uploaded to at once, per torrent | 8 |
+| Peers uploaded to at once, per torrent (`upload_slots`) | `1`–`4096` (default `8`), or `0` to unchoke every interested peer |
 | Config file size | 64 KiB |
 
 There is no limit on how many torrents the catalog holds; torrents beyond the
 active slots wait as `queued`.
 
 Library callers have the same per-torrent resource bounds: `Profile.peers` must
-be 1–4096. `write_queue_bytes` must be 16 KiB–1 GiB.
+be 1–4096, `write_queue_bytes` must be 16 KiB–1 GiB, and `upload_slots` must be
+`Some(1..=4096)` or `None` (unchoke every interested peer).
 Admission and magnet metadata resolution reject invalid profiles with
 `InvalidInput` before starting work. `Profile::validate()` checks these bounds
 without starting an execution.

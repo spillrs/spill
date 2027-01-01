@@ -355,14 +355,7 @@ async fn daemon_respects_inherited_umask_for_payloads_while_keeping_private_sock
         child,
         socket: root.0.join("control.sock"),
     };
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !daemon.socket.exists() {
-            assert!(daemon.child.try_wait().unwrap().is_none());
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    daemon.wait_ready().await;
 
     // Personal sockets stay 0600 and state_dir stays 0700 even under umask 0002,
     // while downloaded payloads inherit the process umask (0664).
@@ -425,14 +418,7 @@ async fn macos_raises_file_limit_for_many_payload_files() {
         child,
         socket: root.0.join("control.sock"),
     };
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !daemon.socket.exists() {
-            assert!(daemon.child.try_wait().unwrap().is_none());
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    daemon.wait_ready().await;
     std::fs::create_dir_all(root.0.join("downloads/test")).unwrap();
     let names: Vec<_> = (0..300).map(|n| format!("file{n}")).collect();
     for name in &names {
